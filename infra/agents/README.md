@@ -5,8 +5,8 @@ is a hand-edit no one can diff against intent. This directory brings the
 dev-pipeline's opus agents under git as **thin, secret-free manifests** that are
 the declarative **source of truth**; the live agent objects are a reconciled
 **projection**. `scripts/reconcile_agents.py` reconciles each manifest **by name**
-against live `/v1/agents`, and `.github/workflows/reconcile-agents.yml` runs it
-on a `master` push touching `infra/agents/**` (deploy-on-merge).
+against live `/v1/agents`. It is run on demand by an operator; the former
+deploy-on-merge Action was removed (superseded by aios control-plane reregister).
 
 This mirrors the workflow reconciler (`scripts/reregister_workflows.py` /
 `.github/workflows/reregister-workflows.yml`, IaC-sync v1 for workflow objects,
@@ -59,7 +59,7 @@ two compose correctly **only on the UPDATE path**:
 - **UPDATE (the 99% case):** the manifest name matches an existing live agent →
   read its `id` + `version` → `PUT /v1/agents/{id}` in place. The id is unchanged,
   so the workflow header `IMPLEMENT_AGENT_ID=agent_…` stays valid. Idempotent,
-  version-bumped. This is what deploy-on-merge needs and it works.
+  version-bumped. This is the normal reconcile path and it works.
 - **CREATE (bootstrap / disaster-recovery only):** no live agent by that name →
   `POST /v1/agents` mints a **NEW** `agent_<ULID>`. The dev-pipeline workflow
   header still points at the **OLD** id, so the freshly-created agent is live but
@@ -88,8 +88,8 @@ bootstrap done by hand, **not committed as code**:
 4. Save as `infra/agents/<name>.json`.
 
 `scripts/reconcile_agents.py --check` verifies a seeded manifest is byte-faithful
-to live (`in-sync`) before you ever merge it — **always run `--check` against live
-first** so the first reconcile is a proven no-op, never a surprise overwrite.
+to live (`in-sync`) before you rely on it — **always run `--check` against live
+first** so any reconcile is a proven no-op, never a surprise overwrite.
 
 > **Managed agents:** `dev-implement`, `dev-review`, `dev-fix`, `dev-ci-watch`,
 > `dev-risk` (the dev-pipeline's 5 opus judgment nodes; names are unique in prod).
