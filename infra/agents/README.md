@@ -5,8 +5,8 @@ is a hand-edit no one can diff against intent. This directory brings the
 dev-pipeline's opus agents under git as **thin, secret-free manifests** that are
 the declarative **source of truth**; the live agent objects are a reconciled
 **projection**. `scripts/reconcile_agents.py` reconciles each manifest **by name**
-against live `/v1/agents`, and `.github/workflows/reconcile-agents.yml` runs it
-on a `master` push touching `infra/agents/**` (deploy-on-merge).
+against live `/v1/agents`. It is run on demand by an operator; the former
+deploy-on-merge Action was removed (superseded by aios control-plane reregister).
 
 This mirrors the workflow reconciler (`scripts/reregister_workflows.py` /
 `.github/workflows/reregister-workflows.yml`, IaC-sync v1 for workflow objects,

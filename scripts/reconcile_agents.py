@@ -7,10 +7,10 @@ unversioned, so a change to any is a hand-edit no one can diff against intent.
 This script brings agents under git, mirroring the workflow reconciler
 (``reregister_workflows.py``): committed thin, secret-free manifests under
 ``infra/agents/*.json`` are the source of truth; the live state is a reconciled
-projection.  A master push touching a manifest fires the deploy-on-merge Action
-(``.github/workflows/reconcile-agents.yml``), which runs this script to read each
-live agent BY NAME, diff it against the manifest, and PUT a version-bumped update
-in place — idempotent, fail-loud.
+projection.  Run on demand, this script reads each live agent BY NAME, diffs it
+against the manifest, and PUTs a version-bumped update in place — idempotent,
+fail-loud.  (The former deploy-on-merge Action was removed; it was superseded by
+aios control-plane reregister.)
 
 See ``infra/agents/README.md`` for the manifest shape, the seed-extraction
 bootstrap, and the load-bearing id-vs-name constraint (the dev-pipeline workflow
