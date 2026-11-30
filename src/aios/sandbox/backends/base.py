@@ -29,6 +29,7 @@ stays trivially serializable and can't accumulate hidden state.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -277,6 +278,22 @@ class ManagedImage:
     parent_id: str | None
     size_bytes: int
     labels: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class ImageInspection:
+    """A fresh ``docker image inspect`` of one image (aios#2594).
+
+    Read under the session lock immediately before a destructive decision so
+    the tick-start listing's tags/labels are never trusted on their own.
+    ``created`` is ``None`` when the daemon's timestamp could not be parsed —
+    callers must treat that as "too young" (fail closed).
+    """
+
+    image_id: str
+    repo_tags: tuple[str, ...]
+    labels: dict[str, str]
+    created: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -577,6 +594,14 @@ class SandboxBackend(Protocol):
 
         Raises :class:`SandboxBackendError` when the reference cannot be
         resolved. Callers use this identity to detect mutable-tag advancement.
+        """
+        ...
+
+    async def inspect_image(self, ref: str) -> ImageInspection | None:
+        """Freshly inspect ``ref``: id, repo tags, labels and creation time.
+
+        Verified-negative: a confirmed not-found returns ``None``; any other
+        failure (daemon hiccup, timeout) raises :class:`SandboxBackendError`.
         """
         ...
 

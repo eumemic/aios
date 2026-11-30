@@ -1234,3 +1234,268 @@ async def test_both_chain_probes_fail_never_accounts_zero(fake_pool: None) -> No
     verdict = _based_verdict("sess_x", view_bytes=2 * 1000**3)
 
     assert await _pool_used(backend, verdict) == 2 * 1000**3
+
+
+# ─── live-handle residue reclaim (aios#2594) ─────────────────────────────────
+
+_PRED_ID = "sha256:" + "a" * 64
+_CUR_ID = "sha256:" + "b" * 64
+
+
+@pytest.fixture
+def live_residue_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("AIOS_SANDBOX_LIVE_RESIDUE_RECLAIM", "true")
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        monkeypatch.delenv("AIOS_SANDBOX_LIVE_RESIDUE_RECLAIM", raising=False)
+        get_settings.cache_clear()
+
+
+def _residue_labels(session_id: str) -> dict[str, str]:
+    return {
+        "aios.managed": "true",
+        "aios.instance_id": get_settings().instance_id,
+        "aios.session_id": session_id,
+    }
+
+
+def _residue_verdict(session_id: str, image_id: str = _PRED_ID) -> GcImageVerdict:
+    return GcImageVerdict(
+        image=ManagedImage(
+            image_id=image_id,
+            repo_tags=(),
+            parent_id=None,
+            size_bytes=14_000_000_000,
+            labels=_residue_labels(session_id),
+        ),
+        session_id=session_id,
+        is_canonical=False,
+        removal_ref=image_id,
+        verdict="remove",
+        reason="residue",
+    )
+
+
+def _live_residue_registry(
+    session_ids: tuple[str, ...] = ("sess_x",),
+    *,
+    age: timedelta = timedelta(hours=2),
+    tags: tuple[str, ...] = (),
+    image_ids: dict[str, str] | None = None,
+) -> tuple[SandboxRegistry, FakeBackend, list[GcImageVerdict]]:
+    """A registry whose sessions are live, each with one untagged residue image
+    (a flatten predecessor) and a current tag that resolves to another image."""
+    from aios.sandbox.backends.base import ImageInspection
+
+    backend = FakeBackend()
+    registry = SandboxRegistry(backend=backend)
+    verdicts: list[GcImageVerdict] = []
+    states: dict[str, SessionSnapshotState] = {}
+    for i, sid in enumerate(session_ids):
+        pred = (image_ids or {}).get(sid, "sha256:" + f"{i:x}" * 64)
+        registry._handles[sid] = cast(Any, object())
+        verdicts.append(_residue_verdict(sid, pred))
+        tag = snapshot_tag(get_settings().instance_id, sid)
+        backend.inspections_by_ref[pred] = ImageInspection(
+            image_id=pred,
+            repo_tags=tags,
+            labels=_residue_labels(sid),
+            created=datetime.now(UTC) - age,
+        )
+        backend.inspections_by_ref[tag] = ImageInspection(
+            image_id=_CUR_ID,
+            repo_tags=(tag,),
+            labels=_residue_labels(sid),
+            created=datetime.now(UTC),
+        )
+        states[sid] = _state(sid, dormant=False)
+    registry._fresh_session_state = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda session_id: states.get(session_id)
+    )
+    return registry, backend, verdicts
+
+
+def _rmi_refs(backend: FakeBackend) -> list[str]:
+    return [c[1]["ref"] for c in backend.calls if c[0] == "remove_image"]
+
+
+async def test_live_residue_older_than_30min_is_reclaimed(
+    live_residue_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(a) A live session's untagged flatten predecessor is removed (plain rmi).
+
+    (h) Mutation: restoring the unconditional live-handle retain turns this red.
+    """
+    registry, backend, verdicts = _live_residue_registry()
+    logged = Mock()
+    monkeypatch.setattr("aios.sandbox.registry.log.info", logged)
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == []
+    assert _rmi_refs(backend) == [verdicts[0].removal_ref]
+    events = [c for c in logged.call_args_list if c.args[0] == "sandbox.live_residue"]
+    assert events[-1].kwargs == {
+        "session_id": "sess_x",
+        "image_id": verdicts[0].removal_ref,
+        "outcome": "reclaimed",
+        "reason": "untagged_superseded",
+    }
+
+
+async def test_live_residue_current_snapshot_ref_is_kept(live_residue_on: None) -> None:
+    """(b) Positive control: the residue IS what the current pointer resolves to."""
+    registry, backend, verdicts = _live_residue_registry()
+    tag = snapshot_tag(get_settings().instance_id, "sess_x")
+    backend.inspections_by_ref[tag] = replace(
+        backend.inspections_by_ref[tag], image_id=verdicts[0].image.image_id
+    )
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == []
+
+
+async def test_live_residue_pointer_stored_as_the_id_is_kept(live_residue_on: None) -> None:
+    """(b) Positive control: the fresh pointer names the residue id directly."""
+    registry, backend, verdicts = _live_residue_registry()
+    fresh = replace(_state("sess_x", dormant=False), snapshot_ref=verdicts[0].removal_ref)
+    registry._fresh_session_state = AsyncMock(return_value=fresh)  # type: ignore[method-assign]
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == []
+
+
+async def test_live_residue_younger_than_30min_is_kept(live_residue_on: None) -> None:
+    """(c) Mid-creation guard: an image created < 30 min ago is never removed."""
+    registry, backend, verdicts = _live_residue_registry(age=timedelta(minutes=10))
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == []
+
+
+async def test_live_residue_rmi_refused_is_kept_and_logged(
+    live_residue_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(d) Docker refuses (a container still references it) → kept and logged."""
+    registry, backend, verdicts = _live_residue_registry()
+    backend.refuse_remove_refs.add(verdicts[0].removal_ref)
+    logged = Mock()
+    monkeypatch.setattr("aios.sandbox.registry.log.info", logged)
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == [verdicts[0].removal_ref]
+    events = [c for c in logged.call_args_list if c.args[0] == "sandbox.live_residue"]
+    assert events[-1].kwargs["outcome"] == "kept"
+    assert events[-1].kwargs["reason"] == "rmi_refused"
+
+
+async def test_live_residue_inspect_error_is_kept(live_residue_on: None) -> None:
+    registry, backend, verdicts = _live_residue_registry()
+    backend.inspect_errors.add(verdicts[0].removal_ref)
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == []
+
+
+async def test_live_residue_setting_off_is_kept() -> None:
+    """(e) Default off: today's unconditional live-handle retain, no docker call."""
+    assert get_settings().sandbox_live_residue_reclaim is False
+    registry, backend, verdicts = _live_residue_registry()
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == []
+    assert not any(c[0] == "inspect_image" for c in backend.calls)
+
+
+async def test_live_residue_tagged_at_recheck_is_kept(live_residue_on: None) -> None:
+    """(f) Untagged at listing, tagged in the fresh under-lock inspect → kept."""
+    registry, backend, verdicts = _live_residue_registry(tags=("someone:else",))
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == []
+
+
+async def test_live_residue_wrong_instance_label_is_kept(live_residue_on: None) -> None:
+    registry, backend, verdicts = _live_residue_registry()
+    ref = verdicts[0].removal_ref
+    backend.inspections_by_ref[ref] = replace(
+        backend.inspections_by_ref[ref],
+        labels={**_residue_labels("sess_x"), "aios.instance_id": "other"},
+    )
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert retained == verdicts
+    assert _rmi_refs(backend) == []
+
+
+async def test_live_residue_cap_two_attempts_per_tick(live_residue_on: None) -> None:
+    """(g) Three eligible candidates → only two rmi attempts this tick."""
+    registry, backend, verdicts = _live_residue_registry(("sess_a", "sess_b", "sess_c"))
+
+    retained = await registry._gc_image_pass(verdicts, {}, get_settings().instance_id)
+
+    assert len(_rmi_refs(backend)) == 2
+    assert retained == [verdicts[2]]
+
+
+async def test_live_canonical_verdict_unchanged(live_residue_on: None) -> None:
+    """Canonical/archived verdicts of a live session keep the unconditional retain."""
+    registry, backend, _ = _live_residue_registry()
+    tag = snapshot_tag(get_settings().instance_id, "sess_x")
+    verdict = GcImageVerdict(
+        image=ManagedImage(
+            image_id="img", repo_tags=(tag,), parent_id=None, size_bytes=1, labels={}
+        ),
+        session_id="sess_x",
+        is_canonical=True,
+        removal_ref=tag,
+        verdict="remove",
+        reason="archived",
+    )
+
+    retained = await registry._gc_image_pass([verdict], {}, get_settings().instance_id)
+
+    assert retained == [verdict]
+    assert _rmi_refs(backend) == []
+    assert not any(c[0] == "inspect_image" for c in backend.calls)
+
+
+async def test_pool_reclaim_reports_dangling_managed_bytes(
+    fake_pool: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retained residue bytes are reported, never folded into pressure."""
+    registry = SandboxRegistry(backend=FakeBackend())
+    canonical = _canonical_verdict("sess_c", size_bytes=1_000_000)
+    residue = _residue_verdict("sess_x")
+    logged = Mock()
+    monkeypatch.setattr("aios.sandbox.registry.log.info", logged)
+
+    pressure = await registry._gc_pool_budget_pass(
+        [canonical, residue, residue],
+        {},
+        10_000_000,
+        get_settings().instance_id,
+        dry_run=True,
+    )
+
+    assert pressure.pool_used_bytes == 1_000_000
+    fields = logged.call_args.kwargs
+    assert fields["dangling_managed_bytes"] == residue.image.size_bytes
+    assert fields["before_bytes"] == 1_000_000

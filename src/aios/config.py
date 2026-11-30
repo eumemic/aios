@@ -330,6 +330,16 @@ class Settings(BaseSettings):
         "image refs and reclaimable bytes without deleting; switch to ``enforce`` "
         "after observing at least one complete GC interval.",
     )
+    sandbox_live_residue_reclaim: bool = Field(
+        default=False,
+        description="Let the snapshot GC reclaim untagged residue images (e.g. a "
+        "flatten's superseded predecessor) of sessions that hold a live handle "
+        "(aios#2594). Each candidate is re-inspected under the session lock and "
+        "removed only when untagged, managed by this instance, not the session's "
+        "current snapshot, and created more than 30 minutes ago; removal is a plain "
+        "no-force ``docker rmi`` so any container reference refuses it. Off keeps "
+        "today's unconditional live-handle retain.",
+    )
     sandbox_snapshot_empty_floor_bytes: int = Field(
         default=8192,
         ge=0,

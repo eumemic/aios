@@ -25,8 +25,10 @@ import functools
 import json
 import math
 import platform
+import re
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
@@ -51,6 +53,7 @@ from aios.sandbox.backends.base import (
     SESSION_LABEL_KEY,
     CommandResult,
     ImageDiskCost,
+    ImageInspection,
     ManagedImage,
     ManagedSandboxRef,
     SandboxBackendError,
@@ -2019,6 +2022,37 @@ class DockerBackend:
         labels = _labels_from_config_json(parts[3]) if len(parts) > 3 else {}
         return image_id, size, depth, labels
 
+    async def inspect_image(self, ref: str) -> ImageInspection | None:
+        """Fresh ``docker image inspect`` of ``ref`` (aios#2594).
+
+        Verified-negative like :meth:`_inspect_image_fields`: "No such image"
+        returns ``None``; any other failure raises. Bounded by the standard
+        Docker CLI timeout.
+        """
+        fmt = "{{.Id}}\t{{.Created}}\t{{json .RepoTags}}\t{{json .Config}}"
+        rc, stdout_bytes, stderr_bytes = await run_docker_cli(
+            ["docker", "image", "inspect", "--format", fmt, ref]
+        )
+        if rc != 0:
+            stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
+            if _is_no_such_image(stderr):
+                return None
+            raise SandboxBackendError(f"docker image inspect failed for {ref}: {stderr}")
+        parts = stdout_bytes.decode("utf-8").rstrip("\n").split("\t", 3)
+        if len(parts) < 4:
+            raise SandboxBackendError(f"docker image inspect output malformed for {ref}")
+        try:
+            tags_raw = json.loads(parts[2]) if parts[2].strip() else None
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise SandboxBackendError(f"docker image inspect tags unparseable for {ref}") from exc
+        repo_tags = tuple(str(t) for t in tags_raw) if isinstance(tags_raw, list) else ()
+        return ImageInspection(
+            image_id=parts[0].strip(),
+            repo_tags=repo_tags,
+            labels=_labels_from_config_json(parts[3]),
+            created=parse_docker_created(parts[1]),
+        )
+
     async def image_disk_cost(self, image: str) -> ImageDiskCost:
         """Return ``image``'s VIEW and, when measurable, its on-disk CHAIN.
 
@@ -2245,6 +2279,31 @@ def _parse_docker_size(value: str) -> float | None:
     if multiplier is None:
         return None
     return magnitude * multiplier
+
+
+def parse_docker_created(raw: str) -> datetime | None:
+    """Parse Docker's RFC3339Nano ``.Created`` into an aware datetime.
+
+    Fractional seconds are truncated to microseconds. Returns ``None`` when
+    unparseable — callers treat that as "too young" (fail closed).
+    """
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    match = re.match(r"^(.*T\d{2}:\d{2}:\d{2})(\.\d+)?(.*)$", text)
+    if match is None:
+        return None
+    head, frac, tz = match.groups()
+    frac = (frac or "")[:7]
+    try:
+        parsed = datetime.fromisoformat(f"{head}{frac}{tz}")
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
 
 
 def _labels_from_config_json(raw: str) -> dict[str, str]:

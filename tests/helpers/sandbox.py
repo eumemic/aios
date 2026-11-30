@@ -21,6 +21,7 @@ from aios.models.environments import EnvironmentConfig, LimitedNetworking
 from aios.sandbox.backends.base import (
     CommandResult,
     ImageDiskCost,
+    ImageInspection,
     ManagedImage,
     ManagedSandboxRef,
     SandboxBackend,
@@ -102,6 +103,9 @@ class FakeBackend:
     # ``None`` value models "absent" for verified-negative ``image_labels``.
     image_labels_by_ref: dict[str, dict[str, str] | None] = field(default_factory=dict)
     image_ids_by_ref: dict[str, str] = field(default_factory=dict)
+    # Fresh ``inspect_image`` results (ref → inspection; absent ⇒ not found).
+    inspections_by_ref: dict[str, ImageInspection] = field(default_factory=dict)
+    inspect_errors: set[str] = field(default_factory=set)
     image_sizes_by_ref: dict[str, int] = field(default_factory=dict)
     # Σ layer bytes per ref (image id or tag). Absent ⇒ the chain costs exactly
     # its view (``image_sizes_by_ref``); present ⇒ the chain carries dead
@@ -276,6 +280,12 @@ class FakeBackend:
         if image in self.history_unavailable_refs:
             return ImageDiskCost(view=view, chain=None)
         return ImageDiskCost(view=view, chain=chain if chain is not None else view)
+
+    async def inspect_image(self, ref: str) -> ImageInspection | None:
+        self.calls.append(("inspect_image", {"ref": ref}))
+        if ref in self.inspect_errors:
+            raise SandboxBackendError(f"inspect failed: {ref}")
+        return self.inspections_by_ref.get(ref)
 
     async def image_labels(self, image: str) -> dict[str, str] | None:
         self.calls.append(("image_labels", {"image": image}))
