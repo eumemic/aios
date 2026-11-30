@@ -234,12 +234,15 @@ from .rebuilt_request_request import RebuiltRequestRequest
 from .recent_chat import RecentChat
 from .request_ref import RequestRef
 from .require_approval import RequireApproval
+from .require_attestation import RequireAttestation
 from .run_completion_source import RunCompletionSource
 from .run_completion_source_replace import RunCompletionSourceReplace
 from .run_completion_source_replace_statuses_item import (
     RunCompletionSourceReplaceStatusesItem,
 )
 from .run_completion_source_statuses_item import RunCompletionSourceStatusesItem
+from .runtime_attestation_verify_request import RuntimeAttestationVerifyRequest
+from .runtime_attestation_verify_response import RuntimeAttestationVerifyResponse
 from .runtime_chat_lifecycle_request import RuntimeChatLifecycleRequest
 from .runtime_chat_lifecycle_request_data_type_0 import (
     RuntimeChatLifecycleRequestDataType0,
@@ -650,10 +653,13 @@ __all__ = (
     "RecentChat",
     "RequestRef",
     "RequireApproval",
+    "RequireAttestation",
     "RunCompletionSource",
     "RunCompletionSourceReplace",
     "RunCompletionSourceReplaceStatusesItem",
     "RunCompletionSourceStatusesItem",
+    "RuntimeAttestationVerifyRequest",
+    "RuntimeAttestationVerifyResponse",
     "RuntimeChatLifecycleRequest",
     "RuntimeChatLifecycleRequestDataType0",
     "RuntimeLifecycleRequest",

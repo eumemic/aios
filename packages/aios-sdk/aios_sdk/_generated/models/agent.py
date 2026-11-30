@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ..models.agent_skill_ref import AgentSkillRef
     from ..models.http_server_spec import HttpServerSpec
     from ..models.mcp_server_spec import McpServerSpec
+    from ..models.require_attestation import RequireAttestation
     from ..models.ssh_server_spec import SshServerSpec
     from ..models.tool_spec import ToolSpec
 
@@ -50,6 +51,7 @@ class Agent:
         litellm_extra (AgentLitellmExtra | Unset):
         preempt_policy (AgentPreemptPolicy | Unset):  Default: AgentPreemptPolicy.WAIT.
         output_style (AgentOutputStyle | Unset):  Default: AgentOutputStyle.DEFAULT.
+        outbound_attachment_policy (None | RequireAttestation | Unset):
         created_by (Actor | None | Unset):
         archived_at (datetime.datetime | None | Unset):
     """
@@ -73,12 +75,14 @@ class Agent:
     litellm_extra: AgentLitellmExtra | Unset = UNSET
     preempt_policy: AgentPreemptPolicy | Unset = AgentPreemptPolicy.WAIT
     output_style: AgentOutputStyle | Unset = AgentOutputStyle.DEFAULT
+    outbound_attachment_policy: None | RequireAttestation | Unset = UNSET
     created_by: Actor | None | Unset = UNSET
     archived_at: datetime.datetime | None | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from ..models.actor import Actor
+        from ..models.require_attestation import RequireAttestation
 
         id = self.id
 
@@ -146,6 +150,14 @@ class Agent:
         if not isinstance(self.output_style, Unset):
             output_style = self.output_style.value
 
+        outbound_attachment_policy: dict[str, Any] | None | Unset
+        if isinstance(self.outbound_attachment_policy, Unset):
+            outbound_attachment_policy = UNSET
+        elif isinstance(self.outbound_attachment_policy, RequireAttestation):
+            outbound_attachment_policy = self.outbound_attachment_policy.to_dict()
+        else:
+            outbound_attachment_policy = self.outbound_attachment_policy
+
         created_by: dict[str, Any] | None | Unset
         if isinstance(self.created_by, Unset):
             created_by = UNSET
@@ -193,6 +205,8 @@ class Agent:
             field_dict["preempt_policy"] = preempt_policy
         if output_style is not UNSET:
             field_dict["output_style"] = output_style
+        if outbound_attachment_policy is not UNSET:
+            field_dict["outbound_attachment_policy"] = outbound_attachment_policy
         if created_by is not UNSET:
             field_dict["created_by"] = created_by
         if archived_at is not UNSET:
@@ -208,6 +222,7 @@ class Agent:
         from ..models.agent_skill_ref import AgentSkillRef
         from ..models.http_server_spec import HttpServerSpec
         from ..models.mcp_server_spec import McpServerSpec
+        from ..models.require_attestation import RequireAttestation
         from ..models.ssh_server_spec import SshServerSpec
         from ..models.tool_spec import ToolSpec
 
@@ -301,6 +316,27 @@ class Agent:
         else:
             output_style = AgentOutputStyle(_output_style)
 
+        def _parse_outbound_attachment_policy(
+            data: object,
+        ) -> None | RequireAttestation | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                outbound_attachment_policy_type_0 = RequireAttestation.from_dict(data)
+
+                return outbound_attachment_policy_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(None | RequireAttestation | Unset, data)
+
+        outbound_attachment_policy = _parse_outbound_attachment_policy(
+            d.pop("outbound_attachment_policy", UNSET)
+        )
+
         def _parse_created_by(data: object) -> Actor | None | Unset:
             if data is None:
                 return data
@@ -355,6 +391,7 @@ class Agent:
             litellm_extra=litellm_extra,
             preempt_policy=preempt_policy,
             output_style=output_style,
+            outbound_attachment_policy=outbound_attachment_policy,
             created_by=created_by,
             archived_at=archived_at,
         )

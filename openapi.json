@@ -10172,6 +10172,66 @@
         }
       }
     },
+    "/v1/connectors/runtime/attestations/verify": {
+      "post": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Post Runtime Attestations Verify",
+        "description": "Outbound-attachment gate verify (#2614).\n\nResolves the live ``outbound_attachment_policy`` of ``session_id``'s agent.\nNo policy, or a policy that does not list this connection's connector, is\n``{\"policy\": null}`` \u2014 the connector sends unchanged. Otherwise each sha is\n``verified`` iff a completed, registered (non-inline) run of the pinned\n``workflow_id`` with the pinned ``script_sha``, created within\n``window_days`` (newest 200 scanned), lists it in\n``output.attestations[].sha256``; every other sha is ``missing``.\n\nAuthorization mirrors ``/runtime/tool-results``: the bearer's connector\nmust match the connection's, the connection must be within the bearer's\nallowlist, and the session must be bound to the connection.",
+        "operationId": "post_connector_runtime_attestations_verify",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuntimeAttestationVerifyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeAttestationVerifyResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/connectors/runtime/secrets": {
       "get": {
         "tags": [
@@ -13101,6 +13161,27 @@
             "title": "Output Style",
             "default": "default"
           },
+          "outbound_attachment_policy": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RequireAttestation"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "require_attestation": "#/components/schemas/RequireAttestation"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbound Attachment Policy"
+          },
           "created_by": {
             "anyOf": [
               {
@@ -13268,6 +13349,28 @@
             "title": "Output Style",
             "description": "Output style selector; 'concise' is the only non-default style today: it steers the model toward short, direct output via a concise-style rules block joined into the system prompt and a one-line reminder appended at the context tail each step, both assembled at step time only \u2014 never persisted to the transcript.",
             "default": "default"
+          },
+          "outbound_attachment_policy": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RequireAttestation"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "require_attestation": "#/components/schemas/RequireAttestation"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbound Attachment Policy",
+            "description": "Outbound-attachment gate (#2614). When set, every attachment this agent sends through one of the listed connectors must carry a gate attestation from a completed run of the pinned workflow/script_sha; otherwise the send is refused. Operator-only: settable via PUT /v1/agents/{id}; the create_agent/update_agent tools refuse it. On update: omitted keeps the current value, null clears it."
           }
         },
         "additionalProperties": false,
@@ -13514,6 +13617,28 @@
               }
             ],
             "title": "Output Style"
+          },
+          "outbound_attachment_policy": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RequireAttestation"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "require_attestation": "#/components/schemas/RequireAttestation"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbound Attachment Policy",
+            "description": "Outbound-attachment gate (#2614). When set, every attachment this agent sends through one of the listed connectors must carry a gate attestation from a completed run of the pinned workflow/script_sha; otherwise the send is refused. Operator-only: settable via PUT /v1/agents/{id}; the create_agent/update_agent tools refuse it. On update: omitted keeps the current value, null clears it."
           }
         },
         "additionalProperties": false,
@@ -13607,6 +13732,27 @@
             ],
             "title": "Output Style",
             "default": "default"
+          },
+          "outbound_attachment_policy": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RequireAttestation"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "require_attestation": "#/components/schemas/RequireAttestation"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbound Attachment Policy"
           },
           "created_at": {
             "type": "string",
@@ -18510,6 +18656,50 @@
         "title": "RequireApproval",
         "description": "Admit only chat IDs promoted by an operator; others become pending."
       },
+      "RequireAttestation": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "require_attestation",
+            "title": "Kind",
+            "default": "require_attestation"
+          },
+          "workflow_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Workflow Id"
+          },
+          "script_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Script Sha"
+          },
+          "connectors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Connectors"
+          },
+          "window_days": {
+            "type": "integer",
+            "maximum": 365.0,
+            "minimum": 1.0,
+            "title": "Window Days",
+            "default": 14
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "workflow_id",
+          "script_sha",
+          "connectors"
+        ],
+        "title": "RequireAttestation",
+        "description": "Require a gate attestation for every attachment sent via ``connectors``."
+      },
       "RunCompletionSource": {
         "properties": {
           "kind": {
@@ -18578,6 +18768,68 @@
         ],
         "title": "RunCompletionSourceReplace",
         "description": "Update-side variant (\u00a72.2 Replace rule): ``statuses`` is REQUIRED, so a\npartial source on update 422s instead of silently resetting a narrowed\nfilter back to all-three."
+      },
+      "RuntimeAttestationVerifyRequest": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "title": "Session Id"
+          },
+          "connection_id": {
+            "type": "string",
+            "title": "Connection Id"
+          },
+          "shas": {
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            },
+            "type": "array",
+            "maxItems": 64,
+            "title": "Shas"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "connection_id"
+        ],
+        "title": "RuntimeAttestationVerifyRequest",
+        "description": "Body for ``POST /v1/connectors/runtime/attestations/verify`` (#2614).\n\n``connection_id`` names the connection the send goes through: it scopes the\nbearer (like ``/runtime/tool-results``) and selects whether the agent's\npolicy applies (``connection.connector in policy.connectors``). An empty\n``shas`` list is a policy probe."
+      },
+      "RuntimeAttestationVerifyResponse": {
+        "properties": {
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequireAttestation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "verified": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Verified"
+          },
+          "missing": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing"
+          }
+        },
+        "type": "object",
+        "required": [
+          "policy"
+        ],
+        "title": "RuntimeAttestationVerifyResponse",
+        "description": "``{\"policy\": null}`` when no policy applies; otherwise the policy plus the\npartition of the requested shas into ``verified`` / ``missing``."
       },
       "RuntimeChatLifecycleRequest": {
         "properties": {

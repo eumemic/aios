@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from ..models.agent_skill_ref import AgentSkillRef
     from ..models.http_server_spec import HttpServerSpec
     from ..models.mcp_server_spec import McpServerSpec
+    from ..models.require_attestation import RequireAttestation
     from ..models.ssh_server_spec import SshServerSpec
     from ..models.tool_spec import ToolSpec
     from ..models.toolset_spec import ToolsetSpec
@@ -56,6 +57,11 @@ class AgentCreate:
             today: it steers the model toward short, direct output via a concise-style rules block joined into the system
             prompt and a one-line reminder appended at the context tail each step, both assembled at step time only — never
             persisted to the transcript. Default: AgentCreateOutputStyle.DEFAULT.
+        outbound_attachment_policy (None | RequireAttestation | Unset): Outbound-attachment gate (#2614). When set,
+            every attachment this agent sends through one of the listed connectors must carry a gate attestation from a
+            completed run of the pinned workflow/script_sha; otherwise the send is refused. Operator-only: settable via PUT
+            /v1/agents/{id}; the create_agent/update_agent tools refuse it. On update: omitted keeps the current value, null
+            clears it.
     """
 
     name: str
@@ -73,8 +79,10 @@ class AgentCreate:
     window_max: int | Unset = 150000
     preempt_policy: AgentCreatePreemptPolicy | Unset = AgentCreatePreemptPolicy.WAIT
     output_style: AgentCreateOutputStyle | Unset = AgentCreateOutputStyle.DEFAULT
+    outbound_attachment_policy: None | RequireAttestation | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.require_attestation import RequireAttestation
         from ..models.tool_spec import ToolSpec
 
         name = self.name
@@ -149,6 +157,14 @@ class AgentCreate:
         if not isinstance(self.output_style, Unset):
             output_style = self.output_style.value
 
+        outbound_attachment_policy: dict[str, Any] | None | Unset
+        if isinstance(self.outbound_attachment_policy, Unset):
+            outbound_attachment_policy = UNSET
+        elif isinstance(self.outbound_attachment_policy, RequireAttestation):
+            outbound_attachment_policy = self.outbound_attachment_policy.to_dict()
+        else:
+            outbound_attachment_policy = self.outbound_attachment_policy
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -183,6 +199,8 @@ class AgentCreate:
             field_dict["preempt_policy"] = preempt_policy
         if output_style is not UNSET:
             field_dict["output_style"] = output_style
+        if outbound_attachment_policy is not UNSET:
+            field_dict["outbound_attachment_policy"] = outbound_attachment_policy
 
         return field_dict
 
@@ -193,6 +211,7 @@ class AgentCreate:
         from ..models.agent_skill_ref import AgentSkillRef
         from ..models.http_server_spec import HttpServerSpec
         from ..models.mcp_server_spec import McpServerSpec
+        from ..models.require_attestation import RequireAttestation
         from ..models.ssh_server_spec import SshServerSpec
         from ..models.tool_spec import ToolSpec
         from ..models.toolset_spec import ToolsetSpec
@@ -306,6 +325,27 @@ class AgentCreate:
         else:
             output_style = AgentCreateOutputStyle(_output_style)
 
+        def _parse_outbound_attachment_policy(
+            data: object,
+        ) -> None | RequireAttestation | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                outbound_attachment_policy_type_0 = RequireAttestation.from_dict(data)
+
+                return outbound_attachment_policy_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(None | RequireAttestation | Unset, data)
+
+        outbound_attachment_policy = _parse_outbound_attachment_policy(
+            d.pop("outbound_attachment_policy", UNSET)
+        )
+
         agent_create = cls(
             name=name,
             model=model,
@@ -322,6 +362,7 @@ class AgentCreate:
             window_max=window_max,
             preempt_policy=preempt_policy,
             output_style=output_style,
+            outbound_attachment_policy=outbound_attachment_policy,
         )
 
         return agent_create
