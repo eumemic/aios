@@ -165,7 +165,7 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             raise ConflictError("version mismatch")
         kw.pop("account_id")
         kw.pop("skills_json")
-        patch = {k: v for k, v in kw.items() if v is not None}
+        patch = {k: v for k, v in kw.items() if v is not None and v is not ...}
         state["agent"] = current.model_copy(update={**patch, "version": current.version + 1})
         state["writes"] += 1
         return cast(Agent, state["agent"])
