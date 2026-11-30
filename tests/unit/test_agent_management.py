@@ -23,7 +23,7 @@ Full surface-attenuation / spawn-edge behavior is covered by the integration tes
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
@@ -360,3 +360,87 @@ class TestReturnShape:
         assert out == {"agent_id": "agt_1", "archived": True}
         assert mock_archive.await_args is not None
         assert mock_archive.await_args.kwargs["account_id"] == "acc_x"
+
+
+class TestOutboundAttachmentPolicyOperatorOnly:
+    """#2614: ``outbound_attachment_policy`` is operator-only. The create/update_agent
+    model tools refuse (403) any call naming it — set, change or clear — from any
+    session, including the target agent's own; the field is not advertised."""
+
+    _POLICY: ClassVar[dict[str, Any]] = {
+        "kind": "require_attestation",
+        "workflow_id": "wf_gate",
+        "script_sha": "a" * 64,
+        "connectors": ["signal"],
+    }
+
+    @pytest.mark.parametrize("value", ["policy", None])
+    async def test_update_agent_tool_touching_policy_is_403(
+        self, monkeypatch: Any, value: Any
+    ) -> None:
+        value = self._POLICY if value == "policy" else value
+        update = AsyncMock()
+        monkeypatch.setattr(agents_service, "update_agent", update)
+        with pytest.raises(ForbiddenError, match="operator-only") as exc:
+            await am.update_agent_handler(
+                "ses_self",
+                {"agent_id": "agt_1", "version": 1, "outbound_attachment_policy": value},
+            )
+        assert exc.value.status_code == 403
+        update.assert_not_awaited()
+
+    async def test_create_agent_tool_touching_policy_is_403(self, monkeypatch: Any) -> None:
+        create = AsyncMock()
+        monkeypatch.setattr(agents_service, "create_agent", create)
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await am.create_agent_handler(
+                "ses_self",
+                {"name": "c", "model": "test/dummy", "outbound_attachment_policy": self._POLICY},
+            )
+        create.assert_not_awaited()
+
+    def test_policy_not_in_model_visible_schema(self) -> None:
+        for name in ("create_agent", "update_agent"):
+            props = openai_tool_entry(registry.get(name))["function"]["parameters"]["properties"]
+            assert "outbound_attachment_policy" not in props
+
+    async def test_service_refuses_editor_session_policy_write(self) -> None:
+        from aios.models.outbound_attachment_policy import RequireAttestation
+
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await agents_service.update_agent(
+                None,  # guard fires before the pool is touched
+                "agt_1",
+                account_id="acc_x",
+                expected_version=1,
+                outbound_attachment_policy=RequireAttestation.model_validate(self._POLICY),
+                editor_session_id="ses_self",
+            )
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await agents_service.update_agent(
+                None,
+                "agt_1",
+                account_id="acc_x",
+                expected_version=1,
+                outbound_attachment_policy=None,
+                editor_session_id="ses_self",
+            )
+
+    async def test_service_refuses_creator_session_policy_write(self) -> None:
+        from aios.models.outbound_attachment_policy import RequireAttestation
+
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await agents_service.create_agent(
+                None,
+                account_id="acc_x",
+                name="a",
+                model="test/dummy",
+                system="s",
+                tools=[],
+                description=None,
+                metadata={},
+                window_min=1000,
+                window_max=100000,
+                outbound_attachment_policy=RequireAttestation.model_validate(self._POLICY),
+                creator_session_id="ses_self",
+            )
