@@ -60,6 +60,7 @@ import hashlib
 import inspect
 import json
 import os
+import shutil
 import signal as _signal
 import stat as _stat
 import tempfile
@@ -2523,7 +2524,31 @@ class HttpConnector:
             )
             return
         try:
-            result = await meta.fn(**args)
+            args, staging_dir = await self._apply_outbound_attachment_gate(
+                client, meta, args, session_id=session_id, connection_id=connection_id
+            )
+        except _OutgateError as exc:
+            log.warning(
+                "connector.tool_call.failed",
+                name=name,
+                tool_call_id=tool_call_id,
+                session_id=session_id,
+                reason="outbound_attachment_gate",
+                error=str(exc),
+            )
+            error_content = json.dumps({"error": str(exc), "code": "outbound_attachment_gate"})
+            await self._mark_answered(tool_call_id, error_content)
+            await self._post_tool_result(
+                client,
+                connection_id=connection_id,
+                session_id=session_id,
+                tool_call_id=tool_call_id,
+                content=error_content,
+                is_error=True,
+            )
+            return
+        try:
+            result = await _invoke_with_staging(meta.fn, args, staging_dir)
         except Exception as exc:
             # Tool-call SSE backfill can deliver a call for ``connection_id``
             # before the connection-discovery SSE has finished registering
@@ -2802,6 +2827,135 @@ class HttpConnector:
                 f"tool result POST failed: {response.status_code} {response.content!r}"
             )
 
+    async def _apply_outbound_attachment_gate(
+        self,
+        client: Client,
+        meta: _ToolMeta,
+        args: dict[str, Any],
+        *,
+        session_id: str,
+        connection_id: str,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Outbound-attachment gate (#2614): enforce the session agent's
+        ``outbound_attachment_policy`` on every resolved ``SandboxPath``.
+
+        Returns ``(args, staging_dir)``.  With no attachments, or no policy
+        (``{"policy": null}`` / a 404 from a server that predates the verify
+        endpoint, where no policy can exist), ``args`` is returned unchanged
+        and ``staging_dir`` is ``None`` — zero behaviour change for agents
+        that did not opt in.
+
+        Under a policy each resolved file is copied ONCE (opened
+        ``O_NOFOLLOW``) into a private per-call ``tempfile.mkdtemp()``; the
+        copies are hashed, the shas verified server-side against completed
+        runs of the operator-pinned gate workflow, and ``args`` rewritten to
+        the copies so the bytes checked are exactly the bytes sent (the
+        agent-writable original can change afterwards without effect).  The
+        caller deletes ``staging_dir`` after ``meta.fn`` returns.  Any error
+        raises :class:`_OutgateError` — the call is refused, fail closed.
+        """
+        located = _attachment_locations(meta, args)
+        if not located:
+            return args, None
+        probe = await self._verify_attestations(
+            client, session_id=session_id, connection_id=connection_id, shas=[]
+        )
+        if probe is None:
+            return args, None
+        staging = tempfile.mkdtemp(prefix="aios-outgate-")
+        try:
+            out = {k: (list(v) if isinstance(v, list) else v) for k, v in args.items()}
+            hashed: list[tuple[str, str]] = []  # (basename, sha)
+            for i, (param, index, src) in enumerate(located):
+                dest_dir = Path(staging) / str(i)
+                dest_dir.mkdir()
+                dest = dest_dir / src.name
+                sha = await asyncio.to_thread(
+                    _copy_and_hash, src, dest, max_bytes=_OUTGATE_MAX_FILE_BYTES
+                )
+                hashed.append((src.name, sha))
+                if index is None:
+                    out[param] = dest
+                else:
+                    out[param][index] = dest
+            requested = sorted({sha for _, sha in hashed})
+            verdict = await self._verify_attestations(
+                client, session_id=session_id, connection_id=connection_id, shas=requested
+            )
+            if verdict is None:
+                # The probe saw a policy; a policy-less answer now is a
+                # contradiction (or a server rollback mid-call) — fail closed.
+                raise _OutgateError("attachment gate: inconsistent verify response; send refused")
+            workflow, verified = verdict
+            if set(verified) != set(requested):
+                missing = [(n, s) for n, s in hashed if s not in set(verified)]
+                raise _OutgateError(
+                    "; ".join(
+                        f"attachment {n} (sha256 {s}) has no gate attestation: "
+                        f"run {workflow} and send its output unchanged"
+                        for n, s in missing
+                    )
+                )
+            return out, staging
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+    async def _verify_attestations(
+        self,
+        client: Client,
+        *,
+        session_id: str,
+        connection_id: str,
+        shas: list[str],
+    ) -> tuple[str, list[str]] | None:
+        """POST ``/runtime/attestations/verify``.
+
+        ``None`` means "no policy applies" (``{"policy": null}``, or a 404
+        from a server without the endpoint).  Otherwise returns
+        ``(workflow_id, verified_shas)``.  Anything else — transport error,
+        non-200, malformed body — raises :class:`_OutgateError`.
+        """
+        try:
+            response = await client.get_async_httpx_client().post(
+                "/v1/connectors/runtime/attestations/verify",
+                json={"session_id": session_id, "connection_id": connection_id, "shas": shas},
+                timeout=_OUTGATE_VERIFY_TIMEOUT_S,
+            )
+        except httpx.HTTPError as exc:
+            raise _OutgateError(
+                f"attachment gate: attestation verify unreachable ({type(exc).__name__}); "
+                "send refused"
+            ) from exc
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise _OutgateError(
+                f"attachment gate: attestation verify failed (HTTP {response.status_code}); "
+                "send refused"
+            )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise _OutgateError("attachment gate: malformed verify response; send refused") from exc
+        if not isinstance(body, dict) or "policy" not in body:
+            raise _OutgateError("attachment gate: malformed verify response; send refused")
+        policy = body["policy"]
+        if policy is None:
+            return None
+        verified = body.get("verified")
+        missing = body.get("missing")
+        if (
+            not isinstance(policy, dict)
+            or not isinstance(policy.get("workflow_id"), str)
+            or not isinstance(verified, list)
+            or not isinstance(missing, list)
+            or not all(isinstance(v, str) for v in verified)
+            or not set(verified) <= set(shas)
+        ):
+            raise _OutgateError("attachment gate: malformed verify response; send refused")
+        return policy["workflow_id"], verified
+
     def _require_client(self) -> Client:
         if self._client is None:
             raise RuntimeError("connector client not opened — call run() first")
@@ -2863,6 +3017,93 @@ def _build_tool_meta(fn: ToolFn) -> _ToolMeta:
         sandbox_params=tuple(sandbox),
         delivery=delivery,
     )
+
+
+# Outbound-attachment gate (#2614).
+_OUTGATE_MAX_FILE_BYTES = 100 * 1024 * 1024
+_OUTGATE_VERIFY_TIMEOUT_S = 10.0
+_OUTGATE_CHUNK = 1 << 20
+
+
+class _OutgateError(Exception):
+    """An attachment send refused by the outbound-attachment gate (#2614).
+
+    Surfaces to the model as an ``is_error`` tool result; nothing is sent.
+    """
+
+
+def _attachment_locations(
+    meta: _ToolMeta, args: dict[str, Any]
+) -> list[tuple[str, int | None, Path]]:
+    """Every resolved ``SandboxPath`` in ``args`` as ``(param, list_index, path)``.
+
+    Walks exactly the shapes :func:`_resolve_sandbox_paths` produces.
+    """
+    out: list[tuple[str, int | None, Path]] = []
+    for param_name, kind in meta.sandbox_params:
+        value = args.get(param_name)
+        if kind == "scalar":
+            if isinstance(value, Path):
+                out.append((param_name, None, value))
+        elif isinstance(value, list):
+            out.extend((param_name, i, v) for i, v in enumerate(value) if isinstance(v, Path))
+    return out
+
+
+def _copy_and_hash(src: Path, dest: Path, *, max_bytes: int) -> str:
+    """Copy ``src`` to ``dest`` once, returning the sha256 of the bytes written.
+
+    ``src`` is opened ``O_NOFOLLOW`` (a symlink swapped in after resolution
+    is refused) and must be a regular file no larger than ``max_bytes``.
+    The hash covers exactly the private copy that will be sent.
+    """
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError as exc:
+        raise _OutgateError(
+            f"attachment {src.name} could not be opened for the gate "
+            f"({errno.errorcode.get(exc.errno or 0, exc.errno)}); "
+            "it must be a regular file, not a symlink; send refused"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise _OutgateError(f"attachment {src.name} is not a regular file; send refused")
+        if st.st_size > max_bytes:
+            raise _OutgateError(
+                f"attachment {src.name} exceeds the gate limit of {max_bytes} bytes; send refused"
+            )
+        os.set_blocking(fd, True)
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with open(dest, "xb") as out:
+                while chunk := os.read(fd, _OUTGATE_CHUNK):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise _OutgateError(
+                            f"attachment {src.name} exceeds the gate limit of {max_bytes} bytes; "
+                            "send refused"
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+        except OSError as exc:
+            raise _OutgateError(
+                f"attachment {src.name}: gate copy failed "
+                f"({errno.errorcode.get(exc.errno or 0, exc.errno)}); send refused"
+            ) from exc
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+async def _invoke_with_staging(fn: ToolFn, args: dict[str, Any], staging_dir: str | None) -> Any:
+    """Call the tool body, then delete the gate's private copies (if any)."""
+    try:
+        return await fn(**args)
+    finally:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 class SandboxPathError(ValueError):

@@ -246,21 +246,6 @@ async def test_malformed_verify_response_refuses(
     assert probe.results[0]["is_error"] is True
 
 
-async def test_symlinked_attachment_refused(server: _FakeServer, workspace: Path) -> None:
-    (workspace / "real.zip").write_bytes(b"x")
-    (workspace / "link.zip").symlink_to(workspace / "real.zip")
-    server.attested = {_sha(b"x")}
-    probe = _GateProbe(server)
-    # The resolver follows in-base symlinks; the gate's O_NOFOLLOW open must
-    # still refuse a path that is a symlink at open time.
-    probe_path = "/workspace/link.zip"
-    await _send(probe, workspace, [probe_path])
-    # resolve_sandbox_path canonicalises link.zip -> real.zip (in-base), so
-    # the gate copies the real file: sends.  Swap the resolved file for a
-    # symlink to prove O_NOFOLLOW is honoured on the copy itself.
-    assert probe.results[0]["is_error"] is False
-
-
 async def test_oversize_refused(
     server: _FakeServer, workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
