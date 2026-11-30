@@ -275,6 +275,26 @@ def _classify_images(
     return verdicts
 
 
+# aios#2594: live-handle residue reclaim bounds. The age floor guards an image
+# still being created (a flatten finishes in minutes); it is not retention.
+_LIVE_RESIDUE_MIN_AGE = timedelta(minutes=30)
+_LIVE_RESIDUE_RECLAIMS_PER_TICK = 2
+
+
+def _normalize_image_id(ref: str) -> str:
+    return ref.strip().lower().removeprefix("sha256:")
+
+
+def _same_image_id(a: str, b: str) -> bool:
+    """Whether two refs name the same image id (``sha256:`` optional; a
+    >= 12-hex short id matches its full id). Non-hex refs never match."""
+    na, nb = _normalize_image_id(a), _normalize_image_id(b)
+    if not na or not nb or any(c not in "0123456789abcdef" for c in na + nb):
+        return False
+    short, full = sorted((na, nb), key=len)
+    return short == full if len(short) < 12 else full.startswith(short)
+
+
 _SALVAGE_BREAKER_COOLDOWN_S = 300.0
 
 # In-band recovery lever for an escalated (deterministic) salvage breaker.
@@ -3286,6 +3306,8 @@ class SandboxRegistry:
     ) -> list[GcImageVerdict]:
         """Remove every non-retained image (under per-session locks); return the retained."""
         retained: list[GcImageVerdict] = []
+        live_residue_reclaim = get_settings().sandbox_live_residue_reclaim
+        live_residue_attempts = 0
         for v in verdicts:
             if v.verdict == "retain":
                 # In tarball mode this image is only a runnable Docker cache.
@@ -3329,7 +3351,34 @@ class SandboxRegistry:
                 # cached handle (raced between corpse-salvage and docker run);
                 # never rmi a just-salvaged snapshot out from under it.
                 if self._handles.get(sid) is not None:
-                    retained.append(v)
+                    if v.reason != "residue" or not live_residue_reclaim:
+                        retained.append(v)
+                        continue
+                    # aios#2594: a live handle protects what the session runs
+                    # on, not its history. Untagged residue (a flatten's
+                    # superseded predecessor) is reclaimable under fresh,
+                    # fail-closed checks; everything else keeps the retain.
+                    if live_residue_attempts >= _LIVE_RESIDUE_RECLAIMS_PER_TICK:
+                        self._log_live_residue(sid, v, "kept", "tick_cap")
+                        retained.append(v)
+                        continue
+                    keep_reason = await self._live_residue_keep_reason(sid, v, instance_id)
+                    if keep_reason is not None:
+                        self._log_live_residue(sid, v, "kept", keep_reason)
+                        retained.append(v)
+                        continue
+                    live_residue_attempts += 1
+                    try:
+                        removed = await self._backend.remove_image(v.removal_ref)
+                    except Exception as exc:  # timeout / daemon error: keep
+                        self._log_live_residue(sid, v, "kept", f"rmi_error:{type(exc).__name__}")
+                        retained.append(v)
+                        continue
+                    if not removed:
+                        self._log_live_residue(sid, v, "kept", "rmi_refused")
+                        retained.append(v)
+                        continue
+                    self._log_live_residue(sid, v, "reclaimed", "untagged_superseded")
                     continue
                 # Condition re-verify: destructive archive cleanup requires a
                 # fresh proof of lifecycle, pointer, grace, and host ownership.
@@ -3380,6 +3429,64 @@ class SandboxRegistry:
                         # abort the remaining bounded GC pass.
                         log.info("sandbox.gc_archived_fs_event_skipped", session_id=sid)
         return retained
+
+    @staticmethod
+    def _log_live_residue(sid: str, v: GcImageVerdict, outcome: str, reason: str) -> None:
+        log.info(
+            "sandbox.live_residue",
+            session_id=sid,
+            image_id=v.removal_ref,
+            outcome=outcome,
+            reason=reason,
+        )
+
+    async def _live_residue_keep_reason(
+        self, sid: str, v: GcImageVerdict, instance_id: str
+    ) -> str | None:
+        """Return why a live session's residue image must be KEPT, else ``None``.
+
+        Caller holds ``_lock_for(sid)``. Every check is a fresh read and every
+        failure keeps the image (aios#2594):
+
+        1. a fresh ``docker image inspect`` shows no RepoTags, ``aios.managed``
+           and this instance's ``aios.instance_id``;
+        2. the id is neither the fresh ``snapshot_ref`` nor the image that ref
+           resolves to;
+        3. ``Created`` is older than 30 min — a mid-creation guard, NOT an
+           age-based retention policy.
+
+        The container predicate is left to the caller's no-force ``rmi``.
+        """
+        try:
+            image = await self._backend.inspect_image(v.removal_ref)
+            if image is None:
+                return "image_absent"
+            if image.repo_tags:
+                return "tagged"
+            if image.labels.get(MANAGED_LABEL_KEY) != MANAGED_LABEL_VALUE:
+                return "not_managed"
+            if image.labels.get(INSTANCE_LABEL_KEY) != instance_id:
+                return "wrong_instance"
+            if not _same_image_id(image.image_id, v.removal_ref):
+                return "id_mismatch"
+            if image.created is None:
+                return "created_unknown"
+            if datetime.now(UTC) - image.created <= _LIVE_RESIDUE_MIN_AGE:
+                return "too_young"
+            fresh = await self._fresh_session_state(sid)
+            if fresh is None or not fresh.snapshot_ref:
+                return "pointer_missing"
+            ref = fresh.snapshot_ref
+            if ref in (v.removal_ref, image.image_id) or _same_image_id(ref, image.image_id):
+                return "pointer_current"
+            current = await self._backend.inspect_image(ref)
+            if current is None:
+                return "pointer_unresolvable"
+            if _same_image_id(current.image_id, image.image_id):
+                return "pointer_current"
+        except Exception as exc:
+            return f"check_error:{type(exc).__name__}"
+        return None
 
     async def _gc_canonical_store_pass(self, now: datetime) -> int:
         """Filesystem-store GC, deliberately independent from Docker cache GC."""
@@ -3454,6 +3561,15 @@ class SandboxRegistry:
             if v.is_canonical
         ]
         before = sum(size for _, size in sized)
+        # aios#2594: untagged managed residue is invisible to ``before`` — report
+        # it separately; it never feeds the budget comparison or ``pressured``.
+        dangling_managed_bytes = sum(
+            {
+                v.image.image_id: v.image.size_bytes
+                for v in retained
+                if not v.is_canonical and v.reason == "residue"
+            }.values()
+        )
         after = before
         planned_after = before
         deleted_refs: list[str] = []
@@ -3511,6 +3627,7 @@ class SandboxRegistry:
             after_bytes=after,
             reclaimed_bytes=before - after,
             reclaimable_bytes=reclaimable_bytes,
+            dangling_managed_bytes=dangling_managed_bytes,
             budget_bytes=pool_bytes,
             deleted_refs=deleted_refs,
             reclaimable_refs=reclaimable_refs,
