@@ -24,6 +24,7 @@ from aios.db.queries import (
 )
 from aios.errors import (
     ConflictError,
+    NotFoundError,
     ValidationError,
 )
 from aios.ids import (
@@ -545,3 +546,28 @@ async def list_agent_versions(
         limit=limit,
         after=after,
     )
+
+
+async def get_session_outbound_attachment_policy(
+    conn: asyncpg.Connection[Any], session_id: str, *, account_id: str
+) -> OutboundAttachmentPolicy | None:
+    """The live ``outbound_attachment_policy`` of ``session_id``'s agent (#2614).
+
+    Reads the **head** ``agents`` row (never a pinned version), so an operator's
+    policy change governs every session of the agent immediately. A session with
+    no agent (generic workflow child) has no policy. Raises ``NotFoundError`` for
+    an unknown session.
+    """
+    row = await conn.fetchrow(
+        """
+        SELECT s.id, a.outbound_attachment_policy
+          FROM sessions s
+          LEFT JOIN agents a ON a.id = s.agent_id AND a.account_id = s.account_id
+         WHERE s.id = $1 AND s.account_id = $2
+        """,
+        session_id,
+        account_id,
+    )
+    if row is None:
+        raise NotFoundError(f"session {session_id} not found", detail={"id": session_id})
+    return _load_policy(row["outbound_attachment_policy"])

@@ -506,9 +506,7 @@ async def update_agent(
     while additions remain bounded by the editor; a breach raises :class:`ForbiddenError`.
     With no editor (the HTTP/operator path) anything may be updated.
     """
-    if editor_session_id is not None and not isinstance(
-        outbound_attachment_policy, EllipsisType
-    ):
+    if editor_session_id is not None and not isinstance(outbound_attachment_policy, EllipsisType):
         # #2614: no session — the target agent's own included — may set,
         # change or clear the gate that constrains it.
         reject_session_policy_write("update_agent")

@@ -27,7 +27,7 @@ import json
 from typing import Annotated, Any, Literal, assert_never
 
 from fastapi import APIRouter, File, Form, Query, UploadFile, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sse_starlette import EventSourceResponse
 
 from aios.api.deps import (
@@ -51,6 +51,7 @@ from aios.db.listen import (
     open_listen_for_connector_calls_by_type,
     open_listen_for_management_calls,
 )
+from aios.db.queries import workflows as wf_queries
 from aios.errors import (
     AiosError,
     ConflictError,
@@ -65,6 +66,7 @@ from aios.jobs.app import defer_wake
 from aios.logging import get_logger
 from aios.models.connections import ConnectorSecrets, inbound_orig_channel
 from aios.models.connectors import ConnectorCapabilities
+from aios.models.outbound_attachment_policy import RequireAttestation
 from aios.services import connections as connections_service
 from aios.services import connectors as connectors_service
 from aios.services import inbound as inbound_service
@@ -1034,6 +1036,99 @@ async def post_runtime_tool_result(
     # completion — including a lone delivery confirmation (it may simply end the turn).
     await defer_wake(pool, body.session_id, cause="connector_tool_result", account_id=account_id)
     return event
+
+
+class RuntimeAttestationVerifyRequest(BaseModel):
+    """Body for ``POST /v1/connectors/runtime/attestations/verify`` (#2614).
+
+    ``connection_id`` names the connection the send goes through: it scopes the
+    bearer (like ``/runtime/tool-results``) and selects whether the agent's
+    policy applies (``connection.connector in policy.connectors``). An empty
+    ``shas`` list is a policy probe.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: str
+    connection_id: str
+    shas: list[Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F]{64}$")]] = Field(
+        default_factory=list, max_length=64
+    )
+
+
+class RuntimeAttestationVerifyResponse(BaseModel):
+    """``{"policy": null}`` when no policy applies; otherwise the policy plus the
+    partition of the requested shas into ``verified`` / ``missing``."""
+
+    policy: RequireAttestation | None
+    verified: list[str] = Field(default_factory=list)
+    missing: list[str] = Field(default_factory=list)
+
+
+@router.post(
+    "/runtime/attestations/verify",
+    operation_id="post_connector_runtime_attestations_verify",
+    response_model_exclude_unset=True,
+)
+async def post_runtime_attestations_verify(
+    body: RuntimeAttestationVerifyRequest,
+    pool: PoolDep,
+    auth: RuntimeAuthDep,
+) -> RuntimeAttestationVerifyResponse:
+    """Outbound-attachment gate verify (#2614).
+
+    Resolves the live ``outbound_attachment_policy`` of ``session_id``'s agent.
+    No policy, or a policy that does not list this connection's connector, is
+    ``{"policy": null}`` — the connector sends unchanged. Otherwise each sha is
+    ``verified`` iff a completed, registered (non-inline) run of the pinned
+    ``workflow_id`` with the pinned ``script_sha``, created within
+    ``window_days`` (newest 200 scanned), lists it in
+    ``output.attestations[].sha256``; every other sha is ``missing``.
+
+    Authorization mirrors ``/runtime/tool-results``: the bearer's connector
+    must match the connection's, the connection must be within the bearer's
+    allowlist, and the session must be bound to the connection.
+    """
+    _, auth_connector, account_id, auth_connection_ids = auth
+    async with pool.acquire() as conn:
+        connection = await queries.get_connection(conn, body.connection_id, account_id=account_id)
+        _check_runtime_scope(auth_connector, connection.connector)
+        _check_runtime_connection_scope(auth_connection_ids, body.connection_id)
+        if not await queries.is_session_bound_to_connection(
+            conn,
+            connection_id=body.connection_id,
+            session_id=body.session_id,
+            account_id=account_id,
+        ):
+            raise ForbiddenError(
+                "session is not bound to this connection",
+                detail={"session_id": body.session_id, "connection_id": body.connection_id},
+            )
+        policy = await queries.get_session_outbound_attachment_policy(
+            conn, body.session_id, account_id=account_id
+        )
+        if policy is None or connection.connector not in policy.connectors:
+            return RuntimeAttestationVerifyResponse(policy=None)
+        requested = sorted({s.lower() for s in body.shas})
+        attested = await wf_queries.list_attested_shas(
+            conn,
+            account_id=account_id,
+            workflow_id=policy.workflow_id,
+            script_sha=policy.script_sha,
+            window_days=policy.window_days,
+            shas=requested,
+        )
+    verified = [s for s in requested if s in attested]
+    missing = [s for s in requested if s not in attested]
+    log.info(
+        "connector.attestation_verify",
+        session_id=body.session_id,
+        connection_id=body.connection_id,
+        connector=connection.connector,
+        verified=verified,
+        missing=missing,
+    )
+    return RuntimeAttestationVerifyResponse(policy=policy, verified=verified, missing=missing)
 
 
 @router.get(

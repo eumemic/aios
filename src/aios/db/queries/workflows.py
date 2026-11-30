@@ -2194,3 +2194,64 @@ async def sub_run_facts(
             }
         nodes.append(node)
     return {"nodes": nodes, "truncated": truncated}
+
+
+# Bound on the runs one attestation lookup scans (#2614): the newest N completed
+# runs of the pinned (workflow_id, script_sha) inside the window.
+ATTESTATION_RUN_SCAN_LIMIT = 200
+
+
+async def list_attested_shas(
+    conn: asyncpg.Connection[Any],
+    *,
+    account_id: str,
+    workflow_id: str,
+    script_sha: str,
+    window_days: int,
+    shas: list[str],
+) -> set[str]:
+    """The subset of ``shas`` attested by a recent completed run of the pinned gate.
+
+    A run attests a sha when it is a **registered** run of ``workflow_id`` (inline
+    runs carry ``workflow_id IS NULL`` and can never match), in ``account_id``,
+    ``status = 'completed'``, its ``script_sha`` equals the operator pin (an edited
+    workflow's runs carry a new sha and so never match), created within
+    ``window_days``, and among the newest :data:`ATTESTATION_RUN_SCAN_LIMIT` such
+    runs; and its ``output.attestations`` array holds an object whose ``sha256``
+    equals the sha (case-insensitively). Malformed output contributes nothing.
+    Served by ``wf_runs_workflow_idx (workflow_id, created_at DESC)``.
+    """
+    if not shas:
+        return set()
+    rows = await conn.fetch(
+        """
+        WITH runs AS (
+            SELECT output FROM wf_runs
+             WHERE account_id = $1
+               AND workflow_id = $2
+               AND script_sha = $3
+               AND status = 'completed'
+               AND created_at > now() - make_interval(days => $4)
+             ORDER BY created_at DESC
+             LIMIT $6
+        )
+        SELECT DISTINCT lower(a->>'sha256') AS sha
+          FROM runs,
+               jsonb_array_elements(
+                   CASE WHEN jsonb_typeof(runs.output) = 'object'
+                         AND jsonb_typeof(runs.output->'attestations') = 'array'
+                        THEN runs.output->'attestations'
+                        ELSE '[]'::jsonb END
+               ) AS a
+         WHERE jsonb_typeof(a) = 'object'
+           AND jsonb_typeof(a->'sha256') = 'string'
+           AND lower(a->>'sha256') = ANY($5::text[])
+        """,
+        account_id,
+        workflow_id,
+        script_sha,
+        window_days,
+        [s.lower() for s in shas],
+        ATTESTATION_RUN_SCAN_LIMIT,
+    )
+    return {r["sha"] for r in rows}

@@ -232,7 +232,11 @@ async def test_verify_error_refuses(server: _FakeServer, workspace: Path, status
         {"policy": {"kind": "require_attestation"}, "verified": "nope", "missing": []},
         {"policy": {"kind": "require_attestation", "workflow_id": "w"}, "missing": []},
         # verified incomplete even though missing is empty
-        {"policy": {"kind": "require_attestation", "workflow_id": "w"}, "verified": [], "missing": []},
+        {
+            "policy": {"kind": "require_attestation", "workflow_id": "w"},
+            "verified": [],
+            "missing": [],
+        },
     ],
 )
 async def test_malformed_verify_response_refuses(
@@ -261,7 +265,7 @@ async def test_oversize_refused(
 
 
 def test_copy_and_hash_refuses_symlink(tmp_path: Path) -> None:
-    from aios_connector_http.runner import _OutgateError, _copy_and_hash
+    from aios_connector_http.runner import _copy_and_hash, _OutgateError
 
     (tmp_path / "real").write_bytes(b"x")
     (tmp_path / "link").symlink_to(tmp_path / "real")
