@@ -38,6 +38,7 @@ async def create(body: AgentCreate, pool: PoolDep, account_id: AccountIdDep) -> 
         window_max=body.window_max,
         preempt_policy=body.preempt_policy,
         output_style=body.output_style,
+        outbound_attachment_policy=body.outbound_attachment_policy,
         account_id=account_id,
     )
 
@@ -122,6 +123,11 @@ async def update(
         window_max=body.window_max,
         preempt_policy=body.preempt_policy,
         output_style=body.output_style,
+        outbound_attachment_policy=(
+            body.outbound_attachment_policy
+            if "outbound_attachment_policy" in body.model_fields_set
+            else ...
+        ),
         account_id=account_id,
     )
 

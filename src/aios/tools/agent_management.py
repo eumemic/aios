@@ -110,8 +110,21 @@ def _agent_echo(agent: Agent) -> dict[str, Any]:
 
 def _drop_litellm_extra(schema: dict[str, Any]) -> None:
     """``json_schema_extra`` hook: remove ``litellm_extra`` from the emitted JSON schema
-    so the model never sees the model-routing field (the #823 tripwire's contract)."""
-    schema.get("properties", {}).pop("litellm_extra", None)
+    so the model never sees the model-routing field (the #823 tripwire's contract).
+
+    Also withholds the operator-only ``outbound_attachment_policy`` (#2614): a
+    session may never author the gate that constrains it, so the field is not
+    advertised and any attempt to pass it is refused with a 403 by the handler."""
+    props = schema.get("properties", {})
+    props.pop("litellm_extra", None)
+    props.pop("outbound_attachment_policy", None)
+
+
+def _reject_policy_arg(tool_name: str, arguments: dict[str, Any]) -> None:
+    """#2614: refuse (403) any tool call that so much as names the policy field —
+    including an explicit ``null`` clear — from any session, the target's own included."""
+    if "outbound_attachment_policy" in arguments:
+        agents_service.reject_session_policy_write(tool_name)
 
 
 class _CreateAgentArgs(AgentCreate):
@@ -196,6 +209,7 @@ class _ResolveRoleArgs(BaseModel):
 
 async def create_agent_handler(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
     pool = runtime.require_pool()
+    _reject_policy_arg("create_agent", arguments)
     account_id = await sessions_service.load_session_account_id(pool, session_id)
     body = tool_input(_CreateAgentArgs, arguments)
     agent = await agents_service.create_agent(
@@ -223,6 +237,7 @@ async def create_agent_handler(session_id: str, arguments: dict[str, Any]) -> di
 
 async def update_agent_handler(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
     pool = runtime.require_pool()
+    _reject_policy_arg("update_agent", arguments)
     account_id = await sessions_service.load_session_account_id(pool, session_id)
     args = tool_input(_UpdateAgentArgs, arguments)
     agent = await agents_service.update_agent(

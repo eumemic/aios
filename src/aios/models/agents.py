@@ -28,6 +28,7 @@ from pydantic import (
 
 from aios.actors import Actor
 from aios.logging import get_logger
+from aios.models.outbound_attachment_policy import OutboundAttachmentPolicy
 from aios.models.skills import AgentSkillRef
 from aios.models.target_urls import OutboundTargetBlockedError, validate_outbound_target_url
 from aios.models.vaults import SECRET_NAME_RE
@@ -1266,6 +1267,17 @@ class AgentCreate(BaseModel):
             "assembled at step time only — never persisted to the transcript."
         ),
     )
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = Field(
+        default=None,
+        description=(
+            "Outbound-attachment gate (#2614). When set, every attachment this "
+            "agent sends through one of the listed connectors must carry a gate "
+            "attestation from a completed run of the pinned workflow/script_sha; "
+            "otherwise the send is refused. Operator-only: settable via "
+            "PUT /v1/agents/{id}; the create_agent/update_agent tools refuse it. "
+            "On update: omitted keeps the current value, null clears it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_http_servers(self) -> AgentCreate:
@@ -1304,6 +1316,17 @@ class AgentUpdate(BaseModel):
     window_max: int | None = Field(default=None, ge=1)
     preempt_policy: PreemptPolicy | None = None
     output_style: OutputStyle | None = None
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = Field(
+        default=None,
+        description=(
+            "Outbound-attachment gate (#2614). When set, every attachment this "
+            "agent sends through one of the listed connectors must carry a gate "
+            "attestation from a completed run of the pinned workflow/script_sha; "
+            "otherwise the send is refused. Operator-only: settable via "
+            "PUT /v1/agents/{id}; the create_agent/update_agent tools refuse it. "
+            "On update: omitted keeps the current value, null clears it."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_http_servers(self) -> AgentUpdate:
@@ -1339,6 +1362,7 @@ class Agent(BaseModel):
     window_max: int
     preempt_policy: PreemptPolicy = "wait"
     output_style: OutputStyle = "default"
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = None
     created_by: Actor | None = None
     created_at: datetime
     updated_at: datetime
@@ -1362,6 +1386,7 @@ class AgentVersion(BaseModel):
     window_max: int
     preempt_policy: PreemptPolicy = "wait"
     output_style: OutputStyle = "default"
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = None
     created_at: datetime
 
 

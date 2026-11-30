@@ -7,6 +7,7 @@ the full history.
 
 from __future__ import annotations
 
+from types import EllipsisType
 from typing import Any
 
 import asyncpg
@@ -38,6 +39,7 @@ from aios.models.attenuation import (
     surface_diff,
     surface_of,
 )
+from aios.models.outbound_attachment_policy import OutboundAttachmentPolicy
 from aios.models.skills import AgentSkillRef
 from aios.services import skills as skills_service
 from aios.services.litellm_params import OPENAI_REQUEST_PARAMS
@@ -351,6 +353,7 @@ async def create_agent(
     window_max: int,
     preempt_policy: PreemptPolicy = "wait",
     output_style: OutputStyle = "default",
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = None,
     creator_session_id: str | None = None,
 ) -> Agent:
     """Create a new agent at version 1.
@@ -365,6 +368,8 @@ async def create_agent(
     spawn-edge reclamp (``workflows/step.py``) independently re-clamps the agent's
     surface ⊆ the run at spawn time and is unchanged by this path.
     """
+    if creator_session_id is not None and outbound_attachment_policy is not None:
+        reject_session_policy_write("create_agent")
     if creator_session_id is not None:
         # #1636: the model-binding privilege. A ``creator_session_id`` IS a
         # self-authoring (non-operator) principal — it may not bind a ``workflow:``
@@ -400,6 +405,7 @@ async def create_agent(
             window_max=window_max,
             preempt_policy=preempt_policy,
             output_style=output_style,
+            outbound_attachment_policy=outbound_attachment_policy,
             account_id=account_id,
         )
 
@@ -452,6 +458,21 @@ async def archive_agent(pool: asyncpg.Pool[Any], agent_id: str, *, account_id: s
         await queries.archive_agent(conn, agent_id, account_id=account_id)
 
 
+def reject_session_policy_write(tool_name: str) -> None:
+    """Refuse a session-originated write of ``outbound_attachment_policy`` (#2614).
+
+    The policy exists to constrain an agent that ignores its own prompt; if a
+    session could edit it, the agent could lift its own gate. Only the operator
+    HTTP plane (``PUT /v1/agents/{id}``, no session principal) may write it.
+    """
+    raise ForbiddenError(
+        f"outbound_attachment_policy cannot be set, changed or cleared via the "
+        f"{tool_name} tool: it is an operator-only control (set it with "
+        f"PUT /v1/agents/{{id}} using an operator API key)",
+        detail={"field": "outbound_attachment_policy"},
+    )
+
+
 async def update_agent(
     pool: asyncpg.Pool[Any],
     agent_id: str,
@@ -473,6 +494,7 @@ async def update_agent(
     window_max: int | None = None,
     preempt_policy: PreemptPolicy | None = None,
     output_style: OutputStyle | None = None,
+    outbound_attachment_policy: OutboundAttachmentPolicy | None | EllipsisType = ...,
     editor_session_id: str | None = None,
 ) -> Agent:
     """Update an agent in place, creating a new immutable version (optimistic
@@ -484,6 +506,12 @@ async def update_agent(
     while additions remain bounded by the editor; a breach raises :class:`ForbiddenError`.
     With no editor (the HTTP/operator path) anything may be updated.
     """
+    if editor_session_id is not None and not isinstance(
+        outbound_attachment_policy, EllipsisType
+    ):
+        # #2614: no session — the target agent's own included — may set,
+        # change or clear the gate that constrains it.
+        reject_session_policy_write("update_agent")
     if editor_session_id is not None:
         # #1636: reject privileged bindings before any database access.
         enforce_workflow_binding_privilege(model)
@@ -540,6 +568,7 @@ async def update_agent(
             window_max=window_max,
             preempt_policy=preempt_policy,
             output_style=output_style,
+            outbound_attachment_policy=outbound_attachment_policy,
             account_id=account_id,
         )
     _log_agent_update(current, updated, editor_session_id=editor_session_id)
