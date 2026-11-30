@@ -12,8 +12,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from aios_connector_http import (
     Attachment,
@@ -272,7 +272,18 @@ def workspace_path(tmp_path: Path) -> Path:
 def consumer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _PathConsumer:
     monkeypatch.setenv("AIOS_WORKSPACE_ROOT", str(tmp_path))
     c = _PathConsumer(tmp_path)
-    c._client = AsyncMock()
+    # A real client whose transport answers the outbound-attachment gate's
+    # verify probe (#2614) with "no policy" — the pre-gate behaviour.
+    from aios_sdk import Client
+
+    client = Client(base_url="http://x", token="aios_runtime_x")
+    client.set_async_httpx_client(
+        httpx.AsyncClient(
+            base_url="http://x",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"policy": None})),
+        )
+    )
+    c._client = client
     return c
 
 
