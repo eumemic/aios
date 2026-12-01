@@ -410,7 +410,7 @@ class TestOutboundAttachmentPolicyOperatorOnly:
         # Any editor_session_id path, even one bypassing the tool handler.
         with pytest.raises(ForbiddenError, match="operator-only"):
             await agents_service.update_agent(
-                object(),  # type: ignore[arg-type]
+                object(),
                 "agt_1",
                 account_id="acc_x",
                 expected_version=1,
