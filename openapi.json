@@ -10231,6 +10231,66 @@
         }
       }
     },
+    "/v1/connectors/runtime/attestations/verify": {
+      "post": {
+        "tags": [
+          "connectors"
+        ],
+        "summary": "Verify Runtime Attestations",
+        "description": "Outbound-attachment gate check (#2617), called by the connector SDK before a\nsend that carries files.\n\nReturns ``{\"policy\": null}`` when the session's agent has no\n``outbound_attachment_policy`` or the policy does not name the caller's connector\ntype. Otherwise returns the policy plus which of ``shas`` are attested: a sha is\nattested when it appears in ``output.attestations[*].sha256`` of one of the newest\n200 ``completed`` runs of the pinned ``workflow_id`` whose ``script_sha`` equals the\npin, created within ``window_days``. Inline runs (no ``workflow_id``) never attest.\n\nAuthorization: a connector-runtime bearer, as for ``/runtime/calls``; the session\nmust belong to the bearer's account.",
+        "operationId": "verify_connector_runtime_attestations",
+        "parameters": [
+          {
+            "name": "Authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttestationVerifyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttestationVerifyResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/connectors/runtime/calls": {
       "get": {
         "tags": [
@@ -13101,6 +13161,27 @@
             "title": "Output Style",
             "default": "default"
           },
+          "outbound_attachment_policy": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RequireAttestationPolicy"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "require_attestation": "#/components/schemas/RequireAttestationPolicy"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbound Attachment Policy"
+          },
           "created_by": {
             "anyOf": [
               {
@@ -13514,6 +13595,28 @@
               }
             ],
             "title": "Output Style"
+          },
+          "outbound_attachment_policy": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RequireAttestationPolicy"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "require_attestation": "#/components/schemas/RequireAttestationPolicy"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbound Attachment Policy",
+            "description": "Operator-only outbound-attachment gate (#2617). Omitted preserves the current policy; an explicit null clears it. Connector sends carrying a file are refused unless the file's sha256 is attested by a recent completed run of the pinned workflow (see RequireAttestationPolicy)."
           }
         },
         "additionalProperties": false,
@@ -13607,6 +13710,27 @@
             ],
             "title": "Output Style",
             "default": "default"
+          },
+          "outbound_attachment_policy": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RequireAttestationPolicy"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "require_attestation": "#/components/schemas/RequireAttestationPolicy"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outbound Attachment Policy"
           },
           "created_at": {
             "type": "string",
@@ -13714,6 +13838,78 @@
         ],
         "title": "AsAgent",
         "description": "An agent version whose surface an operator re-rooted a sub-run to\n(``invoke_workflow``'s ``as_agent``), so an eval arm runs with the authority that\nagent would give it."
+      },
+      "AttestationVerifyRequest": {
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Session Id"
+          },
+          "shas": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 256,
+            "title": "Shas"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_id",
+          "shas"
+        ],
+        "title": "AttestationVerifyRequest",
+        "description": "Body for ``POST /v1/connectors/runtime/attestations/verify`` (#2617)."
+      },
+      "AttestationVerifyResponse": {
+        "properties": {
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequireAttestationPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "verified": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified"
+          },
+          "missing": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Missing"
+          }
+        },
+        "type": "object",
+        "required": [
+          "policy"
+        ],
+        "title": "AttestationVerifyResponse",
+        "description": "``policy`` is null when no gate applies; otherwise ``verified`` / ``missing``\npartition the requested ``shas`` (lower-cased, de-duplicated, request order)."
       },
       "AttributedUsage": {
         "properties": {
@@ -18509,6 +18705,49 @@
         ],
         "title": "RequireApproval",
         "description": "Admit only chat IDs promoted by an operator; others become pending."
+      },
+      "RequireAttestationPolicy": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "const": "require_attestation",
+            "title": "Kind",
+            "default": "require_attestation"
+          },
+          "workflow_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Workflow Id"
+          },
+          "script_sha": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Script Sha"
+          },
+          "connectors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Connectors"
+          },
+          "window_days": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Window Days",
+            "default": 14
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "workflow_id",
+          "script_sha",
+          "connectors"
+        ],
+        "title": "RequireAttestationPolicy",
+        "description": "Outbound-attachment gate (#2617): every file a connector send carries must\nmatch a ``sha256`` attested by a recent completed run of an operator-pinned\nworkflow.\n\nThe connector SDK (``aios_connector_http`` runner) copies each ``SandboxPath``\nattachment once, hashes the copy, and asks\n``POST /v1/connectors/runtime/attestations/verify`` which of those hashes are\nattested. Attested means: the hash appears in ``output.attestations[*].sha256``\nof a ``wf_runs`` row with ``workflow_id`` = ``workflow_id``, ``script_sha`` =\n``script_sha``, ``status = 'completed'``, created within ``window_days``.\n\n**Gate workflow contract.** The pinned workflow returns\n``{\"attestations\": [{\"sha256\": str, \"filename\": str, \"gates_passed\": [str, ...]}]}``\nand hashes **what it built** (the exact bytes it wrote), so the agent sends that\noutput unchanged. Run records are platform-held, so the agent cannot forge them.\n\nOperator-only: settable via ``PUT /v1/agents/{id}``; the ``create_agent`` /\n``update_agent`` model tools refuse it with 403. Scope boundary (v1): the\npolicy binds only the agent that carries it."
       },
       "RunCompletionSource": {
         "properties": {

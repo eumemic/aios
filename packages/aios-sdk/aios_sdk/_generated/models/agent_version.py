@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from ..models.agent_version_litellm_extra import AgentVersionLitellmExtra
     from ..models.http_server_spec import HttpServerSpec
     from ..models.mcp_server_spec import McpServerSpec
+    from ..models.require_attestation_policy import RequireAttestationPolicy
     from ..models.ssh_server_spec import SshServerSpec
     from ..models.tool_spec import ToolSpec
 
@@ -44,6 +45,7 @@ class AgentVersion:
         litellm_extra (AgentVersionLitellmExtra | Unset):
         preempt_policy (AgentVersionPreemptPolicy | Unset):  Default: AgentVersionPreemptPolicy.WAIT.
         output_style (AgentVersionOutputStyle | Unset):  Default: AgentVersionOutputStyle.DEFAULT.
+        outbound_attachment_policy (None | RequireAttestationPolicy | Unset):
     """
 
     agent_id: str
@@ -61,9 +63,12 @@ class AgentVersion:
     litellm_extra: AgentVersionLitellmExtra | Unset = UNSET
     preempt_policy: AgentVersionPreemptPolicy | Unset = AgentVersionPreemptPolicy.WAIT
     output_style: AgentVersionOutputStyle | Unset = AgentVersionOutputStyle.DEFAULT
+    outbound_attachment_policy: None | RequireAttestationPolicy | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        from ..models.require_attestation_policy import RequireAttestationPolicy
+
         agent_id = self.agent_id
 
         version = self.version
@@ -121,6 +126,14 @@ class AgentVersion:
         if not isinstance(self.output_style, Unset):
             output_style = self.output_style.value
 
+        outbound_attachment_policy: dict[str, Any] | None | Unset
+        if isinstance(self.outbound_attachment_policy, Unset):
+            outbound_attachment_policy = UNSET
+        elif isinstance(self.outbound_attachment_policy, RequireAttestationPolicy):
+            outbound_attachment_policy = self.outbound_attachment_policy.to_dict()
+        else:
+            outbound_attachment_policy = self.outbound_attachment_policy
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -148,6 +161,8 @@ class AgentVersion:
             field_dict["preempt_policy"] = preempt_policy
         if output_style is not UNSET:
             field_dict["output_style"] = output_style
+        if outbound_attachment_policy is not UNSET:
+            field_dict["outbound_attachment_policy"] = outbound_attachment_policy
 
         return field_dict
 
@@ -157,6 +172,7 @@ class AgentVersion:
         from ..models.agent_version_litellm_extra import AgentVersionLitellmExtra
         from ..models.http_server_spec import HttpServerSpec
         from ..models.mcp_server_spec import McpServerSpec
+        from ..models.require_attestation_policy import RequireAttestationPolicy
         from ..models.ssh_server_spec import SshServerSpec
         from ..models.tool_spec import ToolSpec
 
@@ -237,6 +253,29 @@ class AgentVersion:
         else:
             output_style = AgentVersionOutputStyle(_output_style)
 
+        def _parse_outbound_attachment_policy(
+            data: object,
+        ) -> None | RequireAttestationPolicy | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                outbound_attachment_policy_type_0 = RequireAttestationPolicy.from_dict(
+                    data
+                )
+
+                return outbound_attachment_policy_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(None | RequireAttestationPolicy | Unset, data)
+
+        outbound_attachment_policy = _parse_outbound_attachment_policy(
+            d.pop("outbound_attachment_policy", UNSET)
+        )
+
         agent_version = cls(
             agent_id=agent_id,
             version=version,
@@ -253,6 +292,7 @@ class AgentVersion:
             litellm_extra=litellm_extra,
             preempt_policy=preempt_policy,
             output_style=output_style,
+            outbound_attachment_policy=outbound_attachment_policy,
         )
 
         agent_version.additional_properties = d

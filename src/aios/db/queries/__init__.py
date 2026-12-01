@@ -460,6 +460,11 @@ from .cancel import (  # noqa: E402
     list_unharvested_session_cancel_markers,
     mark_session_cancel_marker_harvested,
 )
+from .attestations import (  # noqa: E402
+    ATTESTATION_RUN_LIMIT,
+    get_session_outbound_attachment_policy,
+    list_attested_shas,
+)
 from .connections import (  # noqa: E402
     ActiveBinding,
     _row_to_connection,
@@ -488,6 +493,7 @@ from .connections import (  # noqa: E402
     list_connection_changes,
     list_connection_changes_with_horizon,
     list_connection_tools_for_session,
+    list_known_connector_types,
     list_connections,
     list_recent_chat_ids,
     list_routing_rules_for_connection,
@@ -832,6 +838,9 @@ from .vaults import (  # noqa: E402
 )
 
 __all__ = [
+    "ATTESTATION_RUN_LIMIT",
+    "get_session_outbound_attachment_policy",
+    "list_attested_shas",
     "_SESSION_ACTIVE_EXPR",
     "_SESSION_ERRORED_EXPR",
     "_SESSION_STATUS_EXPR",
@@ -1071,6 +1080,7 @@ __all__ = [
     "list_connection_changes",
     "list_connection_changes_with_horizon",
     "list_connection_tools_for_session",
+    "list_known_connector_types",
     "list_connections",
     "list_environments",
     "list_fresh_open_browser_grant_accounts",

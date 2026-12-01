@@ -31,6 +31,8 @@ from .allow_all import AllowAll
 from .allow_list import AllowList
 from .allow_senders import AllowSenders
 from .as_agent import AsAgent
+from .attestation_verify_request import AttestationVerifyRequest
+from .attestation_verify_response import AttestationVerifyResponse
 from .attributed_usage import AttributedUsage
 from .await_response import AwaitResponse
 from .await_response_error_type_0 import AwaitResponseErrorType0
@@ -234,6 +236,7 @@ from .rebuilt_request_request import RebuiltRequestRequest
 from .recent_chat import RecentChat
 from .request_ref import RequestRef
 from .require_approval import RequireApproval
+from .require_attestation_policy import RequireAttestationPolicy
 from .run_completion_source import RunCompletionSource
 from .run_completion_source_replace import RunCompletionSourceReplace
 from .run_completion_source_replace_statuses_item import (
@@ -473,6 +476,8 @@ __all__ = (
     "AllowList",
     "AllowSenders",
     "AsAgent",
+    "AttestationVerifyRequest",
+    "AttestationVerifyResponse",
     "AttributedUsage",
     "AwaitingToolCall",
     "AwaitingToolCallKind",
@@ -650,6 +655,7 @@ __all__ = (
     "RecentChat",
     "RequestRef",
     "RequireApproval",
+    "RequireAttestationPolicy",
     "RunCompletionSource",
     "RunCompletionSourceReplace",
     "RunCompletionSourceReplaceStatusesItem",
