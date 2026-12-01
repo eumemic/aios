@@ -60,6 +60,7 @@ import hashlib
 import inspect
 import json
 import os
+import shutil
 import signal as _signal
 import stat as _stat
 import tempfile
@@ -107,6 +108,9 @@ from aios_sdk._generated.models.tools_schema_update_tools_item import (
 from aios_sdk._generated.types import Unset
 from ulid import ULID
 
+from .attestation_gate import AttachmentGateRefused
+from .attestation_gate import apply_gate as _apply_attachment_gate
+from .attestation_gate import collect_paths as _collect_gate_paths
 from .healthcheck import heartbeat_max_age_seconds, resolve_heartbeat_path
 from .sandbox import _SandboxPathMarker, resolve_sandbox_path
 from .schema import derive_tool_spec
@@ -2522,6 +2526,38 @@ class HttpConnector:
                 is_error=True,
             )
             return
+        # #2617 outbound-attachment gate: only for calls carrying files.
+        gate_temp_dir: str | None = None
+        if meta.sandbox_params and _collect_gate_paths(meta.sandbox_params, args):
+            try:
+                gate = await _apply_attachment_gate(
+                    client.get_async_httpx_client(),
+                    session_id=session_id,
+                    sandbox_params=meta.sandbox_params,
+                    args=args,
+                )
+            except AttachmentGateRefused as exc:
+                log.warning(
+                    "connector.tool_call.failed",
+                    name=name,
+                    tool_call_id=tool_call_id,
+                    session_id=session_id,
+                    reason="attachment_gate",
+                    error=str(exc),
+                )
+                error_content = json.dumps({"error": str(exc), "code": "attachment_not_attested"})
+                await self._mark_answered(tool_call_id, error_content)
+                await self._post_tool_result(
+                    client,
+                    connection_id=connection_id,
+                    session_id=session_id,
+                    tool_call_id=tool_call_id,
+                    content=error_content,
+                    is_error=True,
+                )
+                return
+            args = gate.args
+            gate_temp_dir = gate.temp_dir
         try:
             result = await meta.fn(**args)
         except Exception as exc:
@@ -2595,6 +2631,9 @@ class HttpConnector:
                 is_error=True,
             )
             return
+        finally:
+            if gate_temp_dir is not None:
+                shutil.rmtree(gate_temp_dir, ignore_errors=True)
         if not isinstance(result, str | list):
             result = json.dumps(result)
         # Persist the (side-effecting) tool result BEFORE the result POST.

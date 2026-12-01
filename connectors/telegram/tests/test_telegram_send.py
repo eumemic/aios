@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from aios_connector_http import HttpConnector
 from telegram import InputFile
@@ -355,7 +356,16 @@ async def test_telegram_send_dispatch_resolves_sandbox_path(
     ws = (tmp_path / "acc-1" / "sess-1").resolve()
     ws.mkdir(parents=True)
     (ws / "cat.jpg").write_bytes(b"x")
-    connector._client = AsyncMock()
+    # #2617: the attachment gate asks verify first; a 404 (endpoint not
+    # deployed) means no policy, so the send proceeds unchanged.
+    connector._client = MagicMock(
+        get_async_httpx_client=MagicMock(
+            return_value=httpx.AsyncClient(
+                base_url="http://x",
+                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+            )
+        )
+    )
 
     async def _noop_result(*_args: Any, **_kwargs: Any) -> None:
         return None

@@ -12,8 +12,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from aios_signal.connector import SignalConnector, _build_send_params
@@ -124,7 +125,16 @@ async def test_signal_send_dispatch_resolves_sandbox_path(
     ws = (tmp_path / "acc-1" / "sess-1").resolve()
     ws.mkdir(parents=True)
     (ws / "cat.jpg").write_bytes(b"x")
-    connector._client = AsyncMock()
+    # #2617: the attachment gate asks verify first; a 404 (endpoint not
+    # deployed) means no policy, so the send proceeds unchanged.
+    connector._client = MagicMock(
+        get_async_httpx_client=MagicMock(
+            return_value=httpx.AsyncClient(
+                base_url="http://x",
+                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+            )
+        )
+    )
 
     # The dispatch_call → _post_tool_result path hits the generated SDK
     # op which doesn't tolerate an AsyncMock client; override with a
