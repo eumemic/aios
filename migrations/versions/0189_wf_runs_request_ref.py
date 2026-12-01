@@ -31,12 +31,9 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     op.execute(
-        "ALTER TABLE wf_runs ADD COLUMN request_ref_session_id text, "
-        "ADD COLUMN request_ref_id text"
+        "ALTER TABLE wf_runs ADD COLUMN request_ref_session_id text, ADD COLUMN request_ref_id text"
     )
 
 
 def downgrade() -> None:
-    op.execute(
-        "ALTER TABLE wf_runs DROP COLUMN request_ref_session_id, DROP COLUMN request_ref_id"
-    )
+    op.execute("ALTER TABLE wf_runs DROP COLUMN request_ref_session_id, DROP COLUMN request_ref_id")

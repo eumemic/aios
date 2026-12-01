@@ -162,7 +162,7 @@ class _UpdateAgentArgs(AgentUpdate):
     agent_id: str
     # #2617: re-typed open so ANY value (even a malformed one) reaches the handler's
     # explanatory 403 rather than a schema refusal; the handler never forwards it.
-    outbound_attachment_policy: Any = Field(  # type: ignore[assignment]
+    outbound_attachment_policy: Any = Field(
         default=None,
         description="Operator-only. Any request containing this field is refused (403).",
     )

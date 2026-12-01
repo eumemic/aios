@@ -23,7 +23,7 @@ Full surface-attenuation / spawn-edge behavior is covered by the integration tes
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
@@ -365,7 +365,7 @@ class TestReturnShape:
 class TestOutboundAttachmentPolicyOperatorOnly:
     """#2617: the outbound-attachment gate is operator-only; the model tools 403 on it."""
 
-    _POLICY: dict[str, Any] = {
+    _POLICY: ClassVar[dict[str, Any]] = {
         "kind": "require_attestation",
         "workflow_id": "wf_gate",
         "script_sha": "abc",
