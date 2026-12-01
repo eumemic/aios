@@ -180,13 +180,18 @@ class TestGate:
         assert data == HANDMADE
         assert path == (ws / "cv.docx").resolve()  # args unchanged without a policy
 
-    async def test_verify_404_means_not_deployed_and_sends(self, ws: Path) -> None:
+    async def test_verify_404_fails_closed(self, ws: Path) -> None:
+        # A 404 is ambiguous (unknown/deleted session, routing regression, or an
+        # undeployed endpoint); it must never bypass an active policy.
         (ws / "cv.docx").write_bytes(HANDMADE)
         fake = _FakeVerify(policy=_POLICY, attested=set())
         fake.status = 404
         s = _sender(fake)
         await _send(s, ws, "/workspace/cv.docx")
-        assert s.tool_results == [{"content": "sent", "is_error": False}]
+        assert s.sent == []
+        assert s.tool_results[0]["is_error"] is True
+        err = json.loads(s.tool_results[0]["content"])["error"]
+        assert "cv.docx" in err and "404" in err
 
     async def test_text_only_send_never_calls_verify(self, ws: Path) -> None:
         fake = _FakeVerify(policy=_POLICY, attested=set())

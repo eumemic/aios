@@ -47,13 +47,17 @@ and sends the copy only if every hash is verified. Any failure refuses the send 
 attachment <name> (sha256 <hex>) has no gate attestation: run <workflow> and send its output unchanged
 ```
 
-A 404 from verify means the endpoint is not deployed yet (no policy can exist), and
-the send proceeds.
+Only an explicit `{"policy": null}` from verify lets an ungated send through. Any
+other response — including a 404 (unknown/archived session, routing regression, or an
+endpoint that is not deployed) — refuses the send; a 404 is never read as "no policy".
 
 ## Rollout order
 
-1. Deploy connector images with the new SDK (verify 404 → unchanged behavior).
-2. Deploy the server (migration 0197 + verify endpoint).
+1. Deploy the server (migration 0197 + verify endpoint). Old connector images never
+   call verify, so this is unchanged behavior; with no policy set, verify answers
+   `{"policy": null}`.
+2. Deploy connector images with the new SDK. Do not deploy them against a server
+   without the verify endpoint: they fail closed, refusing every file send.
 3. The operator sets the policy on the agent.
 
 ## Scope boundary (v1)

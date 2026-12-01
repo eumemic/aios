@@ -11,8 +11,12 @@ after ``_resolve_sandbox_paths`` and before the tool body, only when the call
 carries at least one ``SandboxPath`` argument:
 
 1. ``POST /v1/connectors/runtime/attestations/verify`` with ``shas: []`` to learn
-   the policy. ``{"policy": null}`` (or a 404: the endpoint is not deployed yet,
-   so no policy can exist) → the call proceeds unchanged.
+   the policy. ``{"policy": null}`` → the call proceeds unchanged. Only an
+   explicit, well-formed ``policy: null`` body means "no gate"; every other
+   response — including **any 404** — refuses the send. A 404 is ambiguous (an
+   unknown/archived session, a routing regression, or an undeployed endpoint), so
+   it is never read as "no policy". Rollout therefore deploys the server (which
+   answers ``policy: null`` for unpinned agents) before the connector SDK.
 2. Otherwise each resolved file is copied **once** into a per-call
    ``tempfile.mkdtemp()`` (opened ``O_NOFOLLOW``, refused over 100 MiB) and the
    copy is hashed, so the bytes checked are the bytes sent (no swap between
@@ -91,18 +95,15 @@ def collect_paths(sandbox_params: tuple[tuple[str, str], ...], args: dict[str, A
 async def _verify(
     http: httpx.AsyncClient, session_id: str, shas: list[str]
 ) -> dict[str, Any] | None:
-    """POST verify. ``None`` means "no policy" (``policy: null`` or a 404).
+    """POST verify. ``None`` means "no policy" — only an explicit ``policy: null``.
 
     Raises :class:`AttachmentGateRefused` (with a bare reason; the caller wraps it)
-    on any transport error, non-200, or malformed body.
+    on any transport error, non-200 (404 included: fail closed), or malformed body.
     """
     try:
         response = await http.post(VERIFY_PATH, json={"session_id": session_id, "shas": shas})
     except httpx.HTTPError as exc:
         raise AttachmentGateRefused(f"gate verify unreachable: {exc!r}") from exc
-    if response.status_code == 404:
-        # The endpoint isn't deployed yet, so no policy can exist (#2617 rollout).
-        return None
     if response.status_code != 200:
         raise AttachmentGateRefused(f"gate verify returned HTTP {response.status_code}")
     try:

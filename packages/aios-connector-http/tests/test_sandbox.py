@@ -273,13 +273,15 @@ def workspace_path(tmp_path: Path) -> Path:
 def consumer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _PathConsumer:
     monkeypatch.setenv("AIOS_WORKSPACE_ROOT", str(tmp_path))
     c = _PathConsumer(tmp_path)
-    # #2617: the attachment gate asks verify first; a 404 (endpoint not
-    # deployed) means no policy, so dispatch proceeds unchanged.
+    # #2617: the attachment gate asks verify first; verify answering
+    # ``policy: null`` (no gate) lets dispatch proceed unchanged.
     c._client = MagicMock(
         get_async_httpx_client=MagicMock(
             return_value=httpx.AsyncClient(
                 base_url="http://x",
-                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(200, json={"policy": None})
+                ),
             )
         )
     )

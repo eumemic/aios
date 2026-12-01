@@ -356,13 +356,15 @@ async def test_telegram_send_dispatch_resolves_sandbox_path(
     ws = (tmp_path / "acc-1" / "sess-1").resolve()
     ws.mkdir(parents=True)
     (ws / "cat.jpg").write_bytes(b"x")
-    # #2617: the attachment gate asks verify first; a 404 (endpoint not
-    # deployed) means no policy, so the send proceeds unchanged.
+    # #2617: the attachment gate asks verify first; verify answering
+    # ``policy: null`` (no gate) lets the send proceed unchanged.
     connector._client = MagicMock(
         get_async_httpx_client=MagicMock(
             return_value=httpx.AsyncClient(
                 base_url="http://x",
-                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(200, json={"policy": None})
+                ),
             )
         )
     )
