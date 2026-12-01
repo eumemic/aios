@@ -1710,7 +1710,9 @@ class DockerBackend:
             raw_tags = json.loads(parts[1])
             created = datetime.fromisoformat(parts[2].strip())
         except ValueError as err:
-            raise SandboxBackendError(f"docker image inspect: unparseable output for {ref}") from err
+            raise SandboxBackendError(
+                f"docker image inspect: unparseable output for {ref}"
+            ) from err
         if raw_tags is not None and not isinstance(raw_tags, list):
             raise SandboxBackendError(f"docker image inspect: unparseable RepoTags for {ref}")
         if created.tzinfo is None:

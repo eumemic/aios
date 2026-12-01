@@ -3346,7 +3346,7 @@ class SandboxRegistry:
                                 continue
                         else:
                             log.info(
-                            "sandbox.live_residue",
+                                "sandbox.live_residue",
                                 session_id=sid,
                                 image_id=v.image.image_id,
                                 outcome="kept",

@@ -1296,7 +1296,7 @@ def captured_logs() -> Iterator[list[dict[str, Any]]]:
     import structlog
 
     with structlog.testing.capture_logs() as logs:
-        yield logs
+        yield cast(list[dict[str, Any]], logs)
 
 
 @pytest.mark.asyncio
@@ -1453,7 +1453,12 @@ async def test_pool_reclaim_log_reports_dangling_managed_bytes(
     backend = FakeBackend()
     registry = SandboxRegistry(backend=backend)
     dangling = GcImageVerdict(
-        ManagedImage("sha256:d", (), None, 7_000, {}), "sess_x", False, "sha256:d", "remove", "residue"
+        ManagedImage("sha256:d", (), None, 7_000, {}),
+        "sess_x",
+        False,
+        "sha256:d",
+        "remove",
+        "residue",
     )
     await registry._gc_pool_budget_pass([dangling], {}, 10**12, get_settings().instance_id)
     (event,) = [e for e in captured_logs if e.get("event") == "sandbox.snapshot_pool_reclaim"]
