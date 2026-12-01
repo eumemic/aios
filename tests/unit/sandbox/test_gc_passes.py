@@ -20,7 +20,7 @@ from aios.config import get_settings
 from aios.errors import NotFoundError
 from aios.harness import runtime
 from aios.ids import make_id
-from aios.sandbox.backends.base import ManagedImage, ManagedSandboxRef
+from aios.sandbox.backends.base import ImageGcFacts, ManagedImage, ManagedSandboxRef
 from aios.sandbox.registry import GcImageVerdict, SandboxRegistry, SessionSnapshotState
 from aios.sandbox.snapshot_store import TarballStore
 from aios.sandbox.spec import snapshot_tag
@@ -1234,3 +1234,232 @@ async def test_both_chain_probes_fail_never_accounts_zero(fake_pool: None) -> No
     verdict = _based_verdict("sess_x", view_bytes=2 * 1000**3)
 
     assert await _pool_used(backend, verdict) == 2 * 1000**3
+
+
+# ─── live-session flatten-predecessor residue reclaim (aios#2615) ─────────────
+
+
+def _live_residue_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    image_ids: tuple[str, ...] = ("sha256:old",),
+    *,
+    enabled: bool = True,
+    age: timedelta = timedelta(hours=2),
+    repo_tags: tuple[str, ...] = (),
+    snapshot_ref: str | None = None,
+) -> tuple[FakeBackend, SandboxRegistry, list[GcImageVerdict], dict[str, SessionSnapshotState]]:
+    from tests.helpers.sandbox import make_handle
+
+    host = get_settings().instance_id
+    monkeypatch.setattr(get_settings(), "sandbox_live_residue_reclaim", enabled)
+    backend = FakeBackend()
+    registry = SandboxRegistry(backend=backend)
+    registry._handles["sess_x"] = make_handle(session_id="sess_x")
+    tag = snapshot_tag(host, "sess_x")
+    state = replace(
+        _state("sess_x", dormant=False),
+        snapshot_ref=snapshot_ref if snapshot_ref is not None else tag,
+    )
+    registry._fresh_session_state = AsyncMock(return_value=state)  # type: ignore[method-assign]
+    labels = {
+        "aios.managed": "true",
+        "aios.instance_id": host,
+        "aios.session_id": "sess_x",
+    }
+    verdicts: list[GcImageVerdict] = []
+    for iid in image_ids:
+        backend.gc_image_facts_by_ref[iid] = ImageGcFacts(
+            image_id=iid,
+            repo_tags=repo_tags,
+            labels=labels,
+            created=datetime.now(UTC) - age,
+        )
+        verdicts.append(
+            GcImageVerdict(
+                ManagedImage(iid, repo_tags, None, 1, labels),
+                "sess_x",
+                False,
+                iid,
+                "remove",
+                "residue",
+            )
+        )
+    return backend, registry, verdicts, {"sess_x": state}
+
+
+def _live_residue_events(caplog_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [r for r in caplog_records if r.get("event") == "sandbox.live_residue"]
+
+
+@pytest.fixture
+def captured_logs() -> Iterator[list[dict[str, Any]]]:
+    import structlog
+
+    with structlog.testing.capture_logs() as logs:
+        yield cast(list[dict[str, Any]], logs)
+
+
+@pytest.mark.asyncio
+async def test_live_residue_older_than_30_min_is_reclaimed(
+    monkeypatch: pytest.MonkeyPatch, captured_logs: list[dict[str, Any]]
+) -> None:
+    """(a) — and (h): restoring the unconditional handle guard turns this red."""
+    backend, registry, verdicts, states = _live_residue_setup(monkeypatch)
+
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+
+    assert retained == []
+    assert backend.removed_image_refs == ["sha256:old"]
+    events = _live_residue_events(captured_logs)
+    assert len(events) == 1
+    assert events[0]["outcome"] == "reclaimed"
+    assert events[0]["session_id"] == "sess_x"
+    assert events[0]["image_id"] == "sha256:old"
+
+
+@pytest.mark.asyncio
+async def test_live_residue_current_snapshot_ref_is_kept(
+    monkeypatch: pytest.MonkeyPatch, captured_logs: list[dict[str, Any]]
+) -> None:
+    """(b) — the id the fresh pointer names (directly or by resolution) is kept."""
+    backend, registry, verdicts, states = _live_residue_setup(
+        monkeypatch, snapshot_ref="sha256:old"
+    )
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+    assert retained == verdicts
+    assert "sha256:old" not in backend.removed_image_refs
+
+    # Pointer is a tag that RESOLVES to the candidate id.
+    backend, registry, verdicts, states = _live_residue_setup(monkeypatch)
+    facts = backend.gc_image_facts_by_ref["sha256:old"]
+    backend.gc_image_facts_by_ref[snapshot_tag(get_settings().instance_id, "sess_x")] = facts
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+    assert retained == verdicts
+    assert not any(c[0] == "remove_image" for c in backend.calls)
+    assert all(e["outcome"] == "kept" for e in _live_residue_events(captured_logs))
+
+
+@pytest.mark.asyncio
+async def test_live_residue_younger_than_30_min_is_kept(
+    monkeypatch: pytest.MonkeyPatch, captured_logs: list[dict[str, Any]]
+) -> None:
+    """(c)"""
+    backend, registry, verdicts, states = _live_residue_setup(
+        monkeypatch, age=timedelta(minutes=29)
+    )
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+    assert retained == verdicts
+    assert not any(c[0] == "remove_image" for c in backend.calls)
+    (event,) = _live_residue_events(captured_logs)
+    assert event["outcome"] == "kept"
+
+
+@pytest.mark.asyncio
+async def test_live_residue_rmi_refusal_is_kept_and_logged(
+    monkeypatch: pytest.MonkeyPatch, captured_logs: list[dict[str, Any]]
+) -> None:
+    """(d) — docker's container-reference refusal is the container predicate."""
+    backend, registry, verdicts, states = _live_residue_setup(monkeypatch)
+    backend.refuse_remove_refs.add("sha256:old")
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+    assert retained == verdicts
+    assert ("remove_image", {"ref": "sha256:old"}) in backend.calls
+    (event,) = _live_residue_events(captured_logs)
+    assert event["outcome"] == "kept"
+    assert event["reason"] == "rmi_refused"
+
+
+@pytest.mark.asyncio
+async def test_live_residue_setting_off_is_kept(
+    monkeypatch: pytest.MonkeyPatch, captured_logs: list[dict[str, Any]]
+) -> None:
+    """(e) — default off in code."""
+    from aios.config import Settings
+
+    assert Settings.model_fields["sandbox_live_residue_reclaim"].default is False
+    backend, registry, verdicts, states = _live_residue_setup(monkeypatch, enabled=False)
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+    assert retained == verdicts
+    assert not any(c[0] == "remove_image" for c in backend.calls)
+
+
+@pytest.mark.asyncio
+async def test_live_residue_tagged_image_is_kept(
+    monkeypatch: pytest.MonkeyPatch, captured_logs: list[dict[str, Any]]
+) -> None:
+    """(f) — a fresh inspect showing any RepoTag keeps the image."""
+    backend, registry, verdicts, states = _live_residue_setup(
+        monkeypatch, repo_tags=("someone/else:tag",)
+    )
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+    assert retained == verdicts
+    assert not any(c[0] == "remove_image" for c in backend.calls)
+
+
+@pytest.mark.asyncio
+async def test_live_residue_foreign_labels_or_inspect_error_are_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, registry, verdicts, states = _live_residue_setup(monkeypatch)
+    facts = backend.gc_image_facts_by_ref["sha256:old"]
+    assert facts is not None
+    backend.gc_image_facts_by_ref["sha256:old"] = replace(
+        facts, labels={**facts.labels, "aios.instance_id": "other-host"}
+    )
+    assert await registry._gc_image_pass(verdicts, states, "x") == verdicts
+    backend.gc_image_facts_by_ref["sha256:old"] = replace(
+        facts, labels={**facts.labels, "aios.managed": "false"}
+    )
+    assert await registry._gc_image_pass(verdicts, states, "x") == verdicts
+    backend.gc_image_facts_by_ref["sha256:old"] = facts
+    backend.gc_inspect_error_refs.add("sha256:old")  # inspect raises (e.g. timeout)
+    assert await registry._gc_image_pass(verdicts, states, "x") == verdicts
+    assert not any(c[0] == "remove_image" for c in backend.calls)
+
+
+@pytest.mark.asyncio
+async def test_live_residue_reclaims_at_most_two_per_tick(
+    monkeypatch: pytest.MonkeyPatch, captured_logs: list[dict[str, Any]]
+) -> None:
+    """(g) — 3 candidates → 2 attempted."""
+    backend, registry, verdicts, states = _live_residue_setup(
+        monkeypatch, ("sha256:a", "sha256:b", "sha256:c")
+    )
+    retained = await registry._gc_image_pass(verdicts, states, get_settings().instance_id)
+    assert [c for c in backend.calls if c[0] == "remove_image"] == [
+        ("remove_image", {"ref": "sha256:a"}),
+        ("remove_image", {"ref": "sha256:b"}),
+    ]
+    assert retained == [verdicts[2]]
+    events = _live_residue_events(captured_logs)
+    assert [e["outcome"] for e in events] == ["reclaimed", "reclaimed", "kept"]
+    assert events[2]["reason"] == "tick_cap"
+
+
+@pytest.mark.asyncio
+async def test_live_handle_non_residue_verdicts_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend, registry, verdicts, states = _live_residue_setup(monkeypatch)
+    archived = replace(verdicts[0], reason="archived")
+    assert await registry._gc_image_pass([archived], states, "x") == [archived]
+    assert not any(c[0] in ("remove_image", "inspect_image_gc") for c in backend.calls)
+
+
+@pytest.mark.asyncio
+async def test_pool_reclaim_log_reports_dangling_managed_bytes(
+    fake_pool: None, captured_logs: list[dict[str, Any]]
+) -> None:
+    backend = FakeBackend()
+    registry = SandboxRegistry(backend=backend)
+    dangling = GcImageVerdict(
+        ManagedImage("sha256:d", (), None, 7_000, {}),
+        "sess_x",
+        False,
+        "sha256:d",
+        "remove",
+        "residue",
+    )
+    await registry._gc_pool_budget_pass([dangling], {}, 10**12, get_settings().instance_id)
+    (event,) = [e for e in captured_logs if e.get("event") == "sandbox.snapshot_pool_reclaim"]
+    assert event["dangling_managed_bytes"] == 7_000

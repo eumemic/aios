@@ -29,6 +29,7 @@ stays trivially serializable and can't accumulate hidden state.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -277,6 +278,17 @@ class ManagedImage:
     parent_id: str | None
     size_bytes: int
     labels: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class ImageGcFacts:
+    """A fresh single-image ``docker image inspect`` read for a destructive GC
+    decision (aios#2615): identity, current tags, labels, and creation time."""
+
+    image_id: str
+    repo_tags: tuple[str, ...]
+    labels: dict[str, str]
+    created: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,6 +600,15 @@ class SandboxBackend(Protocol):
         :class:`SandboxBackendError` so the caller fails loud rather than
         treating a hiccup as "no labels". Used by the resume path's
         base-image drift check.
+        """
+        ...
+
+    async def inspect_image_gc(self, ref: str) -> ImageGcFacts | None:
+        """Fresh ``docker image inspect`` of ``ref`` for a GC re-check.
+
+        Verified-negative: ``None`` only on a confirmed "No such image"; any
+        other failure (including the CLI timeout or an unparseable field)
+        raises :class:`SandboxBackendError`.
         """
         ...
 

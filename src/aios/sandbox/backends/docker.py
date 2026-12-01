@@ -27,6 +27,7 @@ import math
 import platform
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
@@ -51,6 +52,7 @@ from aios.sandbox.backends.base import (
     SESSION_LABEL_KEY,
     CommandResult,
     ImageDiskCost,
+    ImageGcFacts,
     ManagedImage,
     ManagedSandboxRef,
     SandboxBackendError,
@@ -1689,6 +1691,38 @@ class DockerBackend:
             return True  # idempotent: goal state (image gone) already reached
         log.info("sandbox.rmi_refused", ref=ref, stderr=stderr)
         return False
+
+    async def inspect_image_gc(self, ref: str) -> ImageGcFacts | None:
+        """Fresh single inspect for a GC re-check (aios#2615); verified-negative."""
+        fmt = "{{.Id}}\t{{json .RepoTags}}\t{{.Created}}\t{{json .Config}}"
+        rc, stdout_bytes, stderr_bytes = await run_docker_cli(
+            ["docker", "image", "inspect", "--format", fmt, ref]
+        )
+        if rc != 0:
+            stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
+            if _is_no_such_image(stderr):
+                return None
+            raise SandboxBackendError(f"docker image inspect failed for {ref}: {stderr}")
+        parts = stdout_bytes.decode("utf-8").rstrip("\n").split("\t", 3)
+        if len(parts) != 4:
+            raise SandboxBackendError(f"docker image inspect: unparseable output for {ref}")
+        try:
+            raw_tags = json.loads(parts[1])
+            created = datetime.fromisoformat(parts[2].strip())
+        except ValueError as err:
+            raise SandboxBackendError(
+                f"docker image inspect: unparseable output for {ref}"
+            ) from err
+        if raw_tags is not None and not isinstance(raw_tags, list):
+            raise SandboxBackendError(f"docker image inspect: unparseable RepoTags for {ref}")
+        if created.tzinfo is None:
+            raise SandboxBackendError(f"docker image inspect: naive Created for {ref}")
+        return ImageGcFacts(
+            image_id=parts[0].strip(),
+            repo_tags=tuple(str(t) for t in raw_tags or ()),
+            labels=_labels_from_config_json(parts[3]),
+            created=created,
+        )
 
     async def image_size(self, image: str) -> int:
         fields = await self._inspect_image_fields(image)
