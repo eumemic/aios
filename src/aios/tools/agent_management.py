@@ -110,7 +110,12 @@ def _agent_echo(agent: Agent) -> dict[str, Any]:
 
 def _drop_litellm_extra(schema: dict[str, Any]) -> None:
     """``json_schema_extra`` hook: remove ``litellm_extra`` from the emitted JSON schema
-    so the model never sees the model-routing field (the #823 tripwire's contract)."""
+    so the model never sees the model-routing field (the #823 tripwire's contract).
+
+    ``outbound_attachment_policy`` (#2617) deliberately stays in the schema: a request
+    carrying it must reach the handler and get the explanatory 403, not a bare
+    schema refusal.
+    """
     schema.get("properties", {}).pop("litellm_extra", None)
 
 
@@ -125,6 +130,14 @@ class _CreateAgentArgs(AgentCreate):
     """
 
     model_config = ConfigDict(extra="forbid", json_schema_extra=_drop_litellm_extra)
+
+    # #2617: ``AgentCreate`` has no policy field (the operator sets it via PUT). It is
+    # declared here only so a request carrying it reaches the handler and gets the
+    # explanatory 403 instead of a bare "additional property" schema refusal.
+    outbound_attachment_policy: Any = Field(
+        default=None,
+        description="Operator-only. Any request containing this field is refused (403).",
+    )
 
     @field_validator("litellm_extra")
     @classmethod
@@ -147,6 +160,12 @@ class _UpdateAgentArgs(AgentUpdate):
     model_config = ConfigDict(extra="forbid", json_schema_extra=_drop_litellm_extra)
 
     agent_id: str
+    # #2617: re-typed open so ANY value (even a malformed one) reaches the handler's
+    # explanatory 403 rather than a schema refusal; the handler never forwards it.
+    outbound_attachment_policy: Any = Field(  # type: ignore[assignment]
+        default=None,
+        description="Operator-only. Any request containing this field is refused (403).",
+    )
 
     @field_validator("litellm_extra")
     @classmethod
@@ -195,6 +214,8 @@ class _ResolveRoleArgs(BaseModel):
 
 
 async def create_agent_handler(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if agents_service.OUTBOUND_POLICY_FIELD in arguments:
+        agents_service.raise_policy_not_tool_writable("create_agent")
     pool = runtime.require_pool()
     account_id = await sessions_service.load_session_account_id(pool, session_id)
     body = tool_input(_CreateAgentArgs, arguments)
@@ -222,6 +243,10 @@ async def create_agent_handler(session_id: str, arguments: dict[str, Any]) -> di
 
 
 async def update_agent_handler(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if agents_service.OUTBOUND_POLICY_FIELD in arguments:
+        # #2617: operator-only field — the service re-checks, this keeps the 403 ahead
+        # of argument parsing and any DB read.
+        agents_service.raise_policy_not_tool_writable("update_agent")
     pool = runtime.require_pool()
     account_id = await sessions_service.load_session_account_id(pool, session_id)
     args = tool_input(_UpdateAgentArgs, arguments)

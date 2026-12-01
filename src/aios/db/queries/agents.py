@@ -7,6 +7,7 @@ asyncpg, same conventions as the rest of the package.
 
 from __future__ import annotations
 
+import enum
 import json
 from typing import Any
 
@@ -35,6 +36,7 @@ from aios.models.agents import (
     McpServerSpec,
     OutputStyle,
     PreemptPolicy,
+    RequireAttestationPolicy,
     SshServerSpec,
     ToolSpec,
     load_tool_specs,
@@ -43,6 +45,32 @@ from aios.models.skills import AgentSkillRef
 from aios.retirements.epoch import TOOLS_VOCAB_EPOCH
 
 # ─── agents ───────────────────────────────────────────────────────────────────
+
+
+class KeepPolicy(enum.Enum):
+    """Sentinel: ``update_agent`` leaves ``outbound_attachment_policy`` unchanged.
+
+    ``None`` is a meaningful value for the policy (clear it), so "omitted" needs
+    its own marker.
+    """
+
+    KEEP = "keep"
+
+
+KEEP_POLICY = KeepPolicy.KEEP
+
+
+def _load_policy(row: asyncpg.Record) -> RequireAttestationPolicy | None:
+    raw = row.get("outbound_attachment_policy")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    return RequireAttestationPolicy.model_validate(raw)
+
+
+def _dump_policy(policy: RequireAttestationPolicy | None) -> str | None:
+    return None if policy is None else json.dumps(policy.model_dump(mode="json"))
 
 
 def _row_to_agent(row: asyncpg.Record) -> Agent:
@@ -71,6 +99,7 @@ def _row_to_agent(row: asyncpg.Record) -> Agent:
         window_max=row["window_max"],
         preempt_policy=row["preempt_policy"],
         output_style=row["output_style"],
+        outbound_attachment_policy=_load_policy(row),
         created_by=actor_from_row(row),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -100,6 +129,7 @@ def _row_to_agent_version(row: asyncpg.Record) -> AgentVersion:
         window_max=row["window_max"],
         preempt_policy=row["preempt_policy"],
         output_style=row["output_style"],
+        outbound_attachment_policy=_load_policy(row),
         created_at=row["created_at"],
     )
 
@@ -294,6 +324,7 @@ async def update_agent(
     window_max: int | None = None,
     preempt_policy: PreemptPolicy | None = None,
     output_style: OutputStyle | None = None,
+    outbound_attachment_policy: RequireAttestationPolicy | None | KeepPolicy = KEEP_POLICY,
 ) -> Agent:
     """Update an agent, creating a new version.
 
@@ -331,6 +362,11 @@ async def update_agent(
     new_wmax = window_max if window_max is not None else current.window_max
     new_preempt = preempt_policy if preempt_policy is not None else current.preempt_policy
     new_output_style = output_style if output_style is not None else current.output_style
+    new_policy = (
+        current.outbound_attachment_policy
+        if isinstance(outbound_attachment_policy, KeepPolicy)
+        else outbound_attachment_policy
+    )
     if new_wmin >= new_wmax:
         # Partial-merge semantics: a one-sided update (e.g. ``window_max``
         # alone, set at-or-below the current ``window_min``) only
@@ -364,6 +400,7 @@ async def update_agent(
         and new_wmax == current.window_max
         and new_preempt == current.preempt_policy
         and new_output_style == current.output_style
+        and new_policy == current.outbound_attachment_policy
     ):
         return current
 
@@ -396,6 +433,7 @@ async def update_agent(
                    litellm_extra = $13::jsonb,
                    window_min = $14, window_max = $15,
                    preempt_policy = $16, output_style = $17,
+                   outbound_attachment_policy = $20::jsonb,
                    updated_at = now()
              WHERE id = $1 AND account_id = $18 AND version = $19
                AND archived_at IS NULL
@@ -420,6 +458,7 @@ async def update_agent(
             new_output_style,
             account_id,
             expected_version,
+            _dump_policy(new_policy),
         )
         if row is None:
             # No row matched the (id, account_id, version, NOT archived)
@@ -443,10 +482,10 @@ async def update_agent(
             INSERT INTO agent_versions (
                 agent_id, version, model, system, tools, skills, mcp_servers, http_servers,
                 ssh_servers, litellm_extra, window_min, window_max, preempt_policy, output_style,
-                account_id, tools_vocab_epoch
+                account_id, tools_vocab_epoch, outbound_attachment_policy
             )
             VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb,
-                    $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15, $16)
+                    $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15, $16, $17::jsonb)
             """,
             agent_id,
             new_version,
@@ -464,6 +503,7 @@ async def update_agent(
             new_output_style,
             account_id,
             TOOLS_VOCAB_EPOCH,
+            _dump_policy(new_policy),
         )
     return _row_to_agent(row)
 

@@ -142,6 +142,43 @@ PreemptPolicy = Literal["preempt", "wait"]
 # (see ``aios.harness.concise``).
 OutputStyle = Literal["default", "concise"]
 
+
+class RequireAttestationPolicy(BaseModel):
+    """Outbound-attachment gate (#2617): every file a connector send carries must
+    match a ``sha256`` attested by a recent completed run of an operator-pinned
+    workflow.
+
+    The connector SDK (``aios_connector_http`` runner) copies each ``SandboxPath``
+    attachment once, hashes the copy, and asks
+    ``POST /v1/connectors/runtime/attestations/verify`` which of those hashes are
+    attested. Attested means: the hash appears in ``output.attestations[*].sha256``
+    of a ``wf_runs`` row with ``workflow_id`` = ``workflow_id``, ``script_sha`` =
+    ``script_sha``, ``status = 'completed'``, created within ``window_days``.
+
+    **Gate workflow contract.** The pinned workflow returns
+    ``{"attestations": [{"sha256": str, "filename": str, "gates_passed": [str, ...]}]}``
+    and hashes **what it built** (the exact bytes it wrote), so the agent sends that
+    output unchanged. Run records are platform-held, so the agent cannot forge them.
+
+    Operator-only: settable via ``PUT /v1/agents/{id}``; the ``create_agent`` /
+    ``update_agent`` model tools refuse it with 403. Scope boundary (v1): the
+    policy binds only the agent that carries it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["require_attestation"] = "require_attestation"
+    workflow_id: str = Field(min_length=1)
+    script_sha: str = Field(min_length=1)
+    connectors: list[str] = Field(min_length=1)
+    window_days: int = Field(default=14, ge=1)
+
+
+OutboundAttachmentPolicy = Annotated[
+    RequireAttestationPolicy,
+    Field(discriminator="kind"),
+]
+
 _BUILTIN_NAMES: frozenset[str] = frozenset(get_args(BuiltinToolType))
 
 # Tools only a workflow run can declare (#2475): reading an agent's past requests.
@@ -1304,6 +1341,15 @@ class AgentUpdate(BaseModel):
     window_max: int | None = Field(default=None, ge=1)
     preempt_policy: PreemptPolicy | None = None
     output_style: OutputStyle | None = None
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = Field(
+        default=None,
+        description=(
+            "Operator-only outbound-attachment gate (#2617). Omitted preserves the "
+            "current policy; an explicit null clears it. Connector sends carrying a "
+            "file are refused unless the file's sha256 is attested by a recent "
+            "completed run of the pinned workflow (see RequireAttestationPolicy)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_http_servers(self) -> AgentUpdate:
@@ -1339,6 +1385,7 @@ class Agent(BaseModel):
     window_max: int
     preempt_policy: PreemptPolicy = "wait"
     output_style: OutputStyle = "default"
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = None
     created_by: Actor | None = None
     created_at: datetime
     updated_at: datetime
@@ -1362,6 +1409,7 @@ class AgentVersion(BaseModel):
     window_max: int
     preempt_policy: PreemptPolicy = "wait"
     output_style: OutputStyle = "default"
+    outbound_attachment_policy: OutboundAttachmentPolicy | None = None
     created_at: datetime
 
 

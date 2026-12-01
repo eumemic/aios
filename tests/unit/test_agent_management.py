@@ -360,3 +360,69 @@ class TestReturnShape:
         assert out == {"agent_id": "agt_1", "archived": True}
         assert mock_archive.await_args is not None
         assert mock_archive.await_args.kwargs["account_id"] == "acc_x"
+
+
+class TestOutboundAttachmentPolicyOperatorOnly:
+    """#2617: the outbound-attachment gate is operator-only; the model tools 403 on it."""
+
+    _POLICY: dict[str, Any] = {
+        "kind": "require_attestation",
+        "workflow_id": "wf_gate",
+        "script_sha": "abc",
+        "connectors": ["signal"],
+    }
+
+    async def test_update_agent_tool_touching_policy_is_403(self, monkeypatch: Any) -> None:
+        svc = AsyncMock()
+        monkeypatch.setattr("aios.services.agents.update_agent", svc)
+        with pytest.raises(ForbiddenError, match="operator-only") as exc:
+            await invoke_builtin(
+                "ses_1",
+                "update_agent",
+                {"agent_id": "agt_1", "version": 1, "outbound_attachment_policy": self._POLICY},
+            )
+        assert exc.value.status_code == 403
+        svc.assert_not_called()
+
+    async def test_update_agent_tool_clearing_policy_is_403(self, monkeypatch: Any) -> None:
+        svc = AsyncMock()
+        monkeypatch.setattr("aios.services.agents.update_agent", svc)
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await invoke_builtin(
+                "ses_1",
+                "update_agent",
+                {"agent_id": "agt_1", "version": 1, "outbound_attachment_policy": None},
+            )
+        svc.assert_not_called()
+
+    async def test_create_agent_tool_touching_policy_is_403(self, monkeypatch: Any) -> None:
+        svc = AsyncMock()
+        monkeypatch.setattr("aios.services.agents.create_agent", svc)
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await invoke_builtin(
+                "ses_1",
+                "create_agent",
+                {"name": "a", "model": "test/dummy", "outbound_attachment_policy": self._POLICY},
+            )
+        svc.assert_not_called()
+
+    async def test_service_rejects_policy_write_with_editor_session(self) -> None:
+        # Any editor_session_id path, even one bypassing the tool handler.
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await agents_service.update_agent(
+                object(),  # type: ignore[arg-type]
+                "agt_1",
+                account_id="acc_x",
+                expected_version=1,
+                outbound_attachment_policy=None,
+                editor_session_id="ses_1",
+            )
+
+    async def test_update_agent_tool_malformed_policy_still_403(self, monkeypatch: Any) -> None:
+        monkeypatch.setattr("aios.services.agents.update_agent", AsyncMock())
+        with pytest.raises(ForbiddenError, match="operator-only"):
+            await invoke_builtin(
+                "ses_1",
+                "update_agent",
+                {"agent_id": "agt_1", "version": 1, "outbound_attachment_policy": {"kind": "x"}},
+            )
