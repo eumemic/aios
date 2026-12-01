@@ -68,7 +68,7 @@ async def _run(
         "host_semantics_epoch, status, output, created_at) "
         "VALUES ($1, $2, $3, 's', $4, 'env_a', 0, $5, $6::jsonb, "
         "now() - make_interval(days => $7))",
-        make_id("wfrun"),
+        make_id("wfr"),
         workflow_id,
         ACCOUNT,
         script_sha,
