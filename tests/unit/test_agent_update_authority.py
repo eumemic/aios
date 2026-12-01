@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
+from aios.db.queries.agents import KeepPolicy
 from aios.errors import ConflictError, ForbiddenError
 from aios.models.agents import (
     Agent,
@@ -165,6 +166,8 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             raise ConflictError("version mismatch")
         kw.pop("account_id")
         kw.pop("skills_json")
+        if isinstance(kw.get("outbound_attachment_policy"), KeepPolicy):
+            kw.pop("outbound_attachment_policy")  # #2617 "omitted" sentinel
         patch = {k: v for k, v in kw.items() if v is not None}
         state["agent"] = current.model_copy(update={**patch, "version": current.version + 1})
         state["writes"] += 1
