@@ -135,3 +135,42 @@ async def test_session_policy_pinned_vs_live(pool: asyncpg.Pool[Any]) -> None:
             conn, floating, account_id=ACCOUNT
         )
     assert live is not None and live.workflow_id == "wf_gate"
+
+
+async def test_inline_run_does_not_attest(pool: asyncpg.Pool[Any]) -> None:
+    """A completed inline run (NULL ``workflow_id``) whose output attests the sha
+    must not satisfy the gate: verify reports the sha ``missing``."""
+    from aios.api.routers.connectors import (
+        AttestationVerifyRequest,
+        verify_runtime_attestations,
+    )
+
+    sha = "ab" * 32
+    async with pool.acquire() as conn:
+        await register_jsonb_codec(conn)
+        await conn.execute(
+            "INSERT INTO agents (id, account_id, name, model, system, version, "
+            "outbound_attachment_policy) VALUES ('agt_i', $1, 'i', 'm', '', 1, $2::jsonb)",
+            ACCOUNT,
+            json.dumps(POLICY),
+        )
+        sid = make_id(SESSION)
+        await conn.execute(
+            "INSERT INTO sessions (id, agent_id, environment_id, agent_version, account_id, "
+            "workspace_volume_path) VALUES ($1, 'agt_i', 'env_a', NULL, $2, '/w')",
+            sid,
+            ACCOUNT,
+        )
+        await _run(
+            conn,
+            output={"attestations": [{"sha256": sha, "filename": "p.zip"}]},
+            workflow_id=None,
+        )
+    resp = await verify_runtime_attestations(
+        AttestationVerifyRequest(session_id=sid, shas=[sha]),
+        pool,
+        (None, "signal", ACCOUNT, None),  # type: ignore[arg-type]
+    )
+    assert resp.policy is not None
+    assert resp.verified == []
+    assert resp.missing == [sha]
