@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Response, status
 
 from aios.api.deps import AccountIdDep, PoolDep
+from aios.db.queries.agents import KEEP_POLICY
 from aios.models.agents import Agent, AgentCreate, AgentUpdate, AgentVersion
 from aios.models.common import ListResponse
 from aios.models.pagination import PageLimit, cursor_as_int, page_cursor, resolve_page_limit
@@ -122,6 +123,12 @@ async def update(
         window_max=body.window_max,
         preempt_policy=body.preempt_policy,
         output_style=body.output_style,
+        # #2617: omitted preserves the current policy; explicit null clears it.
+        outbound_attachment_policy=(
+            body.outbound_attachment_policy
+            if "outbound_attachment_policy" in body.model_fields_set
+            else KEEP_POLICY
+        ),
         account_id=account_id,
     )
 

@@ -6,7 +6,8 @@ The file groups three sections:
    bearer): ``/runtime/inbound``, ``/runtime/tool-results``,
    ``/runtime/calls``, ``/runtime/secrets``, ``/connections``,
    ``/{connector}/tools_schema``, ``/runtime/management-calls``,
-   ``/runtime/management-call-results``.  The bearer scopes the caller
+   ``/runtime/management-call-results``, ``/runtime/attestations/verify``.
+   The bearer scopes the caller
    to one ``connector`` type; ``connection_id`` rides as a form/query
    field for the routes that operate on a specific connection.
 2. **Operator-facing per-connector management** (``AuthDep``, operator
@@ -27,7 +28,7 @@ import json
 from typing import Annotated, Any, Literal, assert_never
 
 from fastapi import APIRouter, File, Form, Query, UploadFile, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sse_starlette import EventSourceResponse
 
 from aios.api.deps import (
@@ -63,6 +64,7 @@ from aios.errors import (
 )
 from aios.jobs.app import defer_wake
 from aios.logging import get_logger
+from aios.models.agents import RequireAttestationPolicy
 from aios.models.connections import ConnectorSecrets, inbound_orig_channel
 from aios.models.connectors import ConnectorCapabilities
 from aios.services import connections as connections_service
@@ -1063,6 +1065,69 @@ async def get_runtime_secrets(
         pool, connection_id, crypto_box=crypto_box, account_id=account_id
     )
     return ConnectorSecrets(secrets=secrets)
+
+
+class AttestationVerifyRequest(BaseModel):
+    """Body for ``POST /v1/connectors/runtime/attestations/verify`` (#2617)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: str = Field(min_length=1)
+    shas: list[str] = Field(max_length=256)
+
+
+class AttestationVerifyResponse(BaseModel):
+    """``policy`` is null when no gate applies; otherwise ``verified`` / ``missing``
+    partition the requested ``shas`` (lower-cased, de-duplicated, request order)."""
+
+    policy: RequireAttestationPolicy | None
+    verified: list[str] | None = None
+    missing: list[str] | None = None
+
+
+@router.post(
+    "/runtime/attestations/verify",
+    operation_id="verify_connector_runtime_attestations",
+)
+async def verify_runtime_attestations(
+    body: AttestationVerifyRequest,
+    pool: PoolDep,
+    auth: RuntimeAuthDep,
+) -> AttestationVerifyResponse:
+    """Outbound-attachment gate check (#2617), called by the connector SDK before a
+    send that carries files.
+
+    Returns ``{"policy": null}`` when the session's agent has no
+    ``outbound_attachment_policy`` or the policy does not name the caller's connector
+    type. Otherwise returns the policy plus which of ``shas`` are attested: a sha is
+    attested when it appears in ``output.attestations[*].sha256`` of one of the newest
+    200 ``completed`` runs of the pinned ``workflow_id`` whose ``script_sha`` equals the
+    pin, created within ``window_days``. Inline runs (no ``workflow_id``) never attest.
+
+    Authorization: a connector-runtime bearer, as for ``/runtime/calls``; the session
+    must belong to the bearer's account.
+    """
+    _, auth_connector, account_id, _scope = auth
+    async with pool.acquire() as conn:
+        policy = await queries.get_session_outbound_attachment_policy(
+            conn, body.session_id, account_id=account_id
+        )
+        if policy is None or auth_connector not in policy.connectors:
+            return AttestationVerifyResponse(policy=None)
+        requested = list(dict.fromkeys(s.lower() for s in body.shas))
+        attested = await queries.list_attested_shas(
+            conn,
+            account_id=account_id,
+            workflow_id=policy.workflow_id,
+            script_sha=policy.script_sha,
+            window_days=policy.window_days,
+            shas=requested,
+        )
+    return AttestationVerifyResponse(
+        policy=policy,
+        verified=[s for s in requested if s in attested],
+        missing=[s for s in requested if s not in attested],
+    )
 
 
 @router.get(

@@ -1630,6 +1630,17 @@ async def notify_connection_change(
     )
 
 
+async def list_known_connector_types(conn: asyncpg.Connection[Any]) -> set[str]:
+    """Every connector type with a ``connectors`` catalog row (#2617).
+
+    A type lands here once its runtime container publishes a tool catalog or an
+    operator creates a connection of that type. Used to validate the
+    ``connectors`` scope of an agent's ``outbound_attachment_policy``.
+    """
+    rows = await conn.fetch("SELECT connector FROM connectors")
+    return {row["connector"] for row in rows}
+
+
 async def update_connector_tools_schema(
     conn: asyncpg.Connection[Any],
     connector: str,

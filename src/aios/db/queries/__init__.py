@@ -434,6 +434,11 @@ from .agents import (  # noqa: E402
     list_agents_for_role,
     update_agent,
 )
+from .attestations import (  # noqa: E402
+    ATTESTATION_RUN_LIMIT,
+    get_session_outbound_attachment_policy,
+    list_attested_shas,
+)
 from .browser import (  # noqa: E402
     close_browser_grant,
     delete_finished_browser_calls_before,
@@ -489,6 +494,7 @@ from .connections import (  # noqa: E402
     list_connection_changes_with_horizon,
     list_connection_tools_for_session,
     list_connections,
+    list_known_connector_types,
     list_recent_chat_ids,
     list_routing_rules_for_connection,
     list_session_ids_for_connection,
@@ -832,6 +838,7 @@ from .vaults import (  # noqa: E402
 )
 
 __all__ = [
+    "ATTESTATION_RUN_LIMIT",
     "_SESSION_ACTIVE_EXPR",
     "_SESSION_ERRORED_EXPR",
     "_SESSION_STATUS_EXPR",
@@ -1005,6 +1012,7 @@ __all__ = [
     "get_session_github_repo",
     "get_session_github_repo_with_blob",
     "get_session_model",
+    "get_session_outbound_attachment_policy",
     "get_session_provisioning",
     "get_session_template",
     "get_session_vault_ids",
@@ -1063,6 +1071,7 @@ __all__ = [
     "list_agents_for_role",
     "list_attached_connections_for_phone",
     "list_attachment_paths_for_sessions",
+    "list_attested_shas",
     "list_caller_tasks",
     "list_chat_sessions_for_connection",
     "list_child_accounts",
@@ -1074,6 +1083,7 @@ __all__ = [
     "list_connections",
     "list_environments",
     "list_fresh_open_browser_grant_accounts",
+    "list_known_connector_types",
     "list_memories",
     "list_memory_stores",
     "list_memory_versions",

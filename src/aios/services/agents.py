@@ -13,7 +13,8 @@ import asyncpg
 import litellm
 
 from aios.db import queries
-from aios.errors import ConflictError, ForbiddenError, NotFoundError
+from aios.db.queries.agents import KEEP_POLICY, KeepPolicy
+from aios.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from aios.logging import get_logger
 from aios.models.agents import (
     Agent,
@@ -26,6 +27,7 @@ from aios.models.agents import (
     McpServerSpec,
     OutputStyle,
     PreemptPolicy,
+    RequireAttestationPolicy,
     SshServerSpec,
     StepSurface,
     ToolSpec,
@@ -332,6 +334,34 @@ async def _enforce_surface_attenuation(
     return agent
 
 
+OUTBOUND_POLICY_FIELD = "outbound_attachment_policy"
+
+
+def raise_policy_not_tool_writable(tool_name: str) -> None:
+    """403 for a model-tool write of ``outbound_attachment_policy`` (#2617)."""
+    raise ForbiddenError(
+        f"{OUTBOUND_POLICY_FIELD} is operator-only: the {tool_name} tool cannot set "
+        "or change it, because the gate exists to bind agents that would otherwise "
+        "skip it (an agent that could write it could switch its own gate off). An "
+        "operator sets it with PUT /v1/agents/{id}.",
+        detail={"field": OUTBOUND_POLICY_FIELD, "tool": tool_name},
+    )
+
+
+async def validate_policy_connectors(
+    pool: asyncpg.Pool[Any], policy: RequireAttestationPolicy
+) -> None:
+    """422 unless every ``policy.connectors`` entry names a known connector type."""
+    async with pool.acquire() as conn:
+        known = await queries.list_known_connector_types(conn)
+    unknown = sorted(set(policy.connectors) - known)
+    if unknown:
+        raise ValidationError(
+            f"{OUTBOUND_POLICY_FIELD}.connectors names unknown connector types: {unknown}",
+            detail={"unknown": unknown, "known": sorted(known)},
+        )
+
+
 async def create_agent(
     pool: asyncpg.Pool[Any],
     *,
@@ -473,6 +503,7 @@ async def update_agent(
     window_max: int | None = None,
     preempt_policy: PreemptPolicy | None = None,
     output_style: OutputStyle | None = None,
+    outbound_attachment_policy: RequireAttestationPolicy | None | KeepPolicy = KEEP_POLICY,
     editor_session_id: str | None = None,
 ) -> Agent:
     """Update an agent in place, creating a new immutable version (optimistic
@@ -485,8 +516,14 @@ async def update_agent(
     With no editor (the HTTP/operator path) anything may be updated.
     """
     if editor_session_id is not None:
+        # #2617: the outbound-attachment gate binds the agent that carries it; an
+        # agent able to edit it could switch its own gate off.
+        if not isinstance(outbound_attachment_policy, KeepPolicy):
+            raise_policy_not_tool_writable("update_agent")
         # #1636: reject privileged bindings before any database access.
         enforce_workflow_binding_privilege(model)
+    if isinstance(outbound_attachment_policy, RequireAttestationPolicy):
+        await validate_policy_connectors(pool, outbound_attachment_policy)
     current = await get_agent(pool, agent_id, account_id=account_id)
     if editor_session_id is not None:
         # #1961: the authority delta is authorized against ``current`` as the prior
@@ -540,6 +577,7 @@ async def update_agent(
             window_max=window_max,
             preempt_policy=preempt_policy,
             output_style=output_style,
+            outbound_attachment_policy=outbound_attachment_policy,
             account_id=account_id,
         )
     _log_agent_update(current, updated, editor_session_id=editor_session_id)

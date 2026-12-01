@@ -89,6 +89,10 @@ NOT_CLI_OPERATIONS: dict[str, str] = {
     "post_connector_runtime_session_lifecycle": (
         "Called by connector containers via runtime token; not for operators."
     ),
+    "verify_connector_runtime_attestations": (
+        "Called by connector containers via runtime token (#2617 outbound-attachment "
+        "gate); not for operators."
+    ),
     "post_connector_runtime_tool_result": (
         "Called by connector containers via runtime token; not for operators."
     ),
