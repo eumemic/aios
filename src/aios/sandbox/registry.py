@@ -277,6 +277,11 @@ def _classify_images(
 
 _SALVAGE_BREAKER_COOLDOWN_S = 300.0
 
+# Live-session residue reclaim (aios#2615): bounded per tick, and an image must
+# be older than this to rule out one still mid-creation (not a retention policy).
+_LIVE_RESIDUE_RECLAIMS_PER_TICK = 2
+_LIVE_RESIDUE_MIN_AGE = timedelta(minutes=30)
+
 # In-band recovery lever for an escalated (deterministic) salvage breaker.
 #
 # The escalated state must name an action the operator/agent can actually
@@ -3286,6 +3291,8 @@ class SandboxRegistry:
     ) -> list[GcImageVerdict]:
         """Remove every non-retained image (under per-session locks); return the retained."""
         retained: list[GcImageVerdict] = []
+        # Live-session residue reclaims allowed this tick (aios#2615); mutable cell.
+        live_residue_budget = [_LIVE_RESIDUE_RECLAIMS_PER_TICK]
         for v in verdicts:
             if v.verdict == "retain":
                 # In tarball mode this image is only a runnable Docker cache.
@@ -3329,6 +3336,22 @@ class SandboxRegistry:
                 # cached handle (raced between corpse-salvage and docker run);
                 # never rmi a just-salvaged snapshot out from under it.
                 if self._handles.get(sid) is not None:
+                    # Exception (aios#2615): untagged flatten-predecessor
+                    # residue of a live session, under a strict re-check.
+                    if v.reason == "residue" and get_settings().sandbox_live_residue_reclaim:
+                        if live_residue_budget[0] > 0:
+                            if await self._reclaim_live_residue(
+                                v, sid, instance_id, live_residue_budget
+                            ):
+                                continue
+                        else:
+                            log.info(
+                            "sandbox.live_residue",
+                                session_id=sid,
+                                image_id=v.image.image_id,
+                                outcome="kept",
+                                reason="tick_cap",
+                            )
                     retained.append(v)
                     continue
                 # Condition re-verify: destructive archive cleanup requires a
@@ -3380,6 +3403,71 @@ class SandboxRegistry:
                         # abort the remaining bounded GC pass.
                         log.info("sandbox.gc_archived_fs_event_skipped", session_id=sid)
         return retained
+
+    async def _reclaim_live_residue(
+        self,
+        v: GcImageVerdict,
+        sid: str,
+        instance_id: str,
+        budget: list[int],
+    ) -> bool:
+        """Try to ``docker rmi`` one live session's untagged residue (aios#2615).
+
+        Caller holds ``_lock_for(sid)``. Every predicate is re-checked fresh;
+        any failure, timeout, or refusal keeps the image. Returns ``True`` only
+        when the image was removed. Emits exactly one ``sandbox.live_residue``.
+        """
+        image_id = v.image.image_id
+        outcome = "kept"
+        reason: str | None
+        try:
+            reason = await self._live_residue_veto(v, sid, instance_id)
+            if reason is None:
+                budget[0] -= 1
+                # Plain rmi (never -f): docker refuses while any container,
+                # running or stopped, references it — the container predicate.
+                if await self._backend.remove_image(image_id):
+                    outcome, reason = "reclaimed", "untagged_predecessor"
+                else:
+                    reason = "rmi_refused"
+        except Exception as exc:  # any error/timeout keeps the image
+            reason = f"error:{type(exc).__name__}"
+        log.info(
+            "sandbox.live_residue",
+            session_id=sid,
+            image_id=image_id,
+            outcome=outcome,
+            reason=reason,
+        )
+        return outcome == "reclaimed"
+
+    async def _live_residue_veto(self, v: GcImageVerdict, sid: str, instance_id: str) -> str | None:
+        """Return why a live session's residue must be kept, or ``None`` to reclaim."""
+        if not get_settings().sandbox_live_residue_reclaim:
+            return "disabled"
+        image_id = v.image.image_id
+        facts = await self._backend.inspect_image_gc(image_id)
+        if facts is None:
+            return "absent"
+        if facts.repo_tags:
+            return "tagged"
+        if (
+            facts.labels.get(MANAGED_LABEL_KEY) != MANAGED_LABEL_VALUE
+            or facts.labels.get(INSTANCE_LABEL_KEY) != instance_id
+        ):
+            return "not_owned"
+        fresh = await self._fresh_session_state(sid)
+        ref = fresh.snapshot_ref if fresh is not None else None
+        if ref is not None:
+            if ref in (image_id, facts.image_id):
+                return "current_snapshot"
+            if not (isinstance(self._store, TarballStore) and not self._store.is_legacy_ref(ref)):
+                current = await self._backend.inspect_image_gc(ref)
+                if current is not None and current.image_id in (image_id, facts.image_id):
+                    return "current_snapshot"
+        if datetime.now(UTC) - facts.created <= _LIVE_RESIDUE_MIN_AGE:
+            return "too_young"
+        return None
 
     async def _gc_canonical_store_pass(self, now: datetime) -> int:
         """Filesystem-store GC, deliberately independent from Docker cache GC."""
@@ -3508,6 +3596,11 @@ class SandboxRegistry:
         log_method(
             "sandbox.snapshot_pool_reclaim",
             before_bytes=before,
+            # Observational only (aios#2615): untagged managed residue still
+            # resident after the image pass. Feeds no admission or pressure.
+            dangling_managed_bytes=sum(
+                v.image.size_bytes for v in retained if not v.image.repo_tags
+            ),
             after_bytes=after,
             reclaimed_bytes=before - after,
             reclaimable_bytes=reclaimable_bytes,

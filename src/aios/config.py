@@ -330,6 +330,14 @@ class Settings(BaseSettings):
         "image refs and reclaimable bytes without deleting; switch to ``enforce`` "
         "after observing at least one complete GC interval.",
     )
+    sandbox_live_residue_reclaim: bool = Field(
+        default=False,
+        description="Let the snapshot GC ``docker rmi`` (never ``-f``) untagged, "
+        "instance-owned flatten-predecessor residue of sessions that hold a live "
+        "sandbox handle, once it is >30 min old and is not the session's current "
+        "snapshot (aios#2615). At most 2 per GC tick. Off by default; ops enables "
+        "it per host after deploy.",
+    )
     sandbox_snapshot_empty_floor_bytes: int = Field(
         default=8192,
         ge=0,

@@ -21,6 +21,7 @@ from aios.models.environments import EnvironmentConfig, LimitedNetworking
 from aios.sandbox.backends.base import (
     CommandResult,
     ImageDiskCost,
+    ImageGcFacts,
     ManagedImage,
     ManagedSandboxRef,
     SandboxBackend,
@@ -112,6 +113,10 @@ class FakeBackend:
     # Refs ``remove_image`` should refuse (return False) rather than remove.
     refuse_remove_refs: set[str] = field(default_factory=set)
     removed_image_refs: list[str] = field(default_factory=list)
+    # Fresh GC inspect facts per ref (absent ⇒ verified "No such image");
+    # refs in ``gc_inspect_error_refs`` raise as an indeterminate probe would.
+    gc_image_facts_by_ref: dict[str, ImageGcFacts] = field(default_factory=dict)
+    gc_inspect_error_refs: set[str] = field(default_factory=set)
     # Results ``run_netns_sidecar`` returns, popped in order (apply, verify);
     # default exit-0 when drained. Set to exercise lockdown apply/verify paths.
     sidecar_results: list[CommandResult] = field(default_factory=list)
@@ -276,6 +281,12 @@ class FakeBackend:
         if image in self.history_unavailable_refs:
             return ImageDiskCost(view=view, chain=None)
         return ImageDiskCost(view=view, chain=chain if chain is not None else view)
+
+    async def inspect_image_gc(self, ref: str) -> ImageGcFacts | None:
+        self.calls.append(("inspect_image_gc", {"ref": ref}))
+        if ref in self.gc_inspect_error_refs:
+            raise SandboxBackendError(f"fake inspect failed: {ref}")
+        return self.gc_image_facts_by_ref.get(ref)
 
     async def image_labels(self, image: str) -> dict[str, str] | None:
         self.calls.append(("image_labels", {"image": image}))
