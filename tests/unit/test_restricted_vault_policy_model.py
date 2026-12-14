@@ -205,9 +205,9 @@ def _record_fields(
     # 2. pair_shape (+ floor), for every element
     pairs: list[tuple[object, object]] = []
     for el in items:
-        if type(el) is tuple and len(el) == 2:
-            pairs.append((el[0], el[1]))
-        elif d == "pair_shape" and isinstance(el, (tuple, list)) and len(el) == 2:
+        if (type(el) is tuple and len(el) == 2) or (
+            d == "pair_shape" and isinstance(el, (tuple, list)) and len(el) == 2
+        ):
             pairs.append((el[0], el[1]))
         else:
             raise MalformedInput("pair shape")
@@ -761,7 +761,7 @@ class Control:
     kind: str  # positive | semantic | malformed | precedence
 
 
-A, D, I = Verdict.ALLOW, Verdict.DENY, Verdict.DENY_INVALID
+A, D, INV = Verdict.ALLOW, Verdict.DENY, Verdict.DENY_INVALID
 _ALL_CHARS = "AZaz09_" + "Mixed_Case_99"
 
 
@@ -792,13 +792,35 @@ def _build_controls() -> list[Control]:
     for name, base in bases:
         sess = "owner_1" if name == "owner" else "child_1"
         add(f"neg.{name}.revoked", with_field(base, "policy.state", "revoked"), D, "semantic")
-        add(f"neg.{name}.origin_false", with_field(base, "verified_synthetic_origin", False), D, "semantic")
+        add(
+            f"neg.{name}.origin_false",
+            with_field(base, "verified_synthetic_origin", False),
+            D,
+            "semantic",
+        )
         add(f"neg.{name}.shared", with_field(base, "workspace", "shared"), D, "semantic")
-        add(f"neg.{name}.principal_account", with_field(base, "principal.account", "acct_B"), D, "semantic")
-        add(f"neg.{name}.other_session", with_field(base, "principal.session", "other_sess"), D, "semantic")
-        both = with_field(with_field(base, "principal.session", "other_sess"), "subject", "other_sess")
+        add(
+            f"neg.{name}.principal_account",
+            with_field(base, "principal.account", "acct_B"),
+            D,
+            "semantic",
+        )
+        add(
+            f"neg.{name}.other_session",
+            with_field(base, "principal.session", "other_sess"),
+            D,
+            "semantic",
+        )
+        both = with_field(
+            with_field(base, "principal.session", "other_sess"), "subject", "other_sess"
+        )
         add(f"neg.{name}.subject_and_session", both, D, "semantic")
-        add(f"neg.{name}.case_only_session", with_field(base, "principal.session", sess.capitalize()), D, "semantic")
+        add(
+            f"neg.{name}.case_only_session",
+            with_field(base, "principal.session", sess.capitalize()),
+            D,
+            "semantic",
+        )
     add("neg.direct.case_only_parent", with_field(db, "receipt.parent", "Owner_1"), D, "semantic")
 
     # owner edge
@@ -834,23 +856,33 @@ def _build_controls() -> list[Control]:
         ("version_mismatch", "receipt.agent_version", "v2"),
     ):
         add(f"neg.direct.{cid}", with_field(db, field, value), D, "semantic")
-    add("neg.direct.reversed", with_field(db, "receipt", _receipt("child_1", "owner_1")), D, "semantic")
+    add(
+        "neg.direct.reversed",
+        with_field(db, "receipt", _receipt("child_1", "owner_1")),
+        D,
+        "semantic",
+    )
 
     # 6.3 malformed: container and shape
     for path in (("policy",), ("principal",), ()):
-        add(f"bad.owner.dict.{'.'.join(path) or 'context'}", with_container(ob, path, "dict"), I, "malformed")
+        add(
+            f"bad.owner.dict.{'.'.join(path) or 'context'}",
+            with_container(ob, path, "dict"),
+            INV,
+            "malformed",
+        )
     for path in (("receipt",), ("delegation_request",)):
-        add(f"bad.direct.dict.{path[0]}", with_container(db, path, "dict"), I, "malformed")
-    add("bad.owner.list_pair", with_container(ob, ("policy",), "list_pair"), I, "malformed")
-    add("bad.owner.triple", with_container(ob, ("policy",), "triple"), I, "malformed")
-    add("bad.owner.non_seq", with_container(ob, ("principal",), "non_seq"), I, "malformed")
-    add("bad.owner.policy_none", with_field(ob, "policy", None), I, "malformed")
-    add("bad.owner.principal_none", with_field(ob, "principal", None), I, "malformed")
-    add("bad.owner.receipt_str_null", with_field(ob, "receipt", "null"), I, "malformed")
+        add(f"bad.direct.dict.{path[0]}", with_container(db, path, "dict"), INV, "malformed")
+    add("bad.owner.list_pair", with_container(ob, ("policy",), "list_pair"), INV, "malformed")
+    add("bad.owner.triple", with_container(ob, ("policy",), "triple"), INV, "malformed")
+    add("bad.owner.non_seq", with_container(ob, ("principal",), "non_seq"), INV, "malformed")
+    add("bad.owner.policy_none", with_field(ob, "policy", None), INV, "malformed")
+    add("bad.owner.principal_none", with_field(ob, "principal", None), INV, "malformed")
+    add("bad.owner.receipt_str_null", with_field(ob, "receipt", "null"), INV, "malformed")
     # keys
-    add("bad.owner.key_int", with_extra(ob, ("policy",), 1, "x"), I, "malformed")
-    add("bad.owner.key_list", with_extra(ob, ("policy",), ["x"], "x"), I, "malformed")
-    add("bad.owner.key_strsub", with_key(ob, "policy.owner", StrSub("owner")), I, "malformed")
+    add("bad.owner.key_int", with_extra(ob, ("policy",), 1, "x"), INV, "malformed")
+    add("bad.owner.key_list", with_extra(ob, ("policy",), ["x"], "x"), INV, "malformed")
+    add("bad.owner.key_strsub", with_key(ob, "policy.owner", StrSub("owner")), INV, "malformed")
     for name, base, recs in (
         ("owner", ob, ((), ("policy",), ("principal",))),
         ("direct", db, ((), ("policy",), ("principal",), ("receipt",), ("delegation_request",))),
@@ -865,53 +897,65 @@ def _build_controls() -> list[Control]:
                 "receipt": "call_id",
                 "delegation_request": "call_id",
             }[rid]
-            add(f"bad.{name}.{rid}.missing", without_key(base, pfx + first_key), I, "malformed")
-            add(f"bad.{name}.{rid}.extra", with_extra(base, path, "extra", "x"), I, "malformed")
-            add(f"bad.{name}.{rid}.dup", with_dup(base, pfx + first_key), I, "malformed")
-    add("bad.owner.receipt_key_omitted", without_key(ob, "receipt"), I, "malformed")
+            add(f"bad.{name}.{rid}.missing", without_key(base, pfx + first_key), INV, "malformed")
+            add(f"bad.{name}.{rid}.extra", with_extra(base, path, "extra", "x"), INV, "malformed")
+            add(f"bad.{name}.{rid}.dup", with_dup(base, pfx + first_key), INV, "malformed")
+    add("bad.owner.receipt_key_omitted", without_key(ob, "receipt"), INV, "malformed")
     # IDs
-    for i, v in enumerate(("", "a" * 129, "é", "a-b", "a b", "owner_1\n", StrSub("owner_1"), 1, b"abc")):
-        add(f"bad.owner.id.{i}", with_field(ob, "policy.owner", v), I, "malformed")
-        add(f"bad.direct.id.{i}", with_field(db, "receipt.call_id", v), I, "malformed")
+    for i, v in enumerate(
+        ("", "a" * 129, "é", "a-b", "a b", "owner_1\n", StrSub("owner_1"), 1, b"abc")
+    ):
+        add(f"bad.owner.id.{i}", with_field(ob, "policy.owner", v), INV, "malformed")
+        add(f"bad.direct.id.{i}", with_field(db, "receipt.call_id", v), INV, "malformed")
     # bools
     for i, v in enumerate((1, 0, IntSub(1), "true", None)):
-        add(f"bad.owner.bool.{i}", with_field(ob, "verified_synthetic_origin", v), I, "malformed")
-        add(f"bad.direct.bool.{i}", with_field(db, "receipt.approved", v), I, "malformed")
+        add(f"bad.owner.bool.{i}", with_field(ob, "verified_synthetic_origin", v), INV, "malformed")
+        add(f"bad.direct.bool.{i}", with_field(db, "receipt.approved", v), INV, "malformed")
     # generation
     for i, v in enumerate((0, -1, 2**53, True, IntSub(7), 1.0, "7")):
-        add(f"bad.owner.gen.{i}", with_field(ob, "policy.generation", v), I, "malformed")
-        add(f"bad.direct.gen.{i}", with_field(db, "receipt.generation", v), I, "malformed")
+        add(f"bad.owner.gen.{i}", with_field(ob, "policy.generation", v), INV, "malformed")
+        add(f"bad.direct.gen.{i}", with_field(db, "receipt.generation", v), INV, "malformed")
     # enums
     for i, v in enumerate(("Active", " active", "frozen", "archived", StrSub("active"), 1)):
-        add(f"bad.owner.state.{i}", with_field(ob, "policy.state", v), I, "malformed")
+        add(f"bad.owner.state.{i}", with_field(ob, "policy.state", v), INV, "malformed")
     for i, v in enumerate(("Private", "public", StrSub("private"), 1)):
-        add(f"bad.owner.workspace.{i}", with_field(ob, "workspace", v), I, "malformed")
+        add(f"bad.owner.workspace.{i}", with_field(ob, "workspace", v), INV, "malformed")
 
     # 6.4 precedence
     add(
         "prec.revoked",
         with_field(with_field(ob, "policy.state", "revoked"), "policy.policy_id", ""),
-        I,
+        INV,
         "precedence",
     )
-    add("prec.shared", with_field(with_field(ob, "workspace", "shared"), "subject", "a-b"), I, "precedence")
+    add(
+        "prec.shared",
+        with_field(with_field(ob, "workspace", "shared"), "subject", "a-b"),
+        INV,
+        "precedence",
+    )
     add(
         "prec.origin_false",
         with_field(with_field(ob, "verified_synthetic_origin", False), "policy.generation", 0),
-        I,
+        INV,
         "precedence",
     )
     add(
         "prec.null_mismatch",
         with_field(with_field(db, "receipt", None), "delegation_request.call_id", ""),
-        I,
+        INV,
         "precedence",
     )
-    add("prec.owner_bad_receipt", with_field(ob, "receipt", with_field(_receipt(), "approved", 1)), I, "precedence")
+    add(
+        "prec.owner_bad_receipt",
+        with_field(ob, "receipt", with_field(_receipt(), "approved", 1)),
+        INV,
+        "precedence",
+    )
     late = with_field(
         with_field(db, "policy.state", "revoked"), "delegation_request.agent_version", "v-1"
     )
-    add("prec.last_field", late, I, "precedence")
+    add("prec.last_field", late, INV, "precedence")
     return c
 
 
@@ -963,7 +1007,7 @@ MUTANTS: Final[dict[str, tuple[str, ...]]] = {
 # ─── Deterministic generators (stdlib random, seed 2623) ─────────────────────
 
 _ID_CHARS: Final = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
-_BAD_CHARS: Final = ("é", "-", " ", "\n", ".", "\x00", "İ", "Ａ")
+_BAD_CHARS: Final = ("é", "-", " ", "\n", ".", "\x00", "İ", "\uff21")
 DRAWS: Final = 50
 
 OWNER_ID_FIELDS: Final = (
@@ -1152,9 +1196,7 @@ def _random_object(rng: random.Random, depth: int) -> object:
     if s == 2:
         return {str(i): k for i, k in enumerate(kids)}
     if s == 3:  # pair-shaped with real or unhashable keys
-        return tuple(
-            (rng.choice([*CONTEXT_KEYS, ["x"], 1]), k) for k in kids
-        )
+        return tuple((rng.choice([*CONTEXT_KEYS, ["x"], 1]), k) for k in kids)
     return [[rng.choice(CONTEXT_KEYS), k] for k in kids]
 
 
@@ -1237,7 +1279,7 @@ def test_equivalent_mutant_is_equivalent(mutant: str) -> None:
 
 
 def test_mutant_table_complete() -> None:
-    assert set(MUTANTS) | EQUIVALENT_MUTANTS == ALL_MUTANT_IDS
+    assert frozenset(MUTANTS) | EQUIVALENT_MUTANTS == ALL_MUTANT_IDS
     assert set(MUTANTS).isdisjoint(EQUIVALENT_MUTANTS)
     assert EQUIVALENT_MUTANTS <= STRUCTURAL_MUTANTS
     assert len(VALIDATOR_CHECKS) == 15
