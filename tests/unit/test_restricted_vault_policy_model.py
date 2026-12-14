@@ -578,6 +578,14 @@ class IntSub(int):
     pass
 
 
+class TupleSub(tuple[object, ...]):
+    pass
+
+
+class ListSub(list[object]):
+    pass
+
+
 Pairs = tuple[tuple[object, object], ...]
 
 
@@ -728,9 +736,78 @@ def with_container(raw: object, path: tuple[str, ...], kind: str) -> object:
             return ((ps[0][0], ps[0][1], ps[0][1]), *ps[1:])
         if kind == "non_seq":
             return (*ps, 5)
+        if kind == "tuple_sub":
+            return TupleSub(ps)
+        if kind == "list_sub":
+            return ListSub(ps)
         raise AssertionError(kind)
 
     return _edit_record(raw, path, fn)
+
+
+def _get(raw: object, dotted: str) -> object:
+    cur = raw
+    for part in dotted.split("."):
+        cur = dict(_pairs(cur))[part]
+    return cur
+
+
+def with_pair_at(
+    raw: object, path: tuple[str, ...], index: int, make: Callable[[object, object], object]
+) -> object:
+    """Replace the pair at ``index`` of the record at ``path`` with ``make(k, v)``."""
+
+    def fn(rec: object) -> object:
+        ps = _pairs(rec)
+        assert 0 <= index < len(ps), (path, index)
+        return tuple(make(k, v) if j == index else (k, v) for j, (k, v) in enumerate(ps))
+
+    return _edit_record(raw, path, fn)
+
+
+# Pair replacements. ``LENIENT_PAIRS`` are width-2 sequences that only the
+# disabled ``pair_shape`` check would accept; ``BAD_WIDTHS`` must be rejected
+# even by the lenient floor.
+LENIENT_PAIRS: Final[dict[str, Callable[[object, object], object]]] = {
+    "list": lambda k, v: [k, v],
+    "tuple_sub": lambda k, v: TupleSub((k, v)),
+    "list_sub": lambda k, v: ListSub([k, v]),
+}
+BAD_WIDTHS: Final[dict[str, Callable[[object, object], object]]] = {
+    "tuple0": lambda k, v: (),
+    "tuple1": lambda k, v: (k,),
+    "tuple3": lambda k, v: (k, v, v),
+    "list1": lambda k, v: [k],
+    "list3": lambda k, v: [k, v, v],
+    "tuple_sub1": lambda k, v: TupleSub((k,)),
+    "tuple_sub3": lambda k, v: TupleSub((k, v, v)),
+    "str2": lambda k, v: "ab",
+}
+
+
+def record_positions() -> list[tuple[str, Pairs, tuple[str, ...], int]]:
+    """Every pair position of every record type, in both bases."""
+    out: list[tuple[str, Pairs, tuple[str, ...], int]] = []
+    for name, base in (("owner", owner_base()), ("direct", direct_base())):
+        recs: list[tuple[str, ...]] = [()]
+        recs += [(k,) for k, v in _pairs(base) if isinstance(k, str) and isinstance(v, tuple)]
+        for path in recs:
+            rec = _get(base, ".".join(path)) if path else base
+            for i in range(len(_pairs(rec))):
+                out.append((name, base, path, i))
+    return out
+
+
+def id_variants(v: str) -> dict[str, str]:
+    """Valid IDs that differ from ``v`` only by case or by a prefix/suffix."""
+    assert len(v) >= 2 and v.swapcase() != v, v
+    return {
+        "case": v.swapcase(),
+        "longer_end": v + "0",  # variant.startswith(v)
+        "longer_start": "0" + v,  # variant.endswith(v)
+        "trunc_end": v[:-1],  # v.startswith(variant)
+        "trunc_start": v[1:],  # v.endswith(variant)
+    }
 
 
 def rename(raw: object, old: str, new: str) -> object:
@@ -956,6 +1033,86 @@ def _build_controls() -> list[Control]:
         with_field(db, "policy.state", "revoked"), "delegation_request.agent_version", "v-1"
     )
     add("prec.last_field", late, INV, "precedence")
+
+    # 6.5 pair shape at EVERY position of every record type (incl. the final
+    # element), tuple/list subclasses as pair and as container.
+    for name, base, rpath, i in record_positions():
+        rid = ".".join(rpath) or "context"
+        for kind, make in (LENIENT_PAIRS | BAD_WIDTHS).items():
+            bad = with_pair_at(base, rpath, i, make)
+            add(f"bad.{name}.pair.{rid}.{i}.{kind}", bad, INV, "malformed")
+    for name, base in bases:
+        cpaths: list[tuple[str, ...]] = [(), ("policy",), ("principal",)]
+        if name == "direct":
+            cpaths += [("receipt",), ("delegation_request",)]
+        for rpath in cpaths:
+            rid = ".".join(rpath) or "context"
+            for kind in ("tuple_sub", "list_sub"):
+                bad = with_container(base, rpath, kind)
+                add(f"bad.{name}.container.{rid}.{kind}", bad, INV, "malformed")
+
+    # 6.6 same-account owner presenting the child's direct receipt while the
+    # subject remains the child: the principal session is not the subject.
+    add(
+        "neg.direct.owner_presents_child_receipt",
+        with_field(db, "principal.session", "owner_1"),
+        D,
+        "semantic",
+    )
+
+    # 6.7 byte-exact ID equality: case-only and prefix/suffix variants on each
+    # side of every ID comparison. Each perturbs exactly one comparison.
+    id_negs: list[tuple[str, Pairs, tuple[str, ...]]] = [
+        ("owner", ob, ("principal.account",)),
+        ("owner", ob, ("policy.account",)),
+        ("owner", ob, ("principal.session",)),
+        ("owner", ob, ("subject", "principal.session")),  # subject vs owner
+        ("owner", ob, ("policy.owner",)),
+        ("direct", db, ("principal.account",)),
+        ("direct", db, ("principal.session",)),
+        *(
+            ("direct", db, (f"receipt.{k}",))
+            for k in RECEIPT_KEYS
+            if k not in ("approved", "active", "generation")
+        ),
+        *(("direct", db, (f"delegation_request.{k}",)) for k in REQUEST_KEYS),
+    ]
+    for name, base, fields in id_negs:
+        orig = _get(base, fields[0])
+        assert isinstance(orig, str)
+        for vk, v in id_variants(orig).items():
+            raw: object = base
+            for f in fields:
+                raw = with_field(raw, f, v)
+            add(f"neg.{name}.idcmp.{'+'.join(fields)}.{vk}", raw, D, "semantic")
+    # Direct edge with a child ID that differs from the owner only by case or
+    # by a prefix/suffix is still a distinct subject and must be ALLOWed.
+    for vk, v in id_variants("owner_1").items():
+        add(f"pos.direct.child_near_owner.{vk}", rename(db, "child_1", v), A, "positive")
+    # And consistent renames to near-miss IDs elsewhere stay ALLOW.
+    for old in ("acct_A", "P1", "call_1", "task_1", "agent_1", "v1"):
+        for vk, v in id_variants(old).items():
+            add(f"pos.direct.rename.{old}.{vk}", rename(db, old, v), A, "positive")
+
+    # 6.8 generation compared as a full integer: offset by 2**32 must DENY.
+    for g in (7, 2**40):
+        dg = with_field(with_field(db, "policy.generation", g), "receipt.generation", g)
+        add(f"pos.direct.gen_eq.{g}", dg, A, "positive")
+        add(
+            f"neg.direct.gen_receipt_plus_2_32.{g}",
+            with_field(dg, "receipt.generation", g + 2**32),
+            D,
+            "semantic",
+        )
+        add(
+            f"neg.direct.gen_policy_plus_2_32.{g}",
+            with_field(dg, "policy.generation", g + 2**32),
+            D,
+            "semantic",
+        )
+    g32 = 7 + 2**32
+    both = with_field(with_field(db, "policy.generation", g32), "receipt.generation", g32)
+    add("pos.direct.gen_both_plus_2_32", both, A, "positive")
     return c
 
 
@@ -965,7 +1122,14 @@ POSITIVES: Final = [c for c in CONTROLS if c.kind == "positive"]
 
 MUTANTS: Final[dict[str, tuple[str, ...]]] = {
     "container_type": ("bad.owner.dict.policy",),
-    "pair_shape": ("bad.owner.list_pair",),
+    "pair_shape": (
+        "bad.owner.list_pair",
+        *(
+            f"bad.{name}.pair.{'.'.join(path) or 'context'}.{i}.{kind}"
+            for name, _, path, i in record_positions()
+            for kind in LENIENT_PAIRS
+        ),
+    ),
     "key_type": ("bad.owner.key_strsub",),
     "duplicate_keys": ("bad.owner.policy.dup",),
     "missing_keys": ("bad.owner.receipt_key_omitted",),
@@ -986,7 +1150,11 @@ MUTANTS: Final[dict[str, tuple[str, ...]]] = {
     "drop:synthetic_origin": ("neg.owner.origin_false", "neg.direct.origin_false"),
     "drop:private_workspace": ("neg.owner.shared", "neg.direct.shared"),
     "drop:principal_account": ("neg.owner.principal_account", "neg.direct.principal_account"),
-    "drop:principal_session": ("neg.owner.other_session", "neg.direct.other_session"),
+    "drop:principal_session": (
+        "neg.owner.other_session",
+        "neg.direct.other_session",
+        "neg.direct.owner_presents_child_receipt",
+    ),
     "drop:owner_subject": ("neg.direct.both_null",),
     "drop:owner_no_receipt": ("neg.owner.receipt_only",),
     "drop:owner_no_request": ("neg.owner.request_only",),
@@ -1036,13 +1204,6 @@ def _valid_id(rng: random.Random) -> str:
 
 def _valid_gen(rng: random.Random) -> int:
     return rng.randint(1, GEN_MAX)
-
-
-def _get(raw: object, dotted: str) -> object:
-    cur = raw
-    for part in dotted.split("."):
-        cur = dict(_pairs(cur))[part]
-    return cur
 
 
 def _leaf_paths(raw: object, prefix: str = "") -> list[str]:
@@ -1312,6 +1473,73 @@ def test_malformations_deny_invalid() -> None:
 def test_totality() -> None:
     for label, raw in gen_totality():
         assert isinstance(evaluate(raw), Verdict), label
+
+
+def test_pair_shape_every_position_and_width() -> None:
+    positions = record_positions()
+    # 7 context pairs per base + policy(5) + principal(2) [+ receipt(11) + request(4)].
+    assert len(positions) == (7 + 5 + 2) + (7 + 5 + 2 + 11 + 4)
+    last_seen: set[tuple[str, tuple[str, ...]]] = set()
+    for name, base, path, i in positions:
+        rec = _get(base, ".".join(path)) if path else base
+        if i == len(_pairs(rec)) - 1:
+            last_seen.add((name, path))
+        for kind, make in LENIENT_PAIRS.items():
+            raw = with_pair_at(base, path, i, make)
+            assert evaluate(raw) is Verdict.DENY_INVALID, (name, path, i, kind)
+            # The check matters here: with it disabled this exact input ALLOWs.
+            assert evaluate(raw, "pair_shape") is Verdict.ALLOW, (name, path, i, kind)
+        for kind, make in BAD_WIDTHS.items():
+            raw = with_pair_at(base, path, i, make)
+            # Malformed width is rejected by the strict check AND the floor.
+            for m in (None, "pair_shape"):
+                assert evaluate(raw, m) is Verdict.DENY_INVALID, (name, path, i, kind, m)
+    assert len(last_seen) == 3 + 5  # final element of every record exercised
+
+
+def test_container_subclasses_rejected() -> None:
+    for name, base in (("owner", owner_base()), ("direct", direct_base())):
+        recs: list[tuple[str, ...]] = [(), ("policy",), ("principal",)]
+        if name == "direct":
+            recs += [("receipt",), ("delegation_request",)]
+        for path in recs:
+            for kind in ("tuple_sub", "list_sub"):
+                raw = with_container(base, path, kind)
+                for m in (None, "container_type", "pair_shape"):
+                    assert evaluate(raw, m) is Verdict.DENY_INVALID, (name, path, kind, m)
+
+
+def test_same_account_owner_cannot_present_child_receipt() -> None:
+    raw = with_field(direct_base(), "principal.session", "owner_1")
+    ctx = parse_context(raw)
+    assert ctx.principal.account == ctx.policy.account
+    assert ctx.principal.session == ctx.policy.owner
+    assert ctx.receipt is not None and ctx.principal.session == ctx.receipt.parent
+    assert ctx.subject == "child_1" == ctx.receipt.child
+    assert evaluate(raw) is Verdict.DENY
+    assert evaluate(direct_base()) is Verdict.ALLOW
+    assert evaluate(owner_base()) is Verdict.ALLOW
+
+
+def test_id_comparisons_are_exact_not_case_or_affix() -> None:
+    cids = [c.cid for c in CONTROLS if ".idcmp." in c.cid]
+    # 5 owner + 2 principal + 8 receipt + 4 request comparisons, 5 variants each.
+    assert len(cids) == (5 + 2 + 8 + 4) * 5
+    for cid in cids:
+        assert evaluate(CONTROLS_BY_ID[cid].raw) is Verdict.DENY, cid
+    for vk in id_variants("owner_1"):
+        assert evaluate(CONTROLS_BY_ID[f"pos.direct.child_near_owner.{vk}"].raw) is Verdict.ALLOW
+
+
+def test_generation_not_truncated() -> None:
+    for cid in (
+        "neg.direct.gen_receipt_plus_2_32.7",
+        "neg.direct.gen_policy_plus_2_32.7",
+        "neg.direct.gen_receipt_plus_2_32.1099511627776",
+        "neg.direct.gen_policy_plus_2_32.1099511627776",
+    ):
+        assert evaluate(CONTROLS_BY_ID[cid].raw) is Verdict.DENY, cid
+    assert evaluate(CONTROLS_BY_ID["pos.direct.gen_both_plus_2_32"].raw) is Verdict.ALLOW
 
 
 def test_generators_are_deterministic() -> None:
