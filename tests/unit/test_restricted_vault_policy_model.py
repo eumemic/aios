@@ -1497,6 +1497,49 @@ def test_pair_shape_every_position_and_width() -> None:
     assert len(last_seen) == 3 + 5  # final element of every record exercised
 
 
+# Elements that are not sequences at all. The lenient ``pair_shape`` floor must
+# still reject them (as DENY_INVALID, never an exception from ``len``/indexing).
+NON_SEQUENCE_ELEMENTS: Final[dict[str, Callable[[object, object], object]]] = {
+    "int": lambda k, v: 5,
+    "none": lambda k, v: None,
+    "dict2": lambda k, v: {"a": 1, "b": 2},
+}
+
+
+def _malformed_reason(raw: object, disabled: str | None) -> str:
+    with pytest.raises(MalformedInput) as exc_info:
+        parse_context(raw, disabled)
+    assert len(exc_info.value.args) == 1, exc_info.value.args
+    reason = exc_info.value.args[0]
+    assert isinstance(reason, str)
+    return reason
+
+
+def test_pair_shape_rejects_non_sequence_elements_every_position() -> None:
+    for name, base, path, i in record_positions():
+        for kind, make in NON_SEQUENCE_ELEMENTS.items():
+            raw = with_pair_at(base, path, i, make)
+            for m in (None, "pair_shape"):
+                where = (name, path, i, kind, m)
+                try:
+                    got = evaluate(raw, m)
+                except Exception as exc:
+                    pytest.fail(f"raised instead of DENY_INVALID: {where}: {exc!r}")
+                assert got is Verdict.DENY_INVALID, where
+                assert _malformed_reason(raw, m) == "pair shape", where
+
+
+def test_pair_shape_rejects_two_char_string_before_key_validation() -> None:
+    # "ab" has length 2 and indexes to ("a", "b"); it must be rejected by the
+    # pair-shape stage itself, not later as an extra/missing/duplicate key.
+    for name, base, path, i in record_positions():
+        raw = with_pair_at(base, path, i, lambda k, v: "ab")
+        for m in (None, "pair_shape"):
+            where = (name, path, i, m)
+            assert evaluate(raw, m) is Verdict.DENY_INVALID, where
+            assert _malformed_reason(raw, m) == "pair shape", where
+
+
 def test_container_subclasses_rejected() -> None:
     for name, base in (("owner", owner_base()), ("direct", direct_base())):
         recs: list[tuple[str, ...]] = [(), ("policy",), ("principal",)]
