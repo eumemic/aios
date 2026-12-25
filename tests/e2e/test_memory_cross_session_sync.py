@@ -370,7 +370,12 @@ class TestCrossSessionSync:
         a = await _start_session_with_store(shared_docker_harness, store_id)
 
         sandbox = runtime.require_sandbox_registry()
-        await sandbox.get_or_provision(a.id, pool=shared_docker_harness._pool)
+        handle = await sandbox.get_or_provision(a.id, pool=shared_docker_harness._pool)
+
+        async def seen_in_sandbox() -> str:
+            command = "cat /mnt/memory/xsync-edit-refresh/seed.md"
+            result = await sandbox.exec(handle, command, timeout_seconds=30, max_output_bytes=1000)
+            return result.stdout
 
         # Read primes the cache with the seed sha.
         r = await read_handler(a.id, {"path": "/mnt/memory/xsync-edit-refresh/seed.md"})
@@ -388,6 +393,7 @@ class TestCrossSessionSync:
             },
         )
         assert "error" not in e, e
+        assert "edited" in await seen_in_sandbox()
 
         w = await write_handler(
             a.id,
@@ -397,6 +403,21 @@ class TestCrossSessionSync:
             },
         )
         assert "error" not in w, w
+        assert await seen_in_sandbox() == "rewritten\n"
+
+    async def test_edit_of_a_workspace_file(self, shared_docker_harness: Harness) -> None:
+        """The script that makes the edit runs with the sandbox's own Python."""
+        store_id = await _attach_store(shared_docker_harness, "xsync-workspace-edit")
+        a = await _start_session_with_store(shared_docker_harness, store_id)
+        await write_handler(a.id, {"path": "/workspace/notes.md", "content": "one\ntwo\n"})
+        result = await edit_handler(
+            a.id, {"path": "notes.md", "old_string": "two", "new_string": "2"}
+        )
+        assert result["diff"].endswith(" one\n-two\n+2\n")
+        handle = await runtime.require_sandbox_registry().get_or_provision(
+            a.id, pool=shared_docker_harness._pool
+        )
+        assert (handle.workspace_path / "notes.md").read_text() == "one\n2\n"
 
     async def test_fresh_write_no_precondition(self, shared_docker_harness: Harness) -> None:
         """Writing to a path the model never read — no precondition; succeeds."""
