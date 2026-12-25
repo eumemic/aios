@@ -13,6 +13,7 @@ the ``defer_wake`` priority wiring with the query mocked.
 
 from __future__ import annotations
 
+import random
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -280,3 +281,111 @@ async def test_unawaited_tell_edge_still_demotes_background(
     async with pool.acquire() as conn:
         ctx = await queries.get_wake_priority_context(conn, sid)
     assert ctx is not None and ctx[1] is True
+
+
+# ─── the scan floor ──────────────────────────────────────────────────────────
+#
+# The lookup reads only edges at or above ``open_request_scan_floor``, plus the
+# session's first edge. The floor says nothing about unawaited edges, so these
+# pin that bounding the read never changes the answer.
+
+
+async def _advance_floor(pool: asyncpg.Pool[Any], session_id: str) -> None:
+    async with pool.acquire() as conn:
+        await queries.advance_open_request_scan_floor(conn, session_id, account_id=_ACCOUNT)
+
+
+async def _is_background(pool: asyncpg.Pool[Any], session_id: str) -> bool:
+    async with pool.acquire() as conn:
+        ctx = await queries.get_wake_priority_context(conn, session_id)
+    assert ctx is not None
+    return ctx[1]
+
+
+async def test_tell_edge_below_the_scan_floor_still_demotes(
+    pool_env: tuple[asyncpg.Pool[Any], str, str, str],
+) -> None:
+    pool, _account, agent_id, env_id = pool_env
+    sid = await _insert_session(pool, agent_id=agent_id, environment_id=env_id, origin="background")
+    await _open_edge(
+        pool,
+        session_id=sid,
+        request_id="req_tell",
+        caller={"kind": "run", "id": "wfr_tell"},
+        awaited=False,
+    )
+    await _open_edge(pool, session_id=sid, request_id="req_api", caller={"kind": "api", "id": "k"})
+    await _close_edge(pool, session_id=sid, request_id="req_api")
+    await _advance_floor(pool, sid)
+    async with pool.acquire() as conn:
+        floor, tell_seq = await conn.fetchrow(
+            "SELECT s.open_request_scan_floor, (SELECT min(seq) FROM events e "
+            " WHERE e.session_id = s.id AND e.data->>'event' = 'request_opened') "
+            "FROM sessions s WHERE s.id = $1",
+            sid,
+        )
+    assert floor > tell_seq, "the floor never moved past the Tell edge"
+    assert await _is_background(pool, sid) is True
+
+
+async def test_open_edge_with_a_deleted_caller_outranks_the_first_edge(
+    pool_env: tuple[asyncpg.Pool[Any], str, str, str],
+) -> None:
+    """A newer open edge decides even when its caller is gone (foreground); the
+    lookup must not fall through to the older background ``Tell``."""
+    pool, _account, agent_id, env_id = pool_env
+    sid = await _insert_session(pool, agent_id=agent_id, environment_id=env_id, origin="background")
+    await _open_edge(
+        pool,
+        session_id=sid,
+        request_id="req_tell",
+        caller={"kind": "run", "id": "wfr_tell"},
+        awaited=False,
+    )
+    await _open_edge(
+        pool,
+        session_id=sid,
+        request_id="req_orphan",
+        caller={"kind": "session", "id": "sess_deleted"},
+    )
+    assert await _is_background(pool, sid) is False
+
+
+@pytest.mark.parametrize("seed", range(6))
+async def test_matches_a_model_over_random_request_histories(
+    pool_env: tuple[asyncpg.Pool[Any], str, str, str], seed: int
+) -> None:
+    """Random opens, answers and floor advances, checked after every step against
+    the definition: the newest edge that is still open decides."""
+    pool, _account, agent_id, env_id = pool_env
+    rng = random.Random(seed)
+    sid = await _insert_session(pool, agent_id=agent_id, environment_id=env_id, origin="background")
+    background = await _insert_session(
+        pool, agent_id=agent_id, environment_id=env_id, origin="background"
+    )
+    callers: list[tuple[dict[str, Any], bool]] = [
+        ({"kind": "run", "id": "wfr_1"}, True),
+        ({"kind": "api", "id": "k_1"}, False),
+        ({"kind": "session", "id": background}, True),
+        ({"kind": "session", "id": "sess_deleted"}, False),
+    ]
+    still_open: list[tuple[str, bool, bool]] = []  # (request_id, awaited, is_background)
+    for i in range(24):
+        answerable = [e for e in still_open if e[1]]
+        move = rng.random()
+        if i == 0 or not answerable or move < 0.4:
+            caller, is_background = rng.choice(callers)
+            # Only a session's first edge can be unawaited: creation is its one writer.
+            awaited = i > 0 or rng.random() < 0.5
+            await _open_edge(
+                pool, session_id=sid, request_id=f"req_{i}", caller=caller, awaited=awaited
+            )
+            still_open.append((f"req_{i}", awaited, is_background))
+        elif move < 0.8:
+            edge = rng.choice(answerable)
+            await _close_edge(pool, session_id=sid, request_id=edge[0])
+            still_open.remove(edge)
+        else:
+            await _advance_floor(pool, sid)
+        expected = still_open[-1][2] if still_open else False
+        assert await _is_background(pool, sid) is expected, (seed, i, still_open)

@@ -98,11 +98,11 @@ from aios.db.queries.events import (
 )
 from aios.harness.loop import _PREEMPT_STARVATION_COUNT_SQL
 from aios.harness.sweep import (
-    ALL_RESULT_ROWS_SQL,
     CANDIDATE_ROWS_FLOORED_SQL,
     CONFIRMED_ROWS_FLOORED_SQL,
     CONFIRMED_ROWS_SQL,
     GHOST_ASST_SQL,
+    GHOST_RESULT_ROWS_SQL,
     UNREACTED_ROWS_FLOORED_SQL,
     UNREACTED_ROWS_SQL,
 )
@@ -554,11 +554,11 @@ _SQL_FIND_TOOL_RESULT_EVENT_PRE_1734 = (
 # per-step scoped call (``session_id=...``) — the shape this harness exercises
 # is the exact production text, just single-session-parameterized. The
 # ``scope_clause`` text (alias + placeholder) matches the production call
-# sites exactly: ``"AND e.session_id = $1"`` for the ghost scan
+# sites exactly: ``"AND s.id = $1"`` for the ghost scan
 # (``find_and_repair_ghosts``), ``"AND s.id = $1"`` for the confirmed-rows
 # scan (``find_sessions_needing_inference``, which JOINs ``sessions AS s``).
-_SQL_GHOST_ASST_SCOPED = GHOST_ASST_SQL.format(scope_clause="AND e.session_id = $1")
-_SQL_ALL_RESULT_ROWS = ALL_RESULT_ROWS_SQL
+_SQL_GHOST_ASST_SCOPED = GHOST_ASST_SQL.format(scope_clause="AND s.id = $1")
+_SQL_GHOST_RESULT_ROWS = GHOST_RESULT_ROWS_SQL
 _SQL_UNREACTED_ROWS = UNREACTED_ROWS_SQL
 _SQL_CONFIRMED_ROWS_SCOPED = CONFIRMED_ROWS_SQL.format(scope_clause="AND s.id = $1", age_param="$2")
 
@@ -720,9 +720,9 @@ HOT_PATH_READS: list[HotRead] = [
         max_rows=_OW_ROW_CEIL,
     ),
     HotRead(
-        name="all_result_rows_scan",
-        declared_complexity="O(open_tool_call_count)",
-        sql=_SQL_ALL_RESULT_ROWS,
+        name="ghost_result_rows_scan",
+        declared_complexity="O(post-floor tail)",
+        sql=_SQL_GHOST_RESULT_ROWS,
         args=lambda: ([_SESSION_ID],),
         max_rows=_OW_ROW_CEIL,
     ),
@@ -1368,7 +1368,7 @@ _REGISTERED_NAMES = frozenset(r.name for r in HOT_PATH_READS) | {
     # Append phase (#1750): ``find_tool_result_event`` is a named callable the
     # AST scan resolves directly (``db.queries.events.find_tool_result_event``,
     # the #1 #1733 exemplar). The sweep's ghost/confirm reads
-    # (GHOST_ASST_SQL / ALL_RESULT_ROWS_SQL / UNREACTED_ROWS_SQL /
+    # (GHOST_ASST_SQL / GHOST_RESULT_ROWS_SQL / UNREACTED_ROWS_SQL /
     # CONFIRMED_ROWS_SQL) are issued via bare ``conn.fetch`` calls inside
     # ``find_and_repair_ghosts`` — already covered by ``_INLINE_READ_COVER``
     # below — and are registered here as logical names purely so the
@@ -1376,7 +1376,7 @@ _REGISTERED_NAMES = frozenset(r.name for r in HOT_PATH_READS) | {
     # this set) cover their exact production SQL.
     "find_tool_result_event",
     "ghost_asst_scan",
-    "all_result_rows_scan",
+    "ghost_result_rows_scan",
     "unreacted_rows_scan",
     "confirmed_rows_scan",
 }

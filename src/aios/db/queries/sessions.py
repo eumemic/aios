@@ -629,6 +629,46 @@ async def get_session_workflow_context(
     return (row["account_id"], row["parent_run_id"]) if row is not None else None
 
 
+# Is the request edge ``req`` background-rooted? Never NULL, so a found edge
+# always decides (a deleted caller session reads as foreground).
+_EDGE_IS_BACKGROUND_EXPR = (
+    "CASE req.data->'caller'->>'kind' "
+    "  WHEN 'run' THEN TRUE "
+    "  WHEN 'session' THEN COALESCE(("
+    "    SELECT caller_s.origin = 'background' FROM sessions caller_s "
+    "     WHERE caller_s.id = req.data->'caller'->>'id'), FALSE) "
+    "  ELSE FALSE "
+    "END"
+)
+
+# The latest still-open edge, found without walking every request the session
+# has ever served:
+#
+#   1. the newest open edge at or above ``open_request_scan_floor``; else
+#   2. the session's FIRST edge, if it is unawaited.
+#
+# The floor is proven only for awaited edges (nothing awaited is open below it,
+# see ``advance_open_request_scan_floor``), so below it only an unawaited edge
+# can still be open. The one writer of those is ``create_child_session``, whose
+# edge is by construction the session's first (``Tell`` to an existing session
+# opens no edge at all).
+_WAKE_PRIORITY_CONTEXT_SQL = (
+    "SELECT s.account_id, COALESCE("
+    f"  (SELECT {_EDGE_IS_BACKGROUND_EXPR} FROM events req WHERE "
+    + open_request_anti_join(sid="s.id", acct="s.account_id", awaited_only=False)
+    + "    AND req.seq >= s.open_request_scan_floor "
+    "    ORDER BY req.seq DESC LIMIT 1), "
+    f"  (SELECT {_EDGE_IS_BACKGROUND_EXPR} FROM ("
+    "      SELECT first.data FROM events first "
+    "       WHERE first.session_id = s.id AND first.account_id = s.account_id "
+    "         AND first.kind = 'lifecycle' AND first.data->>'event' = 'request_opened' "
+    "       ORDER BY first.seq ASC LIMIT 1) req "
+    "    WHERE NOT COALESCE((req.data->>'awaited')::boolean, TRUE)), "
+    "  FALSE) AS is_background "
+    "FROM sessions s WHERE s.id = $1"
+)
+
+
 async def get_wake_priority_context(
     conn: asyncpg.Connection[Any], session_id: str
 ) -> tuple[str, bool] | None:
@@ -669,25 +709,7 @@ async def get_wake_priority_context(
     foreground default, then the wake no-ops harmlessly. Unscoped (internal/trusted),
     mirroring :func:`get_session_workflow_context`.
     """
-    row = await conn.fetchrow(
-        "SELECT s.account_id, "
-        "  COALESCE(("
-        "    SELECT CASE req.data->'caller'->>'kind' "
-        "      WHEN 'run' THEN TRUE "
-        "      WHEN 'session' THEN ("
-        "        SELECT caller_s.origin = 'background' "
-        "        FROM sessions caller_s "
-        "        WHERE caller_s.id = req.data->'caller'->>'id') "
-        "      ELSE FALSE "
-        "    END "
-        "    FROM events req "
-        "    WHERE "
-        + open_request_anti_join(sid="s.id", acct="s.account_id", awaited_only=False)
-        + "    ORDER BY req.seq DESC LIMIT 1"
-        "  ), FALSE) AS is_background "
-        "FROM sessions s WHERE s.id = $1",
-        session_id,
-    )
+    row = await conn.fetchrow(_WAKE_PRIORITY_CONTEXT_SQL, session_id)
     return (row["account_id"], bool(row["is_background"])) if row is not None else None
 
 
