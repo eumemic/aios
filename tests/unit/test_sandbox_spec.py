@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from aios.models.github_repositories import GithubRepositoryResourceEcho
+from aios.models.memory_stores import MemoryStoreResourceEcho
 from aios.sandbox.spec import _materialize_github_clones
 
 
@@ -178,9 +179,7 @@ async def test_materialize_github_clones_stops_proxy_on_non_clone_error() -> Non
 # ── #1721: memory mount rollback auto-restore ─────────────────────────────────
 
 
-def _mem_echo(store_id: str) -> object:
-    from aios.models.memory_stores import MemoryStoreResourceEcho
-
+def _mem_echo(store_id: str) -> MemoryStoreResourceEcho:
     return MemoryStoreResourceEcho(
         memory_store_id=store_id,
         access="read_write",
@@ -189,6 +188,34 @@ def _mem_echo(store_id: str) -> object:
         description="",
         mount_path=f"/mnt/memory/{store_id}",
     )
+
+
+@pytest.mark.parametrize("step_meanwhile", [False, True])
+async def test_the_newest_reading_of_the_memory_mounts_wins(step_meanwhile: bool) -> None:
+    """A store attached since the last step is known once a sandbox is built with it. A
+    step that starts while it is being built knows better still."""
+    from aios.harness import runtime
+    from aios.sandbox.spec import _materialize_memory_mounts
+
+    before, planned, latest = (_mem_echo(f"memstore_{n}") for n in "abc")
+
+    async def materialize(*_args: object, **_kwargs: object) -> bool:
+        if step_meanwhile:
+            runtime.set_session_memory_mounts("sess_x", [latest])
+        return False
+
+    with (
+        patch("aios.harness.runtime._session_memory_mounts", {"sess_x": [before]}),
+        patch("aios.harness.runtime.require_pool", MagicMock()),
+        patch(
+            "aios.db.queries.list_session_memory_store_echoes", AsyncMock(return_value=[planned])
+        ),
+        patch("aios.sandbox.memory_mounts.materialize_store_to_host", materialize),
+    ):
+        await _materialize_memory_mounts("sess_x", account_id="acc_x")
+        assert runtime.get_session_memory_mounts("sess_x") == [
+            latest if step_meanwhile else planned
+        ]
 
 
 @pytest.mark.parametrize(

@@ -938,33 +938,41 @@ class TestRecordedMemoryWrites:
         mocks[prefix + "create_memory"].assert_not_awaited()
         assert mocks[prefix + "update_memory"].await_count == updates
 
-    async def test_an_out_of_date_copy_never_replaces_a_newer_one(self, store: Path) -> None:
-        """Someone else writes the file, and records it, between our scan and our save."""
+    @pytest.mark.parametrize("recorded", [True, False])
+    async def test_an_out_of_date_copy_never_replaces_a_newer_one(
+        self, store: Path, recorded: bool
+    ) -> None:
+        """Someone else writes the file between our scan and our save, and may or may
+        not have recorded it by then. Saving ours would also put it back on disk."""
         from aios.tools.bash_memory_reconcile import recorded_memory_writes
 
-        mocks = self._service(existing="a newer text")
+        mocks = self._service(existing="a newer text" if recorded else None)
         prefix = "aios.tools.bash_memory_reconcile.memory_service."
-        recorded = mocks[prefix + "get_memory_by_path"].return_value
+        row = mocks[prefix + "get_memory_by_path"].return_value
 
         def they_write(*_args: Any, **_kwargs: Any) -> Any:
             (store / "new.md").write_text("a newer text")
-            return recorded
+            return row
 
         mocks[prefix + "get_memory_by_path"].side_effect = they_write
         with _patch_all(mocks):
             async with recorded_memory_writes(SESSION_ID, seen_by_model=True) as warnings:
                 (store / "new.md").write_text("fresh")
 
+        mocks[prefix + "create_memory"].assert_not_awaited()
         mocks[prefix + "update_memory"].assert_not_awaited()
         assert "changed again" in warnings[0]
         assert runtime.get_read_sha(SESSION_ID, STORE_A, "/new.md") is None
 
     def test_a_scan_that_could_not_tell_does_not_block_the_save(self, store: Path) -> None:
         """On a filesystem without change times no two readings ever compare equal."""
-        from aios.tools.bash_memory_reconcile import _SENTINEL_SIG, _changed_since
+        from aios.tools.bash_memory_reconcile import _SENTINEL_SIG, _changed_since, _Snapshot
 
         (store / "new.md").write_text("fresh")
-        assert not _changed_since(_SENTINEL_SIG, STORE_A, "/new.md")
+        scanned = _Snapshot()
+        scanned.store_dirs[STORE_A] = store
+        scanned[(STORE_A, "/new.md")] = _SENTINEL_SIG
+        assert not _changed_since(scanned, STORE_A, "/new.md")
 
     async def test_what_was_written_before_a_failure_is_recorded(self, store: Path) -> None:
         from aios.tools.bash_memory_reconcile import recorded_memory_writes

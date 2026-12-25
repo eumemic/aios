@@ -353,6 +353,11 @@ async def _materialize_memory_mounts(
         echoes = await queries.list_session_memory_store_echoes(
             conn, session_id, account_id=account_id
         )
+        # Teardown forgets these and the next step reads them again, but a trigger's
+        # command can be the first thing to use the new sandbox. Without them, what it
+        # writes to memory is not recorded. Set before anything else is awaited: a step
+        # can start while the sandbox is being built, and its reading is newer.
+        runtime.set_session_memory_mounts(session_id, echoes)
         restored_store_ids: list[str] = []
         for echo in echoes:
             restored = await materialize_store_to_host(

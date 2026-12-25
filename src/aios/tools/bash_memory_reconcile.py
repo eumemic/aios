@@ -404,6 +404,7 @@ def _scan_after(
         if not host_dir.exists() or not (host_dir / MATERIALIZED_MARKER).exists():
             continue
         scanned_store_ids.add(store_id)
+        after_sigs.store_dirs[store_id] = host_dir
         for fpath, store_path in _walk_store_files(host_dir):
             after_sig = _stat_sig(fpath)
             after_sigs[(store_id, store_path)] = after_sig
@@ -690,20 +691,21 @@ async def reconcile_memory_mounts(
         return warnings
 
 
-def _changed_since(scanned: _Sig, store_id: str, store_path: str) -> bool:
+def _changed_since(scanned: _Snapshot, store_id: str, store_path: str) -> bool:
     """Whether a file is no longer the one the scan saw. False if the scan could not tell.
 
     ``lstat`` only. Reopening the file by path here would follow a symlink planted since
     the scan (see :func:`_read_candidate`).
     """
-    if scanned is _SENTINEL_SIG:
+    sig = scanned[(store_id, store_path)]
+    if sig is _SENTINEL_SIG:
         return False
-    return _stat_sig(memory_store_host_dir(store_id) / store_path.removeprefix("/")) != scanned
+    return _stat_sig(scanned.store_dirs[store_id] / store_path.removeprefix("/")) != sig
 
 
 async def _reconcile_db_phase(
     session_id: str,
-    scanned: dict[tuple[str, str], _Sig],
+    scanned: _Snapshot,
     candidate_bytes: _BytesMap,
     real_deletes: list[tuple[str, str]],
     warnings: list[str],
@@ -746,6 +748,22 @@ async def _reconcile_db_phase(
         existing = await memory_service.get_memory_by_path(
             pool, store_id, store_path, include_content=False, account_id=account_id
         )
+        if existing is not None and existing.content_sha256 == _content_sha256(raw):
+            # Content is unchanged vs DB (a peer session's write beat us to
+            # the same content, or a hot/sig-changed candidate turned out
+            # byte-identical). No DB write; stamp the read cache so a
+            # subsequent tool write in this session isn't spuriously treated
+            # as unread.
+            record_read(store_id, store_path, existing.content_sha256)
+            continue
+        if _changed_since(scanned, store_id, store_path):
+            # Someone has written it again since the scan. Saving would put
+            # ``content``, now out of date, over theirs, on disk too. They
+            # record their own.
+            warnings.append(
+                f"skipped {store_path!r} in store {store_id}: it changed again before it was saved"
+            )
+            continue
         if existing is None:
             # create_memory calls _mirror_to_host internally, which rewrites
             # the same bytes the command just wrote. This is redundant I/O but
@@ -760,21 +778,6 @@ async def _reconcile_db_phase(
                 account_id=account_id,
             )
             event = "memory_reconcile.created"
-        elif existing.content_sha256 == _content_sha256(raw):
-            # Content is unchanged vs DB (a peer session's write beat us to
-            # the same content, or a hot/sig-changed candidate turned out
-            # byte-identical). No DB write; stamp the read cache so a
-            # subsequent tool write in this session isn't spuriously treated
-            # as unread.
-            record_read(store_id, store_path, existing.content_sha256)
-            continue
-        elif _changed_since(scanned[(store_id, store_path)], store_id, store_path):
-            # Someone has written it again since the scan. ``content`` is out of date, and
-            # they record theirs.
-            warnings.append(
-                f"skipped {store_path!r} in store {store_id}: it changed again before it was saved"
-            )
-            continue
         else:
             # update_memory mirrors to the host as create_memory does.
             # Passing existing.content_sha256 as precondition guards
