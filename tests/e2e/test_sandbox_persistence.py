@@ -304,6 +304,83 @@ async def test_resume_integrity_path_home_pwd(
         await backend.destroy(h2)
 
 
+async def test_save_on_top_of_a_flattened_image(
+    daemon: tuple[DockerBackend, str, str, Path],
+) -> None:
+    """After a flatten the next save adds one layer, and the session resumes
+    from the pair with everything in place.
+
+    The bulk written here compresses to almost nothing. On the containerd image
+    store ``.Size`` is the compressed size, and comparing against that rewrote
+    such an image in full on every save, reclaiming nothing."""
+    backend, instance_id, session_id, workspace = daemon
+    tag = snapshot_tag(instance_id, session_id)
+
+    async def cycle(command: str, *, resume: bool, budget: int | None = None) -> str:
+        handle = await backend.create(
+            _spec(
+                instance_id=instance_id,
+                session_id=session_id,
+                workspace=workspace,
+                snapshot_image=tag if resume else None,
+            )
+        )
+        try:
+            rc, output = await run_sandbox(backend, handle, command)
+            assert rc == 0, output
+            saved = await backend.snapshot(
+                handle.sandbox_id,
+                tag,
+                empty_floor_bytes=8192,
+                flatten_if_unique_bytes_over=budget,
+            )
+        finally:
+            await backend.destroy(handle)
+        return saved.kind
+
+    # A budget of 0 forces the flatten path.
+    assert (
+        await cycle(
+            "head -c 400000000 /dev/zero > /root/bulk && echo one > /root/first",
+            resume=False,
+            budget=0,
+        )
+        == "flattened"
+    )
+    flat = await backend.image_disk_cost(tag)
+    assert flat.chain is not None and flat.first_layer is not None
+    assert flat.first_layer > 400_000_000, "the bottom layer is the whole filesystem, uncompressed"
+
+    assert (
+        await cycle(
+            "test $(cat /root/first) = one && rm /root/first && "
+            "head -c 65536 /dev/urandom > /root/second",
+            resume=True,
+        )
+        == "committed"
+    )
+    grown = await backend.image_disk_cost(tag)
+    assert grown.first_layer == flat.first_layer
+    assert grown.chain is not None and flat.chain < grown.chain < flat.chain + 50_000_000
+
+    handle = await backend.create(
+        _spec(
+            instance_id=instance_id, session_id=session_id, workspace=workspace, snapshot_image=tag
+        )
+    )
+    try:
+        rc, output = await run_sandbox(
+            backend,
+            handle,
+            "stat -c %s /root/bulk /root/second; test ! -e /root/first && echo gone; "
+            'printf "%s %s" "$HOME" "${PATH:+path}"',
+        )
+        assert rc == 0, output
+        assert output.split() == ["400000000", "65536", "gone", "/root", "path"]
+    finally:
+        await backend.destroy(handle)
+
+
 async def test_lockdown_survives_poisoned_iptables_on_resume(
     daemon: tuple[DockerBackend, str, str, Path],
 ) -> None:
