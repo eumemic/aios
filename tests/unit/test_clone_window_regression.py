@@ -118,6 +118,9 @@ def _rows(train: list[tuple[dict[str, float], int]]) -> list[dict[str, Any]]:
 
 def _mock_conn(rows: list[dict[str, Any]]) -> MagicMock:
     conn = MagicMock()
+    conn.execute = AsyncMock()
+    conn.transaction.return_value.start = AsyncMock()
+    conn.transaction.return_value.rollback = AsyncMock()
     conn.fetch = AsyncMock(return_value=rows)
     return conn
 

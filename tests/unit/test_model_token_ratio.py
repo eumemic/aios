@@ -46,8 +46,17 @@ def _row(by_class: dict[str, float], input_tokens: float) -> dict[str, Any]:
     return {"it": input_tokens, "by_class": json.dumps(by_class)}
 
 
-def _mock_conn(rows: list[dict[str, Any]]) -> MagicMock:
+def _conn_double() -> MagicMock:
+    """The fit runs its one ``fetch`` inside a transaction it rolls back."""
     conn = MagicMock()
+    conn.execute = AsyncMock()
+    conn.transaction.return_value.start = AsyncMock()
+    conn.transaction.return_value.rollback = AsyncMock()
+    return conn
+
+
+def _mock_conn(rows: list[dict[str, Any]]) -> MagicMock:
+    conn = _conn_double()
     conn.fetch = AsyncMock(return_value=rows)
     return conn
 
@@ -74,7 +83,7 @@ def _linear_rows(coefs: dict[str, float], *, n: int, base: int = 100) -> list[di
 class TestModelTokenClassRatios:
     @pytest.mark.asyncio
     async def test_query_canceled_fails_open_to_neutral_targets(self) -> None:
-        conn = MagicMock()
+        conn = _conn_double()
         conn.fetch = AsyncMock(
             side_effect=asyncpg.exceptions.QueryCanceledError(
                 "canceling statement due to statement timeout"
@@ -144,7 +153,7 @@ class TestModelTokenClassRatios:
             await release.wait()
             return rows
 
-        conn = MagicMock()
+        conn = _conn_double()
         conn.fetch = AsyncMock(side_effect=_fetch)
         calls = [
             asyncio.create_task(
@@ -187,7 +196,7 @@ class TestModelTokenClassRatios:
                 raise
             return []
 
-        conn = MagicMock()
+        conn = _conn_double()
         conn.fetch = AsyncMock(side_effect=_fetch)
         call = asyncio.create_task(
             model_token_class_ratios(conn, "model-cancel", account_id="acc_test_stub")
@@ -212,9 +221,9 @@ class TestModelTokenClassRatios:
             await asyncio.sleep(60)
             return rows
 
-        leader_conn = MagicMock()
+        leader_conn = _conn_double()
         leader_conn.fetch = AsyncMock(side_effect=_hang)
-        follower_conn = MagicMock()
+        follower_conn = _conn_double()
         follower_conn.fetch = AsyncMock(return_value=rows)
 
         leader = asyncio.create_task(

@@ -98,15 +98,19 @@ _MANAGED_INSPECT_BATCH_SIZE = 100
 # an unbounded chain. NOT a hard-wall dodge on the prod store.
 _FLATTEN_DEPTH_CEILING = 200
 
-# Dead-history trigger (#2349). ``docker image inspect .Size`` reports the
-# image's current filesystem VIEW; overlay keeps every superseded byte alive in
-# the interior layers, so a commit-per-idle-exit chain costs Σ(layer sizes) on
-# disk and only a flatten reclaims the difference. When the chain costs more
-# than this multiple of the view, more than half of what it occupies is dead
-# history and flattening pays for itself — independent of whether the
-# per-session budget is set at all. Observed on server-b: 6.6 GB view / 20.1 GB
-# chain, 9.0/25.5, 7.6/21.5 — three chains that could never trip a 12 GiB
-# view-based budget nor the depth ceiling, so none of them ever flattened.
+# Dead-history trigger (#2349). Overlay keeps every superseded byte alive in the
+# interior layers, so a commit-per-idle-exit chain costs Σ(layer sizes) on disk
+# and only a flatten reclaims the difference. When the chain costs more than
+# this multiple of its live content, more than half of what it occupies is dead
+# and flattening pays for itself — independent of whether the per-session budget
+# is set at all.
+#
+# "Live content" is the flattened layer once an image has been flattened. Before
+# that there is no figure in the chain's unit, so ``.Size`` stands in. That is
+# the COMPRESSED size on the containerd store, so the first flatten also fires
+# for content that merely compresses past this ratio. That costs one flatten per
+# session. Applying it to an image that is ALREADY flat cost one on every
+# restart: 11.5 GB rewritten to drop nothing, 20 minutes without a sandbox.
 _CHAIN_DEAD_HISTORY_RATIO = 2.0
 
 # Byte backstop for an INDETERMINATE base (#2538 N1). While the shared base
@@ -454,9 +458,10 @@ class DockerBackend:
         self._snapshot_timeout_attempts: dict[str, int] = {}
         self._snapshot_baselines: dict[str, int] = {}
         self._snapshot_diff_baselines: dict[str, frozenset[str]] = {}
-        # image id → Σ layer bytes. Keyed by the content-addressed id, so an
-        # entry can never describe a different image than the one measured.
-        self._chain_bytes: dict[str, int] = {}
+        # image id → (Σ layer bytes, bottom layer's bytes). Keyed by the
+        # content-addressed id, so an entry can never describe a different
+        # image than the one measured.
+        self._chain_bytes: dict[str, tuple[int, int]] = {}
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
         """Run ``docker run`` per ``spec`` and return a handle to the started container."""
@@ -1257,6 +1262,17 @@ class DockerBackend:
             and added_chain > _CHAIN_DEAD_HISTORY_RATIO * added_view
             and reclaimable > base_size
         )
+        if (
+            parent_fields is not None
+            and parent_fields[3].get(FLATTENED_LABEL_KEY) == FLATTENED_LABEL_VALUE
+        ):
+            # Already standalone, so the base drops out of the comparison: only
+            # what was committed on top since the flatten can be dead, and
+            # flattening again duplicates nothing.
+            chain = parent_cost.chain if parent_cost is not None else None
+            live = parent_cost.first_layer if parent_cost is not None else None
+            # An unmeasured (or 0-byte) figure is never grounds to rewrite the image.
+            dead_history = bool(chain and live and chain > _CHAIN_DEAD_HISTORY_RATIO * live)
         retry_attempt = self._snapshot_timeout_attempts.get(sandbox_id, 0)
         snapshot_timeout_s = _snapshot_timeout_s(
             size_rw, retry_attempt=retry_attempt, size_walk_seconds=size_walk_seconds
@@ -2054,13 +2070,13 @@ class DockerBackend:
         return image_id, size, depth, labels
 
     async def image_disk_cost(self, image: str) -> ImageDiskCost:
-        """Return ``image``'s VIEW and, when measurable, its on-disk CHAIN.
+        """Return ``image``'s ``.Size`` and, when measurable, its on-disk CHAIN.
 
-        ``.Size`` is the current filesystem VIEW: a file written in layer 1 and
-        overwritten in layer 9 is counted once, even though overlay still holds
-        both copies. ``docker history`` reports each layer's own size, so the
-        sum is the storage the chain actually occupies and the only figure a
-        disk control can be enforced against (#2349).
+        ``docker history`` reports each layer's own size, so the sum is the
+        storage the chain actually occupies and the only figure a disk control
+        can be enforced against (#2349). ``.Size`` is not that, and is not the
+        live filesystem size either: on the containerd store it equals the sum
+        of the compressed layer blobs (see :class:`ImageDiskCost`).
 
         When history is unreadable ``chain`` is ``None`` — NOT the view under
         the chain's name. A view passed off as a chain and then subtracted
@@ -2079,7 +2095,7 @@ class DockerBackend:
             # A cache hit measures nothing new: it is not evidence that the
             # history probe works today, so it is NOT reported to telemetry
             # (#2545 F1 — cached base reads were resetting the alarm streak).
-            return ImageDiskCost(view=size, chain=cached)
+            return ImageDiskCost(view=size, chain=cached[0], first_layer=cached[1])
         rc, stdout_bytes, stderr_bytes = await run_docker_cli(
             ["docker", "history", "--no-trunc", "--format", "{{.Size}}", image_id]
         )
@@ -2093,10 +2109,10 @@ class DockerBackend:
                 "history_unavailable", subject=image_id, image_id=image_id[:19]
             )
             return ImageDiskCost(view=size, chain=None)
-        total = _sum_history_sizes(
+        sizes = _parse_history_sizes(
             stdout_bytes.decode("utf-8", errors="replace"), expected_layers=depth
         )
-        if total is None:
+        if sizes is None:
             # rc 0 but the body did not parse as one size per layer (``N/A``,
             # an unknown unit, an empty body, fewer entries than layers). That
             # is NOT a measurement: clamping 0 up to the view would cache the
@@ -2116,11 +2132,12 @@ class DockerBackend:
         # The chain can never cost LESS than the view it presents; a fully
         # parsed sum below it (rounding in the 3-significant-figure rendering)
         # is not trusted downward.
-        chain = max(total, size)
+        chain = max(sum(sizes), size)
+        first_layer = sizes[-1]  # history lists the newest layer first
         if len(self._chain_bytes) >= _CHAIN_BYTES_CACHE_MAX:
             self._chain_bytes.clear()
-        self._chain_bytes[image_id] = chain
-        return ImageDiskCost(view=size, chain=chain)
+        self._chain_bytes[image_id] = (chain, first_layer)
+        return ImageDiskCost(view=size, chain=chain, first_layer=first_layer)
 
     async def _base_disk_cost(self, base_ref: str | None) -> tuple[ImageDiskCost | None, bool]:
         """``(cost, verified_absent)`` for the shared base.
@@ -2206,14 +2223,15 @@ def _parse_json_labels(raw: str) -> dict[str, str]:
     return {str(k): str(v) for k, v in parsed.items()}
 
 
-def _sum_history_sizes(raw: str, *, expected_layers: int = 1) -> int | None:
-    """Sum a ``docker history --format '{{.Size}}'`` payload, or ``None``.
+def _parse_history_sizes(raw: str, *, expected_layers: int = 1) -> list[int] | None:
+    """Per-layer bytes of a ``docker history --format '{{.Size}}'`` payload,
+    newest layer first, or ``None``.
 
     Docker renders sizes human-readably (``1.13GB``, ``0B``, ``12.4kB``) —
     ``{{.Size}}`` is the formatted field, not the raw byte count, on both the
     overlay2 and containerd stores. Parse the unit rather than assuming digits.
 
-    FAIL CLOSED: the sum is a measurement only if EVERY non-blank line parses
+    FAIL CLOSED: this is a measurement only if EVERY non-blank line parses
     and there is at least one line per filesystem layer (``expected_layers`` =
     ``len(.RootFS.Layers)``; history also lists 0-byte config-only steps, so
     it may have MORE lines, never fewer for a complete answer). A skipped line
@@ -2224,13 +2242,13 @@ def _sum_history_sizes(raw: str, *, expected_layers: int = 1) -> int | None:
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     if not lines or len(lines) < max(1, expected_layers):
         return None
-    total = 0.0
+    sizes: list[int] = []
     for line in lines:
         parsed = _parse_docker_size(line)
         if parsed is None:
             return None
-        total += parsed
-    return int(total)
+        sizes.append(int(parsed))
+    return sizes
 
 
 # Docker's history renderer is decimal SI (``units.HumanSizeWithPrecision``:

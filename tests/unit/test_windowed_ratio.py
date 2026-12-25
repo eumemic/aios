@@ -124,6 +124,13 @@ class _FakeConn:
         self.fetch_calls.append(args)
         return []
 
+    async def execute(self, sql: str, *args: Any) -> None:
+        """The calibration fit's ``SET LOCAL``."""
+
+    def transaction(self) -> AsyncMock:
+        """The calibration fit's read-only transaction."""
+        return AsyncMock()
+
 
 @pytest.fixture(autouse=True)
 def _stub_read_context_events(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> None:
