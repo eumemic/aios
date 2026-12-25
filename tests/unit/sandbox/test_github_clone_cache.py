@@ -75,6 +75,21 @@ async def test_a_cache_that_another_user_owns_is_cloned_afresh(
     assert _git(cache, "rev-parse", "main") == second
 
 
+async def test_a_link_in_place_of_the_cache_is_not_followed(upstream: Path, tmp_path: Path) -> None:
+    """It could lead to a repository of ours that someone else filled, such as a
+    session's."""
+    cache = await ensure_cache_clone(_URL, "token")
+    elsewhere = tmp_path / "elsewhere"
+    cache.rename(elsewhere)
+    cache.symlink_to(elsewhere)
+
+    assert await ensure_cache_clone(_URL, "token") == cache
+
+    assert not cache.is_symlink()
+    assert (cache / "HEAD").exists()
+    assert (elsewhere / "HEAD").exists()
+
+
 async def test_a_refresh_that_times_out_leaves_the_cache_usable(
     upstream: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

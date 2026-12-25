@@ -33,6 +33,7 @@ import fcntl
 import hashlib
 import os
 import shutil
+import stat
 from pathlib import Path
 
 from aios.config import get_settings
@@ -189,10 +190,16 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
     auth_url = _build_auth_url(repo_url, token)
 
     def _usable() -> bool:
-        # Bare clone has HEAD at the root, not under .git/. One that another user owns
-        # is cloned afresh: git would run whatever that user put in its config and
-        # hooks as this process, which is why it refuses such a repository.
-        return (cache_dir / "HEAD").exists() and cache_dir.stat().st_uid == os.geteuid()
+        # One that another user owns is cloned afresh: git would run whatever that user
+        # put in its config and hooks as this process, which is why it refuses such a
+        # repository. lstat, or a link planted there would show its target's owner.
+        try:
+            found = cache_dir.lstat()
+        except FileNotFoundError:
+            return False
+        own_directory = stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid()
+        # Bare clone has HEAD at the root, not under .git/.
+        return own_directory and (cache_dir / "HEAD").exists()
 
     # Fast path: cache exists, just fetch (best-effort) and return.
     if _usable():
@@ -209,7 +216,9 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
                 await _fetch_cache(cache_dir, auth_url, repo_url)
                 return cache_dir
             # Clean any partial dir left by a crashed prior attempt, or another user's.
-            if cache_dir.exists():
+            if cache_dir.is_symlink():
+                cache_dir.unlink()
+            elif cache_dir.exists():
                 shutil.rmtree(cache_dir)
             rc, _stdout, stderr = await _run_git(
                 ["clone", "--bare", auth_url, str(cache_dir)],
