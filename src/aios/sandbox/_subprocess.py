@@ -36,16 +36,32 @@ class StreamFilter(Protocol):
 # state can't hold the worker indefinitely past the wait_for timeout.
 _DRAIN_AFTER_KILL_TIMEOUT_S = 2.0
 
+_READ_SIZE = 256 * 1024
+
+
+async def _collect(stream: asyncio.StreamReader, kept: bytearray, limit: int | None) -> None:
+    """Read ``stream`` to its end, keeping its beginning in ``kept``.
+
+    Everything is read, because a process whose output nobody takes stands still. What
+    is over ``limit`` is dropped, but for one byte that shows there was more.
+    """
+    while chunk := await stream.read(_READ_SIZE):
+        kept += chunk if limit is None else chunk[: max(0, limit + 1 - len(kept))]
+
 
 async def run_subprocess_with_timeout(
-    argv: list[str], *, timeout_s: float
+    argv: list[str], *, timeout_s: float, max_output_bytes: int | None = None
 ) -> tuple[int, bytes, bytes, bool]:
     """Launch ``argv``, return ``(returncode, stdout, stderr, timed_out)``.
 
+    ``max_output_bytes`` is for output somebody else decides about, such as an agent's
+    command: of each stream, at most one byte more than that is kept in memory. A ``cat``
+    of the wrong file would otherwise take the worker down, and every session with it.
+
     On timeout, sends SIGKILL and drains the pipes with a secondary 2s
-    bound. Returns ``-1`` for ``returncode`` if the process was never
-    reaped. Raises :class:`SandboxBackendError` only on launch failure
-    (missing binary, OS resource exhaustion, etc.).
+    bound; the output so far is returned. Returns ``-1`` for ``returncode``
+    if the process was never reaped. Raises :class:`SandboxBackendError`
+    only on launch failure (missing binary, OS resource exhaustion, etc.).
     """
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -55,33 +71,35 @@ async def run_subprocess_with_timeout(
         )
     except (OSError, FileNotFoundError) as host_err:
         raise SandboxBackendError(f"failed to launch subprocess: {host_err}") from host_err
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-        return (
-            proc.returncode if proc.returncode is not None else -1,
-            stdout_bytes,
-            stderr_bytes,
-            False,
+    stdout, stderr = bytearray(), bytearray()
+
+    async def run_to_end() -> int:
+        assert proc.stdout is not None and proc.stderr is not None
+        await asyncio.gather(
+            _collect(proc.stdout, stdout, max_output_bytes),
+            _collect(proc.stderr, stderr, max_output_bytes),
         )
+        return await proc.wait()
+
+    try:
+        returncode = await asyncio.wait_for(run_to_end(), timeout=timeout_s)
+        return returncode, bytes(stdout), bytes(stderr), False
     except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                proc.communicate(), timeout=_DRAIN_AFTER_KILL_TIMEOUT_S
-            )
+            await asyncio.wait_for(run_to_end(), timeout=_DRAIN_AFTER_KILL_TIMEOUT_S)
         except (TimeoutError, OSError):
             # Child wedged in uninterruptible D-state: the SIGKILL above
-            # stays pending until it leaves the syscall, so communicate()
-            # never reaches its pipe-close/reap. The cancelled
-            # communicate() left the parent-side stdout/stderr pipe FDs
-            # open, and the loop only reclaims them on a child-exit EOF
+            # stays pending until it leaves the syscall, so the pipes are
+            # never closed and the child is never reaped. The parent-side
+            # stdout/stderr pipe FDs are still open, and the loop only
+            # reclaims them on a child-exit EOF
             # that won't come. Close the transport to free them now —
             # await proc.wait() would re-introduce the very hang this
             # branch defends against.
             proc._transport.close()  # type: ignore[attr-defined]  # typeshed omits Process._transport
-            stdout_bytes, stderr_bytes = b"", b""
-        return -1, stdout_bytes, stderr_bytes, True
+        return -1, bytes(stdout), bytes(stderr), True
     except BaseException:
         # CancelledError is a BaseException, not a TimeoutError, so the
         # outer-cancel path (caller's job timeout, worker shutdown)
