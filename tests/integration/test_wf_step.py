@@ -6879,6 +6879,34 @@ async def test_a_run_reads_each_event_and_signal_once(wf_runtime: asyncpg.Pool[A
     assert len(signals) == len(set(signals)) == 3
 
 
+async def test_a_tool_result_is_stored_once(wf_runtime: asyncpg.Pool[Any]) -> None:
+    """A tool's signal goes once the journal has its result. A gate's stays: a second answer
+    to the gate gets the first one back from it."""
+    run_id = await _make_run(
+        wf_runtime,
+        "async def main(input):\n    return [await tool('http_request', {}), await gate('ok?')]\n",
+    )
+    with mock.patch("aios.workflows.step.run_tools.launch_tool_task"):
+        await run_workflow_step(run_id)
+    async with wf_runtime.acquire() as conn:
+        call_key = (await wf_queries.list_run_events(conn, run_id))[-1].call_key
+        assert call_key is not None
+        await wf_queries.insert_run_signal(
+            conn, run_id=run_id, call_key=call_key, kind="tool_result", result={"body": "x"}
+        )
+        assert await _needing(wf_runtime) == {run_id}
+    await run_workflow_step(run_id)
+    async with wf_runtime.acquire() as conn:
+        assert await run_signals(conn, run_id) == []
+        assert await _needing(wf_runtime) == set()
+    await _answer_open_gate(wf_runtime, run_id, "yes")
+    await run_workflow_step(run_id)
+    async with wf_runtime.acquire() as conn:
+        assert [s["kind"] for s in await run_signals(conn, run_id)] == ["gate_resume"]
+        run = await wf_queries.get_run_for_step(conn, run_id)
+    assert run is not None and run.output == [{"body": "x"}, "yes"]
+
+
 async def test_a_wake_sends_the_script_the_same_with_and_without_a_held_copy(
     wf_runtime: asyncpg.Pool[Any],
 ) -> None:

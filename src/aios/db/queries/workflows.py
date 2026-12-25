@@ -1991,6 +1991,21 @@ async def list_run_signals(
     return [_row_to_wf_run_signal(r) for r in rows]
 
 
+async def delete_tool_result_signals(
+    conn: asyncpg.Connection[Any], run_id: str, *, call_keys: list[str]
+) -> None:
+    """Drop the tool and ``call_llm`` signals among ``call_keys``, whose results are in the
+    journal now. Such a signal holds the whole result, so keeping it stores every result
+    twice. The other kinds stay: they are small, and a gate answered twice reads the first
+    answer back from its signal."""
+    await conn.execute(
+        "DELETE FROM wf_run_signals "
+        "WHERE run_id = $1 AND call_key = ANY($2) AND kind = 'tool_result'",
+        run_id,
+        call_keys,
+    )
+
+
 async def read_run_signal(
     conn: asyncpg.Connection[Any], run_id: str, call_key: str
 ) -> WfRunSignal | None:

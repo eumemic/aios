@@ -581,7 +581,7 @@ async def _run_workflow_step_body(
         # gate with a delivered resume signal, or an agent child with a response (or a
         # past-deadline timeout) — and fold its result into memo so replay
         # fast-forwards past it.
-        harvested = False  # any call_result journaled this step
+        harvested: list[str] = []  # the calls whose call_result is journaled this step
         now = datetime.now(UTC)
         _settings = get_settings()
         agent_deadline = timedelta(seconds=_settings.workflow_agent_deadline_seconds)
@@ -748,7 +748,9 @@ async def _run_workflow_step_body(
             # fast-forward into the await, or an `{error}` to throw as AgentError.
             memo[call_key] = memo_outcome(db_queries.outcome_from_jsonb(result_payload))
             del inflight[call_key]
-            harvested = True
+            harvested.append(call_key)
+        if harvested:
+            await wf_queries.delete_tool_result_signals(conn, run_id, call_keys=harvested)
 
         # QUIET WAKE early-exit (#780): the run entered parked ('suspended' means
         # the previous step's closing park committed, so the journal is a complete
