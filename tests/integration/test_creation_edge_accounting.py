@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 from collections.abc import AsyncIterator
 from typing import Any
@@ -378,14 +379,15 @@ async def test_every_nodes_totals_match_a_walk_in_python(
         assert got.subtree.tokens_complete is all(complete[n] for n in below)
 
 
-async def test_a_tree_is_totalled_without_reading_the_rest_of_the_account(
+async def test_reading_totals_does_not_read_the_history_below(
     accounting_pool: asyncpg.Pool[Any],
 ) -> None:
-    """Whatever the size of the tree: the nodes and ledger rows of others are left alone."""
+    """5,000 descendants in an account of 20,000 nodes, of which a few spent recently. A
+    root's read used to touch every descendant, so it took longer every day."""
     agent, environment, root = await seed_agent_env_session(
         accounting_pool, account_id=ACCOUNT, prefix="creation-large"
     )
-    children, others = 5_000, 15_000
+    children, others, recent = 5_000, 15_000, 20
     async with accounting_pool.acquire() as conn:
         await conn.execute(
             "INSERT INTO sessions (id, agent_id, environment_id, workspace_volume_path, "
@@ -399,14 +401,30 @@ async def test_a_tree_is_totalled_without_reading_the_rest_of_the_account(
             children,
             others,
         )
+        # Everyone spent two days ago, and ``recent`` children and as many others just now.
         await conn.execute(
-            "INSERT INTO inference_usage_ledger (account_id, session_id, cost_microusd) "
-            "SELECT $1, 'ses_large_' || n, 1 FROM generate_series(1, $2::int) n",
+            "INSERT INTO inference_usage_ledger (account_id, session_id, occurred_at, cost_microusd) "
+            "SELECT $1, 'ses_large_' || n, now() - interval '2 days', 1 "
+            "  FROM generate_series(1, $2::int) n "
+            "UNION ALL "
+            "SELECT $1, 'ses_large_' || (k * $4 + n), now(), 1 "
+            "  FROM generate_series(1, $3::int) n, generate_series(0, 1) k",
             ACCOUNT,
             children + others,
+            recent,
+            children,
+        )
+        await conn.execute(
+            "UPDATE accounts SET usage_ledger_started_at = now() - interval '3 days' WHERE id = $1",
+            ACCOUNT,
         )
         await conn.execute("ANALYZE sessions, inference_usage_ledger")
-        for node_id, nodes in ((root.id, children + 1), ("ses_large_20000", 1)):
+        for node_id, lifetime, window, limit in (
+            # Its own row; and for each node that spent, its ledger row, itself and its creator.
+            (root.id, children, recent, 1 + 2 * 2 * recent * 3),
+            # Without descendants: its own row and ledger rows, whatever others spent.
+            ("ses_large_20000", 1, 0, 2 * 2),
+        ):
             async with conn.transaction():
                 before = await _rows_read(conn)
                 usage = await accounting_queries.usage_for_node(
@@ -416,10 +434,86 @@ async def test_a_tree_is_totalled_without_reading_the_rest_of_the_account(
                     window_seconds=86_400,
                 )
                 read = await _rows_read(conn) - before
-            assert usage is not None
-            assert usage.subtree.cost_microusd == (children if nodes > 1 else 1)
-            # Each node's own row and its ledger row.
-            assert read <= 2 * 2 * nodes
+            assert usage is not None and usage.subtree_rate is not None
+            assert usage.subtree.cost_microusd == lifetime
+            assert round(usage.subtree_rate.cost_microusd_per_hour * 24) == window
+            assert read <= limit
+
+
+async def test_a_deleted_nodes_usage_stays_with_those_above_it(
+    accounting_pool: asyncpg.Pool[Any],
+) -> None:
+    root_id, run_id, child_id, _agent_id, _environment_id = await _seed_agent_workflow_agent_chain(
+        accounting_pool
+    )
+    await _charge_known_chain(accounting_pool, root_id, run_id, child_id)
+    async with accounting_pool.acquire() as conn:
+        await conn.execute("DELETE FROM wf_runs WHERE id = $1", run_id)
+        usage = await accounting_queries.usage_for_nodes(
+            conn,
+            [UsageNodeRef(kind="session", id=node) for node in (root_id, child_id)],
+            account_id=ACCOUNT,
+            window_seconds=86_400,
+        )
+        kept = await conn.fetch("SELECT node_id FROM descendant_usage")
+    assert usage[("session", root_id)].subtree.cost_microusd == 600
+    assert usage[("session", child_id)].subtree.cost_microusd == 300
+    assert [row["node_id"] for row in kept] == [root_id]
+
+
+async def test_totals_follow_a_counter_that_is_corrected_downwards(
+    accounting_pool: asyncpg.Pool[Any],
+) -> None:
+    root_id, run_id, child_id, _agent_id, _environment_id = await _seed_agent_workflow_agent_chain(
+        accounting_pool
+    )
+    await _charge_known_chain(accounting_pool, root_id, run_id, child_id)
+    async with accounting_pool.acquire() as conn:
+        await conn.execute("UPDATE sessions SET cost_microusd = 1 WHERE id = $1", child_id)
+        usage = await accounting_queries.usage_for_node(
+            conn,
+            UsageNodeRef(kind="session", id=root_id),
+            account_id=ACCOUNT,
+            window_seconds=86_400,
+        )
+    assert usage is not None
+    assert usage.subtree.cost_microusd == 100 + 200 + 1
+
+
+async def test_charges_in_one_tree_do_not_block_each_other_for_good(
+    accounting_pool: asyncpg.Pool[Any],
+) -> None:
+    """Every charge locks the rows of all nodes above it and its account's row. If a run's
+    took them in another order than a session's, two of them could wait for each other."""
+    root_id, run_id, child_id, _agent_id, _environment_id = await _seed_agent_workflow_agent_chain(
+        accounting_pool
+    )
+    async with accounting_pool.acquire() as conn:
+        firing = await conn.fetch(
+            "SELECT tgname FROM pg_trigger WHERE tgrelid = 'wf_runs'::regclass "
+            "AND NOT tgisinternal AND tgname ~ '(descendant_usage_update|charge_account_spend)' "
+            "ORDER BY tgname"
+        )
+    assert [row["tgname"] for row in firing] == [
+        "wf_runs_add_descendant_usage_update_trg",
+        "wf_runs_charge_account_spend_trg",
+    ]
+
+    await asyncio.wait_for(
+        asyncio.gather(
+            *(_charge_known_chain(accounting_pool, root_id, run_id, child_id) for _ in range(40))
+        ),
+        timeout=30,
+    )
+    async with accounting_pool.acquire() as conn:
+        root = await accounting_queries.usage_for_node(
+            conn,
+            UsageNodeRef(kind="session", id=root_id),
+            account_id=ACCOUNT,
+            window_seconds=86_400,
+        )
+    assert root is not None
+    assert (root.own.cost_microusd, root.subtree.cost_microusd) == (40 * 100, 40 * 600)
 
 
 async def test_cycle_is_bounded_and_each_node_counts_once(
@@ -430,8 +524,7 @@ async def test_cycle_is_bounded_and_each_node_counts_once(
     )
     await _charge_known_chain(accounting_pool, root_id, run_id, child_id)
     async with accounting_pool.acquire() as conn:
-        # Simulate a malformed legacy re-entry cycle. Recursive UNION globally
-        # deduplicates (kind,id), so the walk terminates without double counting.
+        # Simulate a malformed legacy re-entry cycle.
         await conn.execute(
             "UPDATE sessions SET creator_session_id = $1 WHERE id = $2", child_id, root_id
         )
@@ -443,6 +536,23 @@ async def test_cycle_is_bounded_and_each_node_counts_once(
         )
         assert usage is not None
         assert usage.subtree.cost_microusd == 600
+        await queries.increment_session_usage(
+            conn,
+            child_id,
+            account_id=ACCOUNT,
+            input_tokens=0,
+            output_tokens=0,
+            cost_microusd=40,
+            model="test/model",
+        )
+        usage = await accounting_queries.usage_for_node(
+            conn,
+            UsageNodeRef(kind="session", id=root_id),
+            account_id=ACCOUNT,
+            window_seconds=86_400,
+        )
+        assert usage is not None
+        assert usage.subtree.cost_microusd == 640
         with pytest.raises(AiosError, match="rootless component"):
             await accounting_queries.ranked_consumers(
                 conn,
@@ -453,7 +563,7 @@ async def test_cycle_is_bounded_and_each_node_counts_once(
             )
 
 
-async def test_ranked_view_fingers_known_hot_root_in_one_query(
+async def test_ranked_view_fingers_known_hot_root(
     accounting_pool: asyncpg.Pool[Any],
 ) -> None:
     root_id, run_id, child_id, _agent_id, _environment_id = await _seed_agent_workflow_agent_chain(
@@ -487,7 +597,7 @@ async def test_ranked_view_fingers_known_hot_root_in_one_query(
         assert sum(item.share for item in consumers) == pytest.approx(1.0)
 
 
-async def test_ranked_limit_one_traverses_one_row_per_account_node(
+async def test_a_charge_at_the_bottom_of_a_deep_chain_reaches_the_root(
     accounting_pool: asyncpg.Pool[Any],
 ) -> None:
     root_id, _run_id, child_id, agent_id, environment_id = await _seed_agent_workflow_agent_chain(
@@ -517,19 +627,21 @@ async def test_ranked_limit_one_traverses_one_row_per_account_node(
             " creator_session_id) VALUES ($1, $2, $3, $4, $5, $6)",
             rows,
         )
-        result = await conn.fetch(
-            accounting_queries._ranked_consumers_sql("cost_microusd"),
-            ACCOUNT,
-            86_400,
-            1,
+        await queries.increment_session_usage(
+            conn,
+            parent,
+            account_id=ACCOUNT,
+            input_tokens=7,
+            output_tokens=0,
+            cost_microusd=70,
+            model="test/model",
         )
-        assert len(result) == 1
-        # root + run + child + the deep descendants: the recursive work table
-        # is linear even though the response limit is one.
-        expected_nodes = depth + 3
-        assert int(result[0]["graph_node_count"]) == expected_nodes
-        assert int(result[0]["graph_traversal_rows"]) == expected_nodes
-        assert result[0]["id"] == root_id
+        _coverage, _rate, consumers = await accounting_queries.ranked_consumers(
+            conn, account_id=ACCOUNT, window_seconds=86_400, metric="cost_microusd", limit=1
+        )
+    assert [(item.id, item.share) for item in consumers] == [(root_id, 1.0)]
+    assert consumers[0].usage.own.cost_microusd == 0
+    assert consumers[0].usage.subtree.cost_microusd == 70
 
 
 async def test_ranked_timeout_rolls_back_and_releases_pool_connection(

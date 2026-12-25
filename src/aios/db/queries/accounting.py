@@ -68,17 +68,16 @@ def _attributed(row: Any, *, window_seconds: int) -> AttributedUsage:
     )
 
 
-# One bound for every account-scale usage statement: the hydration statement
-# (per-fetch asyncpg timeout in ``usage_for_nodes``) and the ranked-consumers view
-# (``SET LOCAL`` in its service, which owns its own transaction).  Every node of the
-# largest production account takes seconds with JIT off, so this passes warm and
-# turns a cold-cache stall into an explicit error well before the pool's 30s
+# One bound for every usage statement: the hydration statement (per-fetch asyncpg timeout in
+# ``usage_for_nodes``) and the ranked-consumers view (``SET LOCAL`` in its service, which owns
+# its own transaction). They take a fraction of a second on the largest production account, so
+# this only turns a cold-cache stall into an explicit error well before the pool's 30s
 # ``statement_timeout``.
 USAGE_STATEMENT_TIMEOUT_MS = 10_000
 
 # The counters a node keeps on its own row, in ``_COUNTER_NAMES`` order, and whether its
 # token counts are complete.
-_SESSION_COUNTERS = ", ".join(f"s.{name}" for name in _COUNTER_NAMES) + ", TRUE"
+_SESSION_COUNTERS = ", ".join(f"s.{name}" for name in _COUNTER_NAMES) + ", TRUE AS tokens_complete"
 _RUN_COUNTERS = (
     ", ".join(f"w.call_llm_{name}" for name in _COUNTER_NAMES) + ", w.call_llm_tokens_complete"
 )
@@ -103,65 +102,60 @@ def _coverage_cte(account_param: str, window_param: str) -> str:
 """
 
 
-def _children(account_param: str, *, session: str = "", run: str = "") -> str:
-    """The nodes that tree node ``t`` created, as ``(kind, id, ...)``, with the extra
-    columns given for each kind.
-
-    One arm per edge, each gated on the kind of ``t``, so a node costs the two index
-    lookups that can match. ``(t.kind = 'session' AND ...) OR (t.kind = 'run' AND ...)``
-    costs all four.
-    """
-    return " UNION ALL ".join(
-        f"""
-           SELECT '{kind}'::text AS kind, {row}.id{columns}
-             FROM {table} {row}
-            WHERE t.kind = '{creator}' AND {row}.account_id = {account_param}
-              AND {row}.creator_{creator}_id = t.id"""
-        for creator in ("session", "run")
-        for kind, table, row, columns in (
-            ("session", "sessions", "s", session),
-            ("run", "wf_runs", "w", run),
-        )
-    )
+def _window(window_param: str) -> str:
+    return f"occurred_at >= now() - ({window_param} * interval '1 second')"
 
 
-def _window_rows(window_param: str) -> str:
-    """Tree node ``t``'s ledger rows in the window, gated like :func:`_children`. Found by
-    node alone: its rows are its account's, and naming the account too would offer the
-    planner the index that reads the account's whole window."""
-    return " UNION ALL ".join(
-        f"""
-                   SELECT {", ".join(_COUNTER_NAMES)}
-                     FROM inference_usage_ledger
-                    WHERE t.kind = '{kind}' AND {kind}_id = t.id
-                      AND occurred_at >= now() - ({window_param} * interval '1 second')"""
-        for kind in ("session", "run")
-    )
-
-
-def _totals(prefix: str, source: str, *, only: str = "TRUE") -> str:
+def _sums(source: str = "") -> str:
     return ", ".join(
-        f"COALESCE(SUM({source}.{name}) FILTER (WHERE {only}), 0)::bigint AS {prefix}_{name}"
-        for name in _COUNTER_NAMES
+        f"COALESCE(SUM({source}{name}), 0)::bigint AS {name}" for name in _COUNTER_NAMES
     )
 
 
-_IS_ROOT = "t.kind = t.root_kind AND t.id = t.root_id"
+def _spenders(account_param: str, window_param: str, *, only_if: str = "TRUE") -> str:
+    """CTEs ``spent``, what each node of the account used in the window, and ``above``, each
+    of those nodes paired with every node its usage counts toward: itself and all above it.
 
-# One walk of the creation tree under each root, carrying every node's own counters (the
-# child lookup already reads the row), then each node's ledger rows in the window. So the
-# cost follows the size of the trees asked for: reading the account's nodes instead makes a
-# busy root cost the whole account (#2246), and reading the account's ledger instead makes
-# a single idle session cost the account's day.  Recursive ``UNION`` drops a repeated row,
-# so a node reached again through a malformed cycle counts once.
+    Upwards from the nodes that spent, so the cost follows the account's activity in the
+    window and not the size of a tree. A creator is in its node's account by foreign key.
+    Recursive ``UNION`` drops a repeated row, so a malformed legacy cycle ends.
+    """
+    creator = """
+           SELECT CASE WHEN {row}.creator_session_id IS NULL THEN 'run' ELSE 'session' END AS kind,
+                  COALESCE({row}.creator_session_id, {row}.creator_run_id) AS id
+             FROM {table} {row} WHERE a.kind = '{kind}' AND {row}.id = a.id"""
+    return f"""
+spent AS MATERIALIZED (
+    SELECT CASE WHEN session_id IS NULL THEN 'run' ELSE 'session' END AS kind,
+           COALESCE(session_id, run_id) AS id, {_sums()}
+      FROM inference_usage_ledger
+     WHERE account_id = {account_param} AND {_window(window_param)} AND {only_if}
+     GROUP BY 1, 2
+),
+above(spender_kind, spender_id, kind, id) AS (
+    SELECT kind, id, kind, id FROM spent
+    UNION
+    SELECT a.spender_kind, a.spender_id, creator.*
+      FROM above a
+     CROSS JOIN LATERAL ({creator.format(table="sessions", row="s", kind="session")}
+           UNION ALL {creator.format(table="wf_runs", row="w", kind="run")}
+      ) creator
+     WHERE creator.id IS NOT NULL
+)"""
+
+
+# Each node's own row has its lifetime counters, and ``descendant_usage`` those of all it
+# created, which the database adds to with every charge (migration 0198). So lifetime totals
+# never depend on how much history there is. The rolling window comes from the ledger: a
+# node's own rows by node, and its descendants' through ``above``. That reads the account's
+# whole window, so only if a node asked for has descendants.
 _USAGE_SQL = f"""
 WITH RECURSIVE
-roots(kind, id) AS (
-    SELECT * FROM unnest($1::text[], $2::text[])
-),
-tree(root_kind, root_id, kind, id, {", ".join(_COUNTER_NAMES)}, tokens_complete) AS (
-    SELECT r.kind, r.id, r.kind, r.id, own.*
-      FROM roots r
+node AS (
+    SELECT r.kind, r.id, own.*, d.node_id IS NOT NULL AS has_descendants,
+           {", ".join(f"COALESCE(d.{name}, 0) AS below_{name}" for name in _COUNTER_NAMES)},
+           COALESCE(d.tokens_complete, TRUE) AS below_tokens_complete
+      FROM (SELECT DISTINCT * FROM unnest($1::text[], $2::text[])) r(kind, id)
      CROSS JOIN LATERAL (
            SELECT {_SESSION_COUNTERS}
              FROM sessions s
@@ -171,31 +165,35 @@ tree(root_kind, root_id, kind, id, {", ".join(_COUNTER_NAMES)}, tokens_complete)
              FROM wf_runs w
             WHERE r.kind = 'run' AND w.id = r.id AND w.account_id = $3
       ) own
-    UNION
-    SELECT t.root_kind, t.root_id, child.*
-      FROM tree t
-     CROSS JOIN LATERAL ({_children("$3", session=f", {_SESSION_COUNTERS}", run=f", {_RUN_COUNTERS}")}
-      ) child
+      LEFT JOIN descendant_usage d ON d.node_id = r.id
 ),
-totals AS (
-    SELECT t.root_kind, t.root_id,
-           {_totals("own", "t", only=_IS_ROOT)},
-           BOOL_AND(t.tokens_complete) FILTER (WHERE {_IS_ROOT}) AS own_tokens_complete,
-           {_totals("subtree", "t")},
-           BOOL_AND(t.tokens_complete) AS subtree_tokens_complete,
-           {_totals("own_window", "wn", only=_IS_ROOT)},
-           {_totals("subtree_window", "wn")}
-      FROM tree t
-     CROSS JOIN LATERAL (
-           SELECT {", ".join(f"SUM(l.{name}) AS {name}" for name in _COUNTER_NAMES)}
-             FROM ({_window_rows("$4")}
-             ) l
-      ) wn
-     GROUP BY t.root_kind, t.root_id
+{_spenders("$3", "$4", only_if="EXISTS (SELECT 1 FROM node WHERE has_descendants)")},
+below AS (
+    SELECT a.kind, a.id, {_sums("spent.")}
+      FROM above a
+      JOIN spent ON spent.kind = a.spender_kind AND spent.id = a.spender_id
+     WHERE (a.kind, a.id) <> (a.spender_kind, a.spender_id)
+     GROUP BY a.kind, a.id
 ),
 coverage AS ({_coverage_cte("$3", "$4")})
-SELECT totals.*, coverage.coverage_started_at, coverage.observed_seconds
-  FROM totals
+SELECT node.kind AS root_kind, node.id AS root_id,
+       {", ".join(f"node.{name} AS own_{name}" for name in _COUNTER_NAMES)},
+       node.tokens_complete AS own_tokens_complete,
+       {", ".join(f"node.{name} + node.below_{name} AS subtree_{name}" for name in _COUNTER_NAMES)},
+       node.tokens_complete AND node.below_tokens_complete AS subtree_tokens_complete,
+       {", ".join(f"own.{name} AS own_window_{name}" for name in _COUNTER_NAMES)},
+       {", ".join(f"own.{name} + COALESCE(below.{name}, 0) AS subtree_window_{name}" for name in _COUNTER_NAMES)},
+       coverage.coverage_started_at, coverage.observed_seconds
+  FROM node
+ CROSS JOIN LATERAL (
+       SELECT {_sums()}
+         FROM (SELECT * FROM inference_usage_ledger
+                WHERE node.kind = 'session' AND session_id = node.id AND {_window("$4")}
+               UNION ALL
+               SELECT * FROM inference_usage_ledger
+                WHERE node.kind = 'run' AND run_id = node.id AND {_window("$4")}) l
+  ) own
+  LEFT JOIN below ON below.kind = node.kind AND below.id = node.id
  CROSS JOIN coverage
 """
 
@@ -253,128 +251,43 @@ CASE WHEN s.archived_at IS NOT NULL THEN 'archived'
 
 
 def _ranked_consumers_sql(metric: UsageMetric) -> str:
-    metric_column = {
-        "cost_microusd": "subtree_window_cost_microusd",
-        "total_tokens": "subtree_window_total_tokens",
+    value = {
+        "cost_microusd": "cost_microusd",
+        "total_tokens": "input_tokens + spent.output_tokens",
     }[metric]
-    return rf"""
+    return f"""
 WITH RECURSIVE
-tree(root_kind, root_id, kind, id) AS (
-    SELECT 'session', s.id, 'session', s.id
+{_spenders("$1", "$2")},
+root AS (
+    SELECT 'session' AS kind, s.id, COALESCE(s.title, s.agent_id, s.id) AS label,
+           {_SESSION_STATUS_SQL} AS status, s.created_at, s.archived_at
       FROM sessions s
-     WHERE s.account_id = $1
-       AND s.creator_session_id IS NULL AND s.creator_run_id IS NULL
-    UNION
-    SELECT 'run', w.id, 'run', w.id
-      FROM wf_runs w
-     WHERE w.account_id = $1
-       AND w.creator_session_id IS NULL AND w.creator_run_id IS NULL
-    UNION
-    SELECT t.root_kind, t.root_id, child.kind, child.id
-      FROM tree t
-     CROSS JOIN LATERAL ({_children("$1")}
-      ) child
-),
-nodes(kind, id, parent_kind, parent_id, label, status, created_at, archived_at,
-      cost_microusd, input_tokens, output_tokens, cache_read_input_tokens,
-      cache_creation_input_tokens, tokens_complete) AS (
-    SELECT 'session', s.id,
-           CASE WHEN s.creator_session_id IS NOT NULL THEN 'session'
-                WHEN s.creator_run_id IS NOT NULL THEN 'run' END,
-           COALESCE(s.creator_session_id, s.creator_run_id),
-           COALESCE(s.title, s.agent_id, s.id), {_SESSION_STATUS_SQL},
-           s.created_at, s.archived_at, s.cost_microusd, s.input_tokens,
-           s.output_tokens, s.cache_read_input_tokens, s.cache_creation_input_tokens, TRUE
-      FROM sessions s WHERE s.account_id = $1
+     WHERE s.account_id = $1 AND s.creator_session_id IS NULL AND s.creator_run_id IS NULL
     UNION ALL
-    SELECT 'run', w.id,
-           CASE WHEN w.creator_session_id IS NOT NULL THEN 'session'
-                WHEN w.creator_run_id IS NOT NULL THEN 'run' END,
-           COALESCE(w.creator_session_id, w.creator_run_id),
-           COALESCE(w.workflow_id, 'inline workflow ' || w.id), w.status,
-           w.created_at, w.archived_at, w.call_llm_cost_microusd,
-           w.call_llm_input_tokens, w.call_llm_output_tokens,
-           w.call_llm_cache_read_input_tokens, w.call_llm_cache_creation_input_tokens,
-           w.call_llm_tokens_complete
-      FROM wf_runs w WHERE w.account_id = $1
+    SELECT 'run', w.id, COALESCE(w.workflow_id, 'inline workflow ' || w.id),
+           w.status, w.created_at, w.archived_at
+      FROM wf_runs w
+     WHERE w.account_id = $1 AND w.creator_session_id IS NULL AND w.creator_run_id IS NULL
 ),
-window_node(kind, id, cost_microusd, input_tokens, output_tokens,
-            cache_read_input_tokens, cache_creation_input_tokens) AS (
-    SELECT CASE WHEN l.session_id IS NOT NULL THEN 'session' ELSE 'run' END,
-           COALESCE(l.session_id, l.run_id), SUM(l.cost_microusd),
-           SUM(l.input_tokens), SUM(l.output_tokens),
-           SUM(l.cache_read_input_tokens), SUM(l.cache_creation_input_tokens)
-      FROM inference_usage_ledger l
-     WHERE l.account_id = $1
-       AND l.occurred_at >= now() - ($2 * interval '1 second')
-     GROUP BY 1, 2
-),
-rollup AS (
-    SELECT t.root_kind, t.root_id,
-           SUM(n.cost_microusd)::bigint AS subtree_cost_microusd,
-           SUM(n.input_tokens)::bigint AS subtree_input_tokens,
-           SUM(n.output_tokens)::bigint AS subtree_output_tokens,
-           SUM(n.cache_read_input_tokens)::bigint AS subtree_cache_read_input_tokens,
-           SUM(n.cache_creation_input_tokens)::bigint
-               AS subtree_cache_creation_input_tokens,
-           BOOL_AND(n.tokens_complete) AS subtree_tokens_complete,
-           SUM(COALESCE(wn.cost_microusd, 0))::bigint
-               AS subtree_window_cost_microusd,
-           SUM(COALESCE(wn.input_tokens, 0))::bigint
-               AS subtree_window_input_tokens,
-           SUM(COALESCE(wn.output_tokens, 0))::bigint
-               AS subtree_window_output_tokens,
-           SUM(COALESCE(wn.input_tokens, 0) + COALESCE(wn.output_tokens, 0))::bigint
-               AS subtree_window_total_tokens,
-           SUM(COALESCE(wn.cache_read_input_tokens, 0))::bigint
-               AS subtree_window_cache_read_input_tokens,
-           SUM(COALESCE(wn.cache_creation_input_tokens, 0))::bigint
-               AS subtree_window_cache_creation_input_tokens
-      FROM tree t
-      JOIN nodes n ON n.kind = t.kind AND n.id = t.id
-      LEFT JOIN window_node wn
-        ON wn.kind = t.kind AND wn.id = t.id
-     GROUP BY t.root_kind, t.root_id
-),
-coverage AS ({_coverage_cte("$1", "$2")}),
-rankable AS (
-    SELECT n.*, r.*,
-           n.cost_microusd AS own_cost_microusd,
-           n.input_tokens AS own_input_tokens,
-           n.output_tokens AS own_output_tokens,
-           n.cache_read_input_tokens AS own_cache_read_input_tokens,
-           n.cache_creation_input_tokens AS own_cache_creation_input_tokens,
-           n.tokens_complete AS own_tokens_complete,
-           COALESCE(wn.cost_microusd, 0)::bigint AS own_window_cost_microusd,
-           COALESCE(wn.input_tokens, 0)::bigint AS own_window_input_tokens,
-           COALESCE(wn.output_tokens, 0)::bigint AS own_window_output_tokens,
-           COALESCE(wn.cache_read_input_tokens, 0)::bigint
-               AS own_window_cache_read_input_tokens,
-           COALESCE(wn.cache_creation_input_tokens, 0)::bigint
-               AS own_window_cache_creation_input_tokens,
-           SUM(r.{metric_column}) OVER ()::bigint AS pool_window_metric
-      FROM nodes n
-      JOIN rollup r ON r.root_kind = n.kind AND r.root_id = n.id
-      LEFT JOIN window_node wn ON wn.kind = n.kind AND wn.id = n.id
-     WHERE n.parent_id IS NULL
-),
-graph_state AS (
-    SELECT (SELECT COUNT(*) FROM nodes) = (SELECT COUNT(*) FROM tree) AS graph_complete,
-           (SELECT COUNT(*) FROM nodes)::bigint AS graph_node_count,
-           (SELECT COUNT(*) FROM tree)::bigint AS graph_traversal_rows
+rated AS (
+    SELECT root.*, COALESCE(used.amount, 0)::bigint AS window_metric
+      FROM root
+      LEFT JOIN (
+           SELECT a.kind, a.id, SUM(spent.{value}) AS amount
+             FROM above a
+             JOIN spent ON spent.kind = a.spender_kind AND spent.id = a.spender_id
+            GROUP BY a.kind, a.id
+      ) used USING (kind, id)
 )
 SELECT ranked.*, coverage.coverage_started_at, coverage.observed_seconds,
-       graph_state.graph_complete, graph_state.graph_node_count,
-       graph_state.graph_traversal_rows
-  FROM graph_state
-  CROSS JOIN coverage
+       totals.rooted::bigint AS pool_window_metric, totals.rooted = totals.spent AS graph_complete
+  FROM (SELECT (SELECT COALESCE(SUM(window_metric), 0) FROM rated) AS rooted,
+               (SELECT COALESCE(SUM(spent.{value}), 0) FROM spent) AS spent) totals
+ CROSS JOIN ({_coverage_cte("$1", "$2")}) coverage
   LEFT JOIN LATERAL (
-       SELECT * FROM rankable
-        ORDER BY {metric_column} DESC, created_at DESC, id DESC
-        LIMIT $3
+       SELECT * FROM rated ORDER BY window_metric DESC, created_at DESC, id DESC LIMIT $3
   ) ranked ON TRUE
- ORDER BY ranked.{metric_column} DESC NULLS LAST,
-          ranked.created_at DESC NULLS LAST, ranked.id DESC NULLS LAST
+ ORDER BY ranked.window_metric DESC, ranked.created_at DESC, ranked.id DESC
 """
 
 
@@ -386,46 +299,27 @@ async def ranked_consumers(
     metric: UsageMetric,
     limit: int,
 ) -> tuple[datetime, float, list[UsageConsumer]]:
-    """Rank additive root consumers by rolling subtree rate in one view."""
+    """Rank additive root consumers by rolling subtree rate.
+
+    Two statements, so the caller's transaction is what makes the view coherent."""
     rows = await conn.fetch(_ranked_consumers_sql(metric), account_id, window_seconds, limit)
-    if rows and not bool(rows[0]["graph_complete"]):
+    if not rows[0]["graph_complete"]:
         raise AiosError(
             "usage creation graph contains a rootless component",
-            detail={
-                "account_id": account_id,
-                "node_count": int(rows[0]["graph_node_count"]),
-                "reachable_count": int(rows[0]["graph_traversal_rows"]),
-            },
+            detail={"account_id": account_id},
         )
-    if rows:
-        coverage_started_at = rows[0]["coverage_started_at"]
-        observed_seconds = int(rows[0]["observed_seconds"])
-    else:
-        coverage_started_at = await conn.fetchval(
-            "SELECT usage_ledger_started_at FROM accounts WHERE id = $1", account_id
-        )
-        observed_seconds = max(
-            1,
-            min(
-                window_seconds,
-                int(
-                    (datetime.now(coverage_started_at.tzinfo) - coverage_started_at).total_seconds()
-                ),
-            ),
-        )
-
-    ranked_rows = [row for row in rows if row["id"] is not None]
-    pool_window = int(ranked_rows[0]["pool_window_metric"] or 0) if ranked_rows else 0
-    scale = 3600 / max(1, observed_seconds)
-    items: list[UsageConsumer] = []
-    for rank, row in enumerate(ranked_rows, start=1):
-        usage = _attributed(row, window_seconds=window_seconds)
-        window_value = (
-            int(row["subtree_window_cost_microusd"])
-            if metric == "cost_microusd"
-            else int(row["subtree_window_total_tokens"])
-        )
-        items.append(
+    ranked = [row for row in rows if row["id"] is not None]
+    usage = await usage_for_nodes(
+        conn,
+        [UsageNodeRef(kind=row["kind"], id=row["id"]) for row in ranked],
+        account_id=account_id,
+        window_seconds=window_seconds,
+    )
+    pool_window = int(rows[0]["pool_window_metric"])
+    return (
+        rows[0]["coverage_started_at"],
+        pool_window * 3600 / max(1, int(rows[0]["observed_seconds"])),
+        [
             UsageConsumer(
                 rank=rank,
                 kind=row["kind"],
@@ -434,8 +328,9 @@ async def ranked_consumers(
                 status=row["status"],
                 created_at=row["created_at"],
                 archived_at=row["archived_at"],
-                share=window_value / pool_window if pool_window else 0.0,
-                usage=usage,
+                share=int(row["window_metric"]) / pool_window if pool_window else 0.0,
+                usage=usage[(row["kind"], row["id"])],
             )
-        )
-    return coverage_started_at, pool_window * scale, items
+            for rank, row in enumerate(ranked, start=1)
+        ],
+    )

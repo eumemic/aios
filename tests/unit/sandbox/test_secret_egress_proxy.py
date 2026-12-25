@@ -17,6 +17,7 @@ import base64
 import contextlib
 import socket
 import ssl
+import struct
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, datetime
@@ -1034,6 +1035,62 @@ class TestRelayLifetime:
         finally:
             hold.set()
             await self._teardown(proxy, upstream, writer)
+
+    @pytest.mark.parametrize("who_resets", ["client", "upstream"])
+    async def test_only_a_reset_by_the_upstream_is_reported(
+        self, crypto_box_runtime: None, monkeypatch: pytest.MonkeyPatch, who_resets: str
+    ) -> None:
+        """A client that has its answer and hangs up is normal. It was logged as an error
+        on every request a Python client made, which hid the failures that matter."""
+
+        def reset(w: asyncio.StreamWriter) -> None:
+            w.get_extra_info("socket").setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            w.transport.abort()
+
+        relayed = asyncio.Event()
+
+        async def upstream_cb(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            await r.read(65536)
+            relayed.set()
+            if who_resets == "upstream":
+                reset(w)
+                return
+            w.write(b"answer")
+            await w.drain()
+            await r.read(65536)
+            w.close()
+
+        with capture_logs() as logs:
+            proxy, upstream, reader, writer = await self._relay_conn(
+                monkeypatch, upstream_behavior=upstream_cb, idle_s=0.5
+            )
+            try:
+                await asyncio.wait_for(relayed.wait(), 5.0)
+                if who_resets == "client":
+                    assert await asyncio.wait_for(reader.read(65536), 5.0) == b"answer"
+                    reset(writer)
+                assert await self._await_drained(proxy, 5.0) == 0
+            finally:
+                await self._teardown(proxy, upstream, writer)
+
+        errors = [
+            {key: entry.get(key) for key in ("error_type", "server_name", "owner_id")}
+            for entry in logs
+            if entry["event"] == "secret_egress_proxy.dispatch_error"
+        ]
+        assert errors == (
+            []
+            if who_resets == "client"
+            else [
+                {
+                    "error_type": "ConnectionResetError",
+                    "server_name": "collateral.test",
+                    "owner_id": "sess_relay_lifetime",
+                }
+            ]
+        )
 
 
 async def _open_tls(
