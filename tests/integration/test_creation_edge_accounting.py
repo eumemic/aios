@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -264,71 +265,161 @@ async def test_descendant_mutation_moves_root_by_exact_amount_and_peer_invocatio
         )
 
 
-class _FetchCountingConn:
-    """Delegating proxy that counts ``fetch`` calls to observe path selection."""
-
-    def __init__(self, conn: asyncpg.Connection[Any]) -> None:
-        self._conn = conn
-        self.fetch_calls = 0
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._conn, name)
-
-    async def fetch(self, *args: Any, **kwargs: Any) -> Any:
-        self.fetch_calls += 1
-        return await self._conn.fetch(*args, **kwargs)
-
-
-async def test_account_scan_fallback_is_result_identical_to_subtree_path(
-    accounting_pool: asyncpg.Pool[Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The two ``usage_for_nodes`` statements must agree exactly (#2246).
-
-    The subtree walk overflowing ``SUBTREE_PAIR_CAP`` switches to the
-    account-scan statement; a divergence there would silently misattribute
-    usage only on large accounts, so pin equality on a mixed
-    session -> run -> session chain with rolling-window ledger rows on both
-    node kinds.
-    """
-    root_id, run_id, child_id, _agent_id, _environment_id = await _seed_agent_workflow_agent_chain(
-        accounting_pool
+async def _rows_read(conn: asyncpg.Connection[Any]) -> int:
+    """Session, run and ledger rows this connection has read, by any plan: compare two calls
+    in one transaction. A bitmap scan counts each row it fetches twice."""
+    return int(
+        await conn.fetchval(
+            "SELECT SUM(COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0)) "
+            "FROM pg_stat_xact_user_tables "
+            "WHERE relname IN ('sessions', 'wf_runs', 'inference_usage_ledger')"
+        )
     )
-    await _charge_known_chain(accounting_pool, root_id, run_id, child_id)
-    roots = [
-        UsageNodeRef(kind="session", id=root_id),
-        UsageNodeRef(kind="run", id=run_id),
-        UsageNodeRef(kind="session", id=child_id),
-        UsageNodeRef(kind="run", id="wfr_does_not_exist"),
-    ]
 
-    # One transaction pins now() (transaction_timestamp) across both paths, so
-    # observed_seconds — and thus every rate — cannot drift between the calls.
-    async with accounting_pool.acquire() as conn, conn.transaction():
-        subtree_conn = _FetchCountingConn(conn)
-        via_subtree = await accounting_queries.usage_for_nodes(
-            subtree_conn,
-            roots,
-            account_id=ACCOUNT,
-            window_seconds=86_400,
+
+@pytest.mark.parametrize("seed", range(4))
+async def test_every_nodes_totals_match_a_walk_in_python(
+    accounting_pool: asyncpg.Pool[Any], seed: int
+) -> None:
+    """Own, subtree and rolling-window totals, for every node of random creation trees."""
+    rng = random.Random(seed)
+    agent, environment, _session = await seed_agent_env_session(
+        accounting_pool, account_id=ACCOUNT, prefix="creation-random"
+    )
+    counters = ("cost_microusd", "input_tokens", "output_tokens")
+    creator: dict[tuple[str, str], tuple[str, str] | None] = {}
+    lifetime: dict[tuple[str, str], list[int]] = {}
+    recent: dict[tuple[str, str], list[int]] = {}
+    complete: dict[tuple[str, str], bool] = {}
+    async with accounting_pool.acquire() as conn:
+        for n in range(80):
+            kind = rng.choice(["session", "run"])
+            node = (kind, f"{kind}_{n:03d}")
+            creator[node] = rng.choice(list(creator)) if creator and rng.random() < 0.85 else None
+            creators = [
+                parent[1] if (parent := creator[node]) is not None and parent[0] == want else None
+                for want in ("session", "run")
+            ]
+            if kind == "session":
+                await conn.execute(
+                    "INSERT INTO sessions (id, agent_id, environment_id, workspace_volume_path, "
+                    " account_id, creator_session_id, creator_run_id) "
+                    "VALUES ($1, $2, $3, '/tmp/' || $1, $4, $5, $6)",
+                    node[1],
+                    agent.id,
+                    environment.id,
+                    ACCOUNT,
+                    *creators,
+                )
+            else:
+                await conn.execute(
+                    "INSERT INTO wf_runs (id, account_id, environment_id, script, script_sha, "
+                    " host_semantics_epoch, status, creator_session_id, creator_run_id) "
+                    "VALUES ($1, $2, $3, '', '', $4, 'completed', $5, $6)",
+                    node[1],
+                    ACCOUNT,
+                    environment.id,
+                    HOST_SEMANTICS_EPOCH,
+                    *creators,
+                )
+            lifetime[node], recent[node] = [0, 0, 0], [0, 0, 0]
+            complete[node] = kind == "session" or rng.random() < 0.7
+            for _ in range(rng.randrange(3)):
+                deltas = [rng.randrange(1, 1000) for _ in counters]
+                inside = rng.random() < 0.5
+                await conn.execute(
+                    f"INSERT INTO inference_usage_ledger (account_id, {kind}_id, occurred_at, "
+                    f" {', '.join(counters)}) VALUES ($1, $2, now() - $3::text::interval, $4, $5, $6)",
+                    ACCOUNT,
+                    node[1],
+                    "50 minutes" if inside else "70 minutes",
+                    *deltas,
+                )
+                for i, delta in enumerate(deltas):
+                    lifetime[node][i] += delta
+                    recent[node][i] += delta if inside else 0
+            prefix = "" if kind == "session" else "call_llm_"
+            columns = [f"{prefix}{name} = ${i}" for i, name in enumerate(counters, 2)]
+            if kind == "run":
+                columns.append(f"call_llm_tokens_complete = {complete[node]}")
+            await conn.execute(
+                f"UPDATE {'sessions' if kind == 'session' else 'wf_runs'} "
+                f"SET {', '.join(columns)} WHERE id = $1",
+                node[1],
+                *lifetime[node],
+            )
+        await conn.execute(
+            "UPDATE accounts SET usage_ledger_started_at = now() - interval '1 day' WHERE id = $1",
+            ACCOUNT,
         )
-        assert subtree_conn.fetch_calls == 1
-
-        # A 3-node chain overflows a cap of 1, forcing the account-scan path.
-        monkeypatch.setattr(accounting_queries, "SUBTREE_PAIR_CAP", 1)
-        fallback_conn = _FetchCountingConn(conn)
-        via_account_scan = await accounting_queries.usage_for_nodes(
-            fallback_conn,
-            roots,
+        usage = await accounting_queries.usage_for_nodes(
+            conn,
+            [UsageNodeRef(kind=kind, id=node_id) for kind, node_id in creator],
             account_id=ACCOUNT,
-            window_seconds=86_400,
+            window_seconds=3600,
         )
-        assert fallback_conn.fetch_calls == 2
 
-    assert set(via_subtree) == {("session", root_id), ("run", run_id), ("session", child_id)}
-    assert via_subtree[("session", root_id)].subtree.cost_microusd == 600
-    root_rate = via_subtree[("session", root_id)].subtree_rate
-    assert root_rate is not None and root_rate.cost_microusd_per_hour > 0
-    assert via_account_scan == via_subtree
+    def subtree(root: tuple[str, str]) -> list[tuple[str, str]]:
+        found = [root]
+        for node in found:
+            found.extend(child for child, parent in creator.items() if parent == node)
+        return found
+
+    assert set(usage) == set(creator)
+    for node, got in usage.items():
+        below = subtree(node)
+        for i, name in enumerate(counters):
+            assert getattr(got.own, name) == lifetime[node][i]
+            assert getattr(got.subtree, name) == sum(lifetime[n][i] for n in below)
+            hourly = f"{name}_per_hour"
+            assert getattr(got.own_rate, hourly) == recent[node][i]
+            assert getattr(got.subtree_rate, hourly) == sum(recent[n][i] for n in below)
+        assert got.own.tokens_complete is complete[node]
+        assert got.subtree.tokens_complete is all(complete[n] for n in below)
+
+
+async def test_a_tree_is_totalled_without_reading_the_rest_of_the_account(
+    accounting_pool: asyncpg.Pool[Any],
+) -> None:
+    """Whatever the size of the tree: the nodes and ledger rows of others are left alone."""
+    agent, environment, root = await seed_agent_env_session(
+        accounting_pool, account_id=ACCOUNT, prefix="creation-large"
+    )
+    children, others = 5_000, 15_000
+    async with accounting_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO sessions (id, agent_id, environment_id, workspace_volume_path, "
+            " account_id, creator_session_id, cost_microusd) "
+            "SELECT 'ses_large_' || n, $1, $2, '/tmp/large', $3, "
+            "       CASE WHEN n <= $5 THEN $4 END, 1 FROM generate_series(1, $5::int + $6::int) n",
+            agent.id,
+            environment.id,
+            ACCOUNT,
+            root.id,
+            children,
+            others,
+        )
+        await conn.execute(
+            "INSERT INTO inference_usage_ledger (account_id, session_id, cost_microusd) "
+            "SELECT $1, 'ses_large_' || n, 1 FROM generate_series(1, $2::int) n",
+            ACCOUNT,
+            children + others,
+        )
+        await conn.execute("ANALYZE sessions, inference_usage_ledger")
+        for node_id, nodes in ((root.id, children + 1), ("ses_large_20000", 1)):
+            async with conn.transaction():
+                before = await _rows_read(conn)
+                usage = await accounting_queries.usage_for_node(
+                    conn,
+                    UsageNodeRef(kind="session", id=node_id),
+                    account_id=ACCOUNT,
+                    window_seconds=86_400,
+                )
+                read = await _rows_read(conn) - before
+            assert usage is not None
+            assert usage.subtree.cost_microusd == (children if nodes > 1 else 1)
+            # Each node's own row and its ledger row.
+            assert read <= 2 * 2 * nodes
 
 
 async def test_cycle_is_bounded_and_each_node_counts_once(
