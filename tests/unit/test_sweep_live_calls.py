@@ -209,14 +209,39 @@ async def test_approval_too_old_to_dispatch_is_repaired(scan: _Scan) -> None:
     assert "did not run" in scan.error_text()
 
 
-@pytest.mark.parametrize("picked_up", ["by a step", "and launched"])
-async def test_approval_that_expires_while_a_step_launches_the_call(
-    scan: _Scan, picked_up: str
-) -> None:
-    """The step read the approval while it was still good and goes on to launch."""
+async def test_approval_that_expires_after_a_step_picked_it_up(scan: _Scan) -> None:
+    """The step read the approval while it was still good and is about to launch."""
     scan.approved = [_TCID]
-    scan.after[GHOST_SPAN_START_SQL] = (
-        scan.launch if picked_up == "and launched" else lambda: scan.step(_SEQ + 1)
-    )
+    scan.after[AWAITING_DISPATCH_SQL] = lambda: scan.step(_SEQ + 1)
+    assert await scan.repair() == []
+    scan.append.assert_not_awaited()
+
+
+@pytest.mark.parametrize("approval", ["fresh", "expired since"])
+@pytest.mark.parametrize(
+    "point",
+    [
+        GHOST_ASST_SQL.format(scope_clause=""),
+        GHOST_RESULT_ROWS_SQL,
+        GHOST_LIFECYCLE_SQL,
+        AGENT_SURFACE_SQL,
+        GHOST_SPAN_START_SQL,
+        AWAITING_DISPATCH_SQL,
+    ],
+    ids=["calls", "results", "approvals", "surface", "starts", "awaiting"],
+)
+async def test_approved_call_launched_after_each_read(
+    scan: _Scan, point: str, approval: str
+) -> None:
+    """Its message is old, so no running step vouches for it, and it can start
+    while repair is anywhere in its scan."""
+    scan.approved = [_TCID]
+    scan.awaiting_dispatch = [_TCID] if approval == "fresh" else []
+
+    def launch_and_start() -> None:
+        scan.launch()
+        scan.started.append(_TCID)
+
+    scan.after[point] = launch_and_start
     assert await scan.repair() == []
     scan.append.assert_not_awaited()

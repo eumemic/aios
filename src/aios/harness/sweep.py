@@ -733,13 +733,7 @@ async def _still_to_launch(
     # No step acts on an approval past that age, but one may have picked the call
     # up just before. Looked up after the query: from there on none can.
     stepping = inflight_tool_registry.live_step_start_seqs()
-    return {
-        (sid, tcid)
-        for sid, tcid in approved
-        if (sid, tcid) in waiting
-        or sid in stepping
-        or tcid in inflight_tool_registry.in_flight_tool_call_ids(sid)
-    }
+    return {(sid, tcid) for sid, tcid in approved if (sid, tcid) in waiting or sid in stepping}
 
 
 # The sweep-maintained floor advance (#1746). ``open_tool_call_floor_seq`` is
@@ -1058,7 +1052,14 @@ async def find_and_repair_ghosts(
                 if c.tool_call_id in confirmed_by_session.get(c.session_id, set())
             }
             to_launch = await _still_to_launch(conn, inflight_tool_registry, approved - started)
-        ghosts = [c for c in ghosts if (c.session_id, c.tool_call_id) not in to_launch]
+        # Look at the running calls once more. A later step can launch an approved
+        # call at any point of this scan, and by now that call may have started.
+        ghosts = [
+            c
+            for c in ghosts
+            if (c.session_id, c.tool_call_id) not in to_launch
+            and c.tool_call_id not in inflight_tool_registry.in_flight_tool_call_ids(c.session_id)
+        ]
 
     # #1431: a parked ``call_*`` ghost is a PURE-AWAIT, not a side-effectful tool — its
     # servicer is still running and will answer exactly once. Re-derive the servicer from
