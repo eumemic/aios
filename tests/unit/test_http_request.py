@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import contextlib
+import gzip
+import tracemalloc
+from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,11 +28,12 @@ from aios.pinned_transport import PinnedTransport
 from aios.tools.http_request import (
     HTTP_REQUEST_DESCRIPTION,
     _classify_permission,
-    _decode_body,
     _do_http_request,
+    _read_body,
     http_request_handler,
 )
 from aios.tools.invoke import ToolBail
+from tests.helpers.responses import packed, unread
 
 
 class _ValidatedJsonBody(BaseModel):
@@ -235,65 +239,134 @@ class TestClassifyToolCallArguments:
         assert _classify_tool_call(tc, self._make_agent(), {}) == "immediate"
 
 
-# ── _decode_body ────────────────────────────────────────────────────────────
+# ── _read_body ────────────────────────────────────────────────────────────
 
 
-class TestDecodeBody:
+class TestReadBody:
     def _response(self, content_type: str, body: bytes) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"content-type": content_type},
-            content=body,
-        )
+        return unread(httpx.Response(200, headers={"content-type": content_type}, content=body))
 
-    def test_text_passthrough(self) -> None:
+    async def test_text_passthrough(self) -> None:
         r = self._response("text/plain", b"hello")
-        assert _decode_body(r) == ("hello", False)
+        assert await _read_body(r) == ("hello", False)
 
-    def test_json_passthrough(self) -> None:
+    async def test_json_passthrough(self) -> None:
         r = self._response("application/json", b'{"k": "v"}')
-        assert _decode_body(r) == ('{"k": "v"}', False)
+        assert await _read_body(r) == ('{"k": "v"}', False)
 
-    def test_binary_refused(self) -> None:
+    async def test_binary_refused(self) -> None:
         r = self._response("application/octet-stream", b"\x00\x01\x02\x03")
-        decoded, truncated = _decode_body(r)
+        decoded, truncated = await _read_body(r)
         assert decoded.startswith("<binary content of type application/octet-stream")
         assert "4 bytes" in decoded
         # A refused-binary marker is the full honest value, not a truncated body.
         assert truncated is False
 
-    def test_under_cap_not_truncated(self) -> None:
+    async def test_under_cap_not_truncated(self) -> None:
         # Just under the default ~1 MB cap: full body, no truncated flag.
         body = b"x" * 999_999
         r = self._response("text/plain", body)
-        decoded, truncated = _decode_body(r)
+        decoded, truncated = await _read_body(r)
         assert len(decoded) == 999_999
         assert truncated is False
 
-    def test_truncates_at_cap_and_signals(self) -> None:
+    async def test_truncates_at_cap_and_signals(self) -> None:
         # Over the default cap: body is cut AND truncated is reported True so the
         # caller can fail loud instead of silently parsing a half-body (aios#1294).
         large = b"x" * 2_000_000
         r = self._response("text/plain", large)
-        decoded, truncated = _decode_body(r)
+        decoded, truncated = await _read_body(r)
         assert len(decoded) == 1_000_000
         assert truncated is True
 
-    def test_cap_is_env_configurable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_cap_is_env_configurable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("AIOS_HTTP_RESPONSE_MAX_CHARS", "50")
         r = self._response("text/plain", b"y" * 200)
-        decoded, truncated = _decode_body(r)
+        decoded, truncated = await _read_body(r)
         assert len(decoded) == 50
         assert truncated is True
 
-    def test_bad_env_falls_back_to_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_bad_env_falls_back_to_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # An unparseable / non-positive override must NOT disable the cap.
         for bad in ("not-a-number", "0", "-5"):
             monkeypatch.setenv("AIOS_HTTP_RESPONSE_MAX_CHARS", bad)
             r = self._response("text/plain", b"z" * 1_500_000)
-            decoded, truncated = _decode_body(r)
+            decoded, truncated = await _read_body(r)
             assert len(decoded) == 1_000_000
             assert truncated is True
+
+    async def test_stops_reading_at_the_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """How much a server sends is up to the server: a body kept whole could be larger
+        than the worker's memory."""
+        monkeypatch.setenv("AIOS_HTTP_RESPONSE_MAX_CHARS", "2500")
+        sent = 0
+
+        async def endless() -> AsyncIterator[bytes]:
+            nonlocal sent
+            while True:
+                sent += 1000
+                yield b"x" * 1000
+
+        r = httpx.Response(200, headers={"content-type": "text/plain"}, content=endless())
+        assert await _read_body(r) == ("x" * 2500, True)
+        assert sent == 3000
+
+    async def test_does_not_read_what_it_refuses(self) -> None:
+        read = []
+
+        async def body() -> AsyncIterator[bytes]:
+            read.append(True)
+            yield b"x"
+
+        r = httpx.Response(200, headers={"content-type": "image/png"}, content=body())
+        assert await _read_body(r) == (
+            "<binary content of type image/png, unknown number of bytes — refused>",
+            False,
+        )
+        assert not read
+
+    async def test_unpacks_gzip(self) -> None:
+        text = "Grüße, " * 50_000
+        assert await _read_body(packed("gzip", gzip.compress(text.encode()))) == (text, False)
+        # In parts, as logs often are.
+        parts = b"".join(gzip.compress(part) for part in (b"one, ", b"", b"two"))
+        assert await _read_body(packed("gzip", parts)) == ("one, two", False)
+        # What a server says about the body it leaves out, as after a HEAD request.
+        assert await _read_body(packed("gzip", b"")) == ("", False)
+
+    async def test_unpacks_gzip_however_it_arrives(self) -> None:
+        text = "".join(chr(65 + i * i % 57) * (i % 400) for i in range(1500))
+        body = gzip.compress(text.encode()) * 2
+        for size in (1, 7, 1000):
+
+            async def chunks(size: int = size) -> AsyncIterator[bytes]:
+                for start in range(0, len(body), size):
+                    yield body[start : start + size]
+
+            r = httpx.Response(200, headers={"content-encoding": "gzip"}, content=chunks())
+            assert await _read_body(r) == (text * 2, False)
+
+    async def test_a_small_body_cannot_fill_the_memory(self) -> None:
+        body = gzip.compress(bytes(200_000_000))
+        assert len(body) < 200_000
+        tracemalloc.start()
+        try:
+            text, truncated = await _read_body(packed("gzip", body))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert (len(text), truncated) == (1_000_000, True)
+        assert peak < 10_000_000
+
+    async def test_says_when_it_cannot_unpack(self) -> None:
+        for packing in ("br", "gzip, gzip"):
+            assert await _read_body(packed(packing, b"packed")) == (
+                f"<content with encoding {packing!r}, 6 bytes — refused>",
+                False,
+            )
+        for body in (b"not packed at all", gzip.compress(b"cut short" * 100)[:-1]):
+            with pytest.raises(httpx.DecodingError):
+                await _read_body(packed("gzip", body))
 
 
 # ── http_request_handler ────────────────────────────────────────────────────
@@ -340,11 +413,15 @@ def _make_validating_client() -> type:
         async def __aexit__(self, *_: Any) -> None:
             await self._inner.aclose()
 
-        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        @contextlib.asynccontextmanager
+        async def stream(
+            self, method: str, url: str, **kwargs: Any
+        ) -> AsyncIterator[httpx.Response]:
             # The fixture server's base_url includes /v1; the local app models
             # the endpoint below that external API prefix.
             path = httpx.URL(url).path.removeprefix("/v1")
-            return await self._inner.request(method, path, **kwargs)
+            async with self._inner.stream(method, path, **kwargs) as answer:
+                yield answer
 
     return _Stub
 
@@ -356,7 +433,7 @@ def _make_stub_client(
     capture: dict[str, Any] | None = None,
 ) -> type:
     """Build a stand-in for ``httpx.AsyncClient`` that returns ``response``
-    (or raises ``exc``) on ``.request``.  Uses the *real* AsyncClient class
+    (or raises ``exc``) on ``.stream``.  Uses the *real* AsyncClient class
     captured at import time so the patch doesn't recurse into itself."""
 
     class _Stub:
@@ -365,7 +442,7 @@ def _make_stub_client(
                 capture["init_kwargs"] = kw
             if response is not None:
                 self._inner: httpx.AsyncClient | None = _REAL_ASYNC_CLIENT(
-                    transport=httpx.MockTransport(lambda _req: response)
+                    transport=httpx.MockTransport(lambda _req: unread(response))
                 )
             else:
                 self._inner = None
@@ -377,13 +454,17 @@ def _make_stub_client(
             if self._inner is not None:
                 await self._inner.aclose()
 
-        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        @contextlib.asynccontextmanager
+        async def stream(
+            self, method: str, url: str, **kwargs: Any
+        ) -> AsyncIterator[httpx.Response]:
             if capture is not None:
                 capture.update({"method": method, "url": url, "kwargs": kwargs})
             if exc is not None:
                 raise exc
             assert self._inner is not None
-            return await self._inner.request(method, url, **kwargs)
+            async with self._inner.stream(method, url, **kwargs) as answer:
+                yield answer
 
     return _Stub
 
@@ -822,6 +903,25 @@ class TestHttpRequestHandler:
         sent = captured["kwargs"]["headers"]
         assert sent["Authorization"] == "Bearer broker-token"
         assert sent["X-Other"] == "ok"
+
+    async def test_asks_only_for_what_it_can_unpack(self, _stub_runtime: Any) -> None:
+        captured: dict[str, Any] = {}
+        stub = _make_stub_client(response=httpx.Response(200, content=b"ok"), capture=captured)
+        with (
+            _patch_load_agent(_agent(http_servers=[_server(routes=[_route("/lights/*")])])),
+            _patch_resolve_auth(),
+            patch("aios.tools.http_request.httpx.AsyncClient", stub),
+        ):
+            await http_request_handler(
+                "sess_x",
+                {
+                    "server_ref": "hue",
+                    "path": "/lights/1",
+                    "method": "GET",
+                    "headers": {"accept-encoding": "br", "X-Other": "ok"},
+                },
+            )
+        assert captured["kwargs"]["headers"] == {"X-Other": "ok", "Accept-Encoding": "gzip"}
 
     async def test_caller_host_header_dropped(self, _stub_runtime: Any) -> None:
         """An agent-supplied ``Host`` header must not reach the dispatched

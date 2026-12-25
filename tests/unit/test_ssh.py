@@ -81,7 +81,7 @@ _KEY = ResolvedSshKey(secret_name="PROD_KEY", vault_id="vlt_1", private_key="PEM
 
 class _FakeConn:
     """Minimal stand-in for an asyncssh connection: an async context manager
-    with ``run`` and ``abort``."""
+    with ``create_process`` and ``abort``."""
 
     def __init__(self, proc: Any) -> None:
         self._proc = proc
@@ -93,7 +93,7 @@ class _FakeConn:
     async def __aexit__(self, *exc: object) -> None:
         return None
 
-    async def run(self, command: str, **kwargs: Any) -> Any:
+    async def create_process(self, command: str, **kwargs: Any) -> Any:
         return self._proc
 
     def abort(self) -> None:
@@ -101,7 +101,15 @@ class _FakeConn:
 
 
 def _proc(*, exit_status: int | None, stdout: str = "", stderr: str = "") -> Any:
-    return MagicMock(exit_status=exit_status, stdout=stdout, stderr=stderr)
+    def reader(text: str) -> Any:
+        return MagicMock(read=AsyncMock(side_effect=[text, ""] if text else [""]))
+
+    return MagicMock(
+        exit_status=exit_status,
+        stdout=reader(stdout),
+        stderr=reader(stderr),
+        wait_closed=AsyncMock(),
+    )
 
 
 @contextlib.contextmanager
@@ -312,14 +320,11 @@ async def test_read_allow_server_passes_through_real_policy() -> None:
 
 @pytest.mark.asyncio
 async def test_command_timeout_aborts_and_bails() -> None:
-    # conn.run exceeding the deadline raises TimeoutError (indistinguishable from
-    # asyncio.timeout firing); the handler must abort the connection and bail.
-    conn = _FakeConn(_proc(exit_status=0))
-
-    async def _slow_run(command: str, **kwargs: Any) -> Any:
-        raise TimeoutError
-
-    conn.run = _slow_run  # type: ignore[method-assign]
+    # Exceeding the deadline raises TimeoutError; the handler must abort the
+    # connection and bail.
+    proc = _proc(exit_status=0)
+    proc.stdout.read = AsyncMock(side_effect=TimeoutError)
+    conn = _FakeConn(proc)
     with pytest.raises(ToolBail, match="command timed out"):
         await _run(
             [_server()],

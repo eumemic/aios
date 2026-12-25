@@ -62,8 +62,6 @@ _HOP_BY_HOP_REQUEST_HEADERS: frozenset[str] = frozenset(
 _HOP_BY_HOP_RESPONSE_HEADERS: frozenset[str] = frozenset(
     {
         "connection",
-        "content-encoding",  # httpx auto-decodes; we re-stream the decoded body
-        "content-length",  # length changes once we drop other hop-by-hops
         "transfer-encoding",
         "keep-alive",
         "proxy-authenticate",
@@ -266,13 +264,10 @@ class GitProxy:
             resp_headers[name] = value
 
         async def _body() -> AsyncIterator[bytes]:
-            # ``aiter_bytes`` works whether the underlying transport
-            # streamed the body (real network) or pre-buffered it
-            # (httpx.MockTransport in tests). Content-Encoding is
-            # already stripped from ``resp_headers`` because httpx
-            # decodes here, so the client sees raw bytes consistently.
+            # Exactly as it came, so what the headers say about its encoding and length
+            # stays true.
             try:
-                async for chunk in upstream_resp.aiter_bytes():
+                async for chunk in upstream_resp.aiter_raw():
                     yield chunk
             finally:
                 await upstream_resp.aclose()

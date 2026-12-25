@@ -12,6 +12,7 @@ directly, which is exactly the surface under test.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -4948,11 +4949,18 @@ def _capturing_client(captured: dict[str, Any]) -> type:
         async def __aexit__(self, *_: Any) -> bool:
             return False
 
-        async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        @contextlib.asynccontextmanager
+        async def stream(
+            self, method: str, url: str, **kwargs: Any
+        ) -> AsyncIterator[httpx.Response]:
             captured["method"] = method
             captured["url"] = url
             captured["headers"] = kwargs.get("headers", {})
-            return httpx.Response(200, json={"ok": True})
+            yield httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                stream=httpx.ByteStream(b'{"ok":true}'),
+            )
 
     return _Client
 
