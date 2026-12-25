@@ -14,10 +14,10 @@ def test_slow_ci_pytest_invocations_report_durations() -> None:
         for line in workflow.splitlines()
         if "uv run pytest" in line
         and ("tests/integration" in line or "tests/e2e" in line)
-        and '"docker and perf"' not in line
+        and "-m perf " not in line
     ]
 
-    assert len(slow_invocations) == 5
+    assert len(slow_invocations) == 6
     assert all("--durations=25" in invocation for invocation in slow_invocations)
 
 
