@@ -632,7 +632,7 @@ async def _run_sandbox_command(
             f"export AIOS_TRIGGER_OBSERVATION={shlex.quote(observation_token)}; {action.command}"
         )
         run_in_sandbox = sandbox_registry.exec
-        async with recorded_memory_writes(session_id, seen_by_model=False):
+        async with recorded_memory_writes(session_id, seen_by_model=False) as unsaved:
             result = await run_in_sandbox(
                 handle,
                 command,
@@ -653,6 +653,9 @@ async def _run_sandbox_command(
             )
         else:
             status = "ok"
+        if unsaved:
+            # The command did what it did, so this does not change the status.
+            error_summary = "; ".join([*filter(None, [error_summary]), *unsaved])
         log.info(
             "trigger.fired",
             trigger_id=trigger.id,

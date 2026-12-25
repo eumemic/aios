@@ -64,6 +64,7 @@ async def test_what_a_scheduled_command_writes_to_memory_is_recorded(
     class Backend(FakeBackend):
         async def exec(self, *_args: object, **_kwargs: object) -> CommandResult:
             (tmp_path / "digest.md").write_text("three new tickets")
+            (tmp_path / "chart.png").write_bytes(b"\x89PNG")
             return CommandResult(0, "", "", timed_out=False, truncated=False)
 
     plan = ProvisioningPlan(
@@ -109,12 +110,15 @@ async def test_what_a_scheduled_command_writes_to_memory_is_recorded(
         owner=queries.SessionOwner(session_id=session_id, archived_at=None, parent_run_id=None),
     )
 
-    status, *_ = await trigger_runner._run_sandbox_command(
+    status, note, *_ = await trigger_runner._run_sandbox_command(
         trigger,  # type: ignore[arg-type]
         SandboxCommandAction(command="true"),
     )
 
     assert status == "ok"
+    assert (
+        note == "skipped '/chart.png' in store memstore_1: binary file cannot be stored as memory"
+    )
     create.assert_awaited_once()
     assert create.await_args is not None
     assert create.await_args.kwargs["path"] == "/digest.md"
