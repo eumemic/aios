@@ -275,8 +275,11 @@ async def _load_session_agent(session_id: str) -> tuple[StepSurface, str, str]:
     return agent, account_id, session.outbound_suppression
 
 
-def _decode_body(response: httpx.Response) -> tuple[str, bool]:
-    """Decode the response body to text and report whether it was truncated.
+async def _read_body(response: httpx.Response) -> tuple[str, bool]:
+    """Read the response body as text and report whether it was truncated.
+
+    Reading stops at the char cap: a server decides how much it sends, and a body kept
+    whole could be larger than the worker's memory. A binary body is not read at all.
 
     Returns ``(body, truncated)``. ``truncated`` is ``True`` only when a textish
     body exceeded the char cap and was cut — so the caller can surface a
@@ -294,15 +297,16 @@ def _decode_body(response: httpx.Response) -> tuple[str, bool]:
         or content_type == ""
     )
     if is_textish:
-        text = response.text
         cap = _max_response_chars()
-        if len(text) > cap:
-            return text[:cap], True
-        return text, False
-    return (
-        f"<binary content of type {content_type or 'unknown'}, "
-        f"{len(response.content)} bytes — refused>"
-    ), False
+        kept, size = [], 0
+        async for chunk in response.aiter_text():
+            kept.append(chunk)
+            size += len(chunk)
+            if size > cap:
+                return "".join(kept)[:cap], True
+        return "".join(kept), False
+    length = response.headers.get("content-length", "unknown number of")
+    return f"<binary content of type {content_type or 'unknown'}, {length} bytes — refused>", False
 
 
 async def _do_http_request(
@@ -413,7 +417,8 @@ async def _do_http_request(
             kwargs: dict[str, Any] = {"headers": request_headers}
             if body:
                 kwargs["content"] = body
-            response = await client.request(method, full_url, **kwargs)
+            async with client.stream(method, full_url, **kwargs) as response:
+                body_text, truncated = await _read_body(response)
     except httpx.TimeoutException as exc:
         # EXPECTED transport failures: raise ToolBail (benign refusal the model reads),
         # NOT the raw httpx error, which _classify_tool_error would treat as internal +
@@ -425,7 +430,6 @@ async def _do_http_request(
     except httpx.HTTPError as exc:
         raise ToolBail(f"HTTP transport error: {type(exc).__name__}: {exc}") from exc
 
-    body_text, truncated = _decode_body(response)
     result: dict[str, Any] = {
         "status": response.status_code,
         # A list of ``[name, value]`` pairs, NOT a dict: ``dict(headers)`` collapses

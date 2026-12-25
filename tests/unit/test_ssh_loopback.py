@@ -13,6 +13,7 @@ docker, no real remote).
 
 from __future__ import annotations
 
+import tracemalloc
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -39,6 +40,12 @@ async def _handle(process: Any) -> None:
     command = process.command or ""
     if command == "exit-3":
         process.exit(3)
+    elif command == "flood":
+        for _ in range(64):
+            process.stdout.write("x" * 2**20)
+            await process.stdout.drain()
+        process.stderr.write("done")
+        process.exit(5)
     else:
         process.stdout.write(f"ran: {command}\n")
         process.exit(0)
@@ -159,3 +166,37 @@ async def test_wrong_client_key_rejected(sshd: Any, monkeypatch: pytest.MonkeyPa
                 )
             ),
         )
+
+
+@pytest.mark.asyncio
+async def test_a_flood_is_not_kept(sshd: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ``cat`` of the wrong log would fill the worker's memory. The command still runs
+    to its end."""
+    host_pub, client_pem, port = sshd
+    _allow_loopback(monkeypatch, port)
+    server = _server(host="127.0.0.1", port=port, username="tester").model_copy(
+        update={"host_keys": [host_pub]}
+    )
+    tracemalloc.start()
+    try:
+        result = await ssh._do_ssh(
+            servers=[server],
+            arguments={"server_ref": "prod", "command": "flood"},
+            resolve_key=AsyncMock(
+                return_value=ResolvedSshKey(
+                    secret_name="PROD_KEY", vault_id="v", private_key=client_pem
+                )
+            ),
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    cap = get_settings().ssh_max_output_chars
+    assert result == {
+        "exit_code": 5,
+        "stdout": "x" * cap,
+        "stderr": "done",
+        "stdout_truncated": True,
+    }
+    # The server's 64 MB pass through this process too, but in pieces.
+    assert peak < 20 * 2**20
