@@ -510,8 +510,6 @@ class TestHttpRequestHandler:
                 {"server_ref": "hue", "path": "/lights/1", "method": "GET"},
             )
         assert isinstance(captured["init_kwargs"]["transport"], PinnedTransport)
-        # Asks only for what ``_read_body`` can unpack.
-        assert captured["init_kwargs"]["headers"] == {"Accept-Encoding": "gzip"}
 
     async def test_plaintext_http_with_credential_is_refused(self, _stub_runtime: Any) -> None:
         """SECURITY-02: a vault credential must not travel cleartext. A server
@@ -905,6 +903,25 @@ class TestHttpRequestHandler:
         sent = captured["kwargs"]["headers"]
         assert sent["Authorization"] == "Bearer broker-token"
         assert sent["X-Other"] == "ok"
+
+    async def test_asks_only_for_what_it_can_unpack(self, _stub_runtime: Any) -> None:
+        captured: dict[str, Any] = {}
+        stub = _make_stub_client(response=httpx.Response(200, content=b"ok"), capture=captured)
+        with (
+            _patch_load_agent(_agent(http_servers=[_server(routes=[_route("/lights/*")])])),
+            _patch_resolve_auth(),
+            patch("aios.tools.http_request.httpx.AsyncClient", stub),
+        ):
+            await http_request_handler(
+                "sess_x",
+                {
+                    "server_ref": "hue",
+                    "path": "/lights/1",
+                    "method": "GET",
+                    "headers": {"accept-encoding": "br", "X-Other": "ok"},
+                },
+            )
+        assert captured["kwargs"]["headers"] == {"X-Other": "ok", "Accept-Encoding": "gzip"}
 
     async def test_caller_host_header_dropped(self, _stub_runtime: Any) -> None:
         """An agent-supplied ``Host`` header must not reach the dispatched

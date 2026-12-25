@@ -81,7 +81,7 @@ _UNPACKED_PIECE_BYTES = 64 * 1024
 # Headers the worker manages on the agent's behalf. Agent-supplied values
 # under any casing are stripped before dispatch so the route allowlist's
 # intent (path-only + base_url-scoped) isn't bypassed.
-_RESERVED_HEADERS = frozenset({"authorization", "host"})
+_RESERVED_HEADERS = frozenset({"authorization", "host", "accept-encoding"})
 
 
 HTTP_REQUEST_DESCRIPTION = (
@@ -95,7 +95,8 @@ HTTP_REQUEST_DESCRIPTION = (
     "on the server's allowlist are permitted; the worker refuses "
     "non-matching paths. For non-idempotent requests to services that "
     "support idempotency keys, you may set your own Idempotency-Key header "
-    "(it passes through; only Authorization and Host are reserved) and "
+    "(it passes through; only Authorization, Host and Accept-Encoding are "
+    "reserved) and "
     "should reuse the exact same value if you retry the same request."
 )
 
@@ -444,6 +445,7 @@ async def _do_http_request(
     request_headers = {
         k: v for k, v in caller_headers.items() if k.lower() not in _RESERVED_HEADERS
     }
+    request_headers["Accept-Encoding"] = "gzip"  # all that _read_body can unpack
     request_headers.update(auth_headers)
     # ``body`` is a JSON string by the tool contract.  httpx's ``content=``
     # correctly encodes it to bytes, but intentionally does not infer a media
@@ -458,11 +460,7 @@ async def _do_http_request(
         # redirect hop included), closing the DNS-rebinding TOCTOU a hostname-level
         # pre-flight can't. A blocked host surfaces as httpx.ConnectError → the
         # HTTPError arm below → ToolBail.
-        async with httpx.AsyncClient(
-            timeout=_TIMEOUT,
-            transport=PinnedTransport(),
-            headers={"Accept-Encoding": "gzip"},  # all that _read_body can unpack
-        ) as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, transport=PinnedTransport()) as client:
             kwargs: dict[str, Any] = {"headers": request_headers}
             if body:
                 kwargs["content"] = body
