@@ -398,17 +398,17 @@ jobs:
         # (tests/conftest.py). The per-test containers that once exhausted
         # hosted-runner Docker under even two workers are gone — migration
         # tests now mint databases on their worker's shared server — so the
-        # old serial-only constraint no longer applies. ``--dist=loadgroup``
-        # keeps the tests of a file, and so what they share, on one worker
-        # (tests/integration/conftest.py). Retry only pytest's recorded failures once so a
+        # old serial-only constraint no longer applies. ``--dist=loadfile``
+        # keeps module-scoped DB fixtures (test_migrations_0144_search_views)
+        # worker-local. Retry only pytest's recorded failures once so a
         # transient testcontainer startup cannot fail the entire suite; a real
         # regression fails both attempts and remains blocking.
         run: |
-          if ! uv run pytest tests/integration -q -n 4 --dist=loadgroup --durations=25 -o faulthandler_timeout=120; then
+          if ! uv run pytest tests/integration -q -n 4 --dist=loadfile --durations=25 -o faulthandler_timeout=120; then
             echo "::warning::FLAKE_RETRY integration"
             echo "FLAKE_RETRY integration" >> "$GITHUB_STEP_SUMMARY"
             echo "FLAKE_RETRY integration" >> flake-retry-integration.txt
-            uv run pytest tests/integration -q -n 4 --dist=loadgroup --durations=25 -o faulthandler_timeout=120 --lf
+            uv run pytest tests/integration -q -n 4 --dist=loadfile --durations=25 -o faulthandler_timeout=120 --lf
           fi
 
       - name: Upload integration flake-retry marker
