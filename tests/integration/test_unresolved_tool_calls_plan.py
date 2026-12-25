@@ -157,17 +157,21 @@ async def _seed(conn: asyncpg.Connection[Any], rng: random.Random) -> None:
                 (0, 0, min(open_seqs) if open_seqs else 0, rng.randint(0, max(seq, 1)))
             )
             sessions.append((sid, acct, f"env_{acct}", f"agt_{acct}", seq, floor))
-    await conn.executemany(
+    await conn.execute(
         "INSERT INTO sessions (id, account_id, environment_id, agent_id, agent_version, "
         "workspace_volume_path, last_event_seq, open_tool_call_floor_seq) "
-        "VALUES ($1, $2, $3, $4, 1, '/w', $5, $6)",
-        sessions,
+        "SELECT id, account_id, environment_id, agent_id, 1, '/w', last_seq, floor_seq "
+        "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::bigint[]) "
+        "AS t (id, account_id, environment_id, agent_id, last_seq, floor_seq)",
+        *zip(*sessions, strict=True),
     )
-    await conn.executemany(
+    await conn.execute(
         "INSERT INTO events (id, session_id, seq, kind, data, role, account_id, created_at) "
-        "VALUES ($1, $2, $3, 'message', $4::jsonb, $5, $6, "
-        "now() - make_interval(days => $7::int))",
-        events,
+        "SELECT id, session_id, seq, 'message', data::jsonb, role, account_id, "
+        "now() - make_interval(days => age_days) "
+        "FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::text[], "
+        "$7::int[]) AS t (id, session_id, seq, data, role, account_id, age_days)",
+        *zip(*events, strict=True),
     )
     await conn.execute("ANALYZE sessions")
     await conn.execute("ANALYZE events")
