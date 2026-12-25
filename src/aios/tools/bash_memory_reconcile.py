@@ -803,8 +803,9 @@ async def _reconcile_db_phase(
         )
         if existing is None:
             continue  # already gone from DB; nothing to do
-        host_path = scanned.store_dirs[store_id] / store_path.removeprefix("/")
-        if host_path.is_file() and not host_path.is_symlink():
+        # By walking, not by path: a directory above it may be a symlink by now.
+        now = await asyncio.to_thread(_walk_store_files, scanned.store_dirs[store_id])
+        if store_path in {path for _, path in now}:
             continue  # written again since the scan, by someone who records it
         await memory_service.delete_memory(
             pool,

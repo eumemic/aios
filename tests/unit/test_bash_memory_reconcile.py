@@ -1001,25 +1001,38 @@ class TestRecordedMemoryWrites:
         assert warnings == []
         assert path.read_text() == "theirs"
 
-    async def test_a_deleted_file_that_is_back_is_not_deleted(self, store: Path) -> None:
+    @pytest.mark.parametrize("back_as", ["file", "link"])
+    async def test_a_deleted_file_that_is_back_is_not_deleted(
+        self, store: Path, tmp_path_factory: pytest.TempPathFactory, back_as: str
+    ) -> None:
+        """A link in place of its directory does not count. It would say whether a file
+        of that name exists somewhere else on the host."""
         from aios.tools.bash_memory_reconcile import recorded_memory_writes
 
-        (store / "new.md").write_text("old")
+        elsewhere = tmp_path_factory.mktemp("host")
+        (elsewhere / "new.md").write_text("secret")
+        (store / "dir").mkdir()
+        (store / "dir" / "new.md").write_text("old")
         mocks = self._service(existing="old")
         prefix = "aios.tools.bash_memory_reconcile.memory_service."
         row = mocks[prefix + "get_memory_by_path"].return_value
 
         def they_write(*_args: Any, **_kwargs: Any) -> Any:
-            (store / "new.md").write_text("theirs")
+            if back_as == "file":
+                (store / "dir").mkdir()
+                (store / "dir" / "new.md").write_text("theirs")
+            else:
+                (store / "dir").symlink_to(elsewhere)
             return row
 
         mocks[prefix + "get_memory_by_path"].side_effect = they_write
         mocks[prefix + "delete_memory"] = AsyncMock()
         with _patch_all(mocks):
             async with recorded_memory_writes(SESSION_ID, seen_by_model=True):
-                (store / "new.md").unlink()
+                (store / "dir" / "new.md").unlink()
+                (store / "dir").rmdir()
 
-        mocks[prefix + "delete_memory"].assert_not_awaited()
+        assert mocks[prefix + "delete_memory"].await_count == (0 if back_as == "file" else 1)
 
     def test_a_scan_that_could_not_tell_does_not_block_the_save(self, store: Path) -> None:
         """On a filesystem without change times no two readings ever compare equal."""
