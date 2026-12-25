@@ -328,11 +328,15 @@ def read_regular_file(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes,
     ``max_bytes`` of it. Raises :class:`OSError` like any other read.
     """
     fd = _open_beneath(root, path.relative_to(root).parts or (".",))
-    with os.fdopen(fd, "rb") as file:
+    try:
         status = os.fstat(fd)
         if not stat.S_ISREG(status.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(path))
-        return file.read(max_bytes), status.st_size
+        # ``fdopen`` leaves the closing to us: it does not close what it cannot wrap.
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            return file.read(max_bytes), status.st_size
+    finally:
+        os.close(fd)
 
 
 _PLANE_READ_MAX_BYTES = 64 * 1024 * 1024

@@ -343,9 +343,16 @@ class TestReadRegularFile:
 
     def test_refuses_what_is_not_a_file(self, tmp_path: Path) -> None:
         os.mkfifo(tmp_path / "pipe")
-        for name in ("pipe", "", "missing"):
+        (tmp_path / "folder").mkdir()
+        probe = os.open(tmp_path, os.O_RDONLY)
+        os.close(probe)
+        for name in ("pipe", "folder", "", "missing", "folder/missing"):
             with pytest.raises(OSError):
                 read_regular_file(tmp_path, tmp_path / name, max_bytes=100)
+        # Nothing was left open: the lowest free descriptor is still the same.
+        after = os.open(tmp_path, os.O_RDONLY)
+        os.close(after)
+        assert after == probe
 
     def test_follows_no_link_on_the_way(self, tmp_path: Path) -> None:
         """One may have been put there after the path was checked."""
