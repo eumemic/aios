@@ -19,6 +19,7 @@ from aios.tools.registry import registry
 from tests.conftest import needs_docker
 from tests.e2e.conftest import wait_for_predicate
 from tests.e2e.harness import Harness, assistant, tool_call
+from tests.support import read_message_events
 
 pytestmark = pytest.mark.docker
 
@@ -573,9 +574,7 @@ class TestGhostRecovery:
         # The floor must never have exceeded call_b4's owning batch seq —
         # otherwise this repair couldn't have found it at all. Cross-checked
         # here directly against the event log for an independent assertion.
-        events = await sessions_service.read_message_events(
-            harness._pool, session.id, account_id=account_id
-        )
+        events = await read_message_events(harness._pool, session.id, account_id=account_id)
         b4_seq = next(
             e.seq
             for e in events

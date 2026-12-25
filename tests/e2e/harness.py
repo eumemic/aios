@@ -36,6 +36,7 @@ from aios.services import agents as agents_service
 from aios.services import environments as environments_service
 from aios.services import sessions as sessions_service
 from aios.tools.registry import ToolHandler, registry
+from tests.support import read_message_events
 
 # ─── response builder helpers ────────────────────────────────────────────────
 
@@ -649,9 +650,7 @@ class Harness:
     async def events(self, session_id: str) -> list[Event]:
         """Read all message events for the session."""
         account_id = "acc_test_stub"  # PR 3 scaffolding
-        return await sessions_service.read_message_events(
-            self._pool, session_id, account_id=account_id
-        )
+        return await read_message_events(self._pool, session_id, account_id=account_id)
 
     async def all_events(self, session_id: str) -> list[Event]:
         """Read all events (all kinds) for the session."""

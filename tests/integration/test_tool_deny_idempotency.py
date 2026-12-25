@@ -42,8 +42,7 @@ async def session_with_parent_tool_call(
 ) -> AsyncIterator[tuple[asyncpg.Pool[Any], str, str, str]]:
     """Yield ``(pool, account_id, session_id, tool_call_id)`` for an
     initialized session with one assistant event carrying a ``tool_calls``
-    entry. ``confirm_tool_deny`` finds the tool name via
-    ``read_message_events`` + ``_find_tool_call``."""
+    entry, where ``confirm_tool_deny`` finds the tool name."""
     pool = await create_pool(migrated_db_url, min_size=1, max_size=4)
     try:
         async with pool.acquire() as conn:
