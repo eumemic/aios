@@ -2600,13 +2600,6 @@ async def get_event(
         return await queries.get_event(conn, session_id, event_id, account_id=account_id)
 
 
-async def read_message_events(
-    pool: asyncpg.Pool[Any], session_id: str, *, account_id: str
-) -> list[Event]:
-    async with pool.acquire() as conn:
-        return await queries.read_message_events(conn, session_id, account_id=account_id)
-
-
 async def read_windowed_events(
     pool: asyncpg.Pool[Any],
     session_id: str,
@@ -3024,22 +3017,6 @@ async def remove_resource(
 # ─── tool confirmations ────────────────────────────────────────────────────
 
 
-def _find_tool_call(events: list[Event], tool_call_id: str) -> dict[str, Any] | None:
-    """Find a tool call dict by its id in the session's message events.
-
-    Scans assistant messages in reverse order and returns the raw tool_call
-    dict matching ``tool_call_id``, or ``None`` if not found.
-    """
-    for e in reversed(events):
-        if e.kind != "message" or e.data.get("role") != "assistant":
-            continue
-        for tc in e.data.get("tool_calls") or []:
-            if tc.get("id") == tool_call_id:
-                result: dict[str, Any] = tc
-                return result
-    return None
-
-
 async def confirm_tool_allow(
     pool: asyncpg.Pool[Any],
     session_id: str,
@@ -3238,15 +3215,14 @@ async def confirm_tool_deny(
     machinery (#445) — same event shape (``role:"tool"`` with
     ``is_error=True``), so the dedup applies uniformly to the deny path.
     """
-    # Find the tool name from the event log for the error message.
-    events = await read_message_events(pool, session_id, account_id=account_id)
-    tc = _find_tool_call(events, tool_call_id)
-    tool_name = ((tc.get("function") or {}).get("name", "unknown")) if tc else "unknown"
-
+    async with pool.acquire() as conn:
+        tool_name, _ = await queries.lookup_tool_name_by_call_id(
+            conn, session_id, tool_call_id, account_id=account_id
+        )
     content = json.dumps(
         {
             "error": (
-                f"Permission to use {tool_name} has been rejected. "
+                f"Permission to use {tool_name or 'unknown'} has been rejected. "
                 f"Rejection message: {deny_message}"
             )
         },

@@ -120,8 +120,9 @@ _HEARTBEAT_INTERVAL_SECONDS = 15
 # jobs; keep failures around for triage. Consequence (#2541): a successful job
 # leaves NO ``succeeded`` event (the row and its events are deleted), so the
 # throughput dead-man counts completions in-process instead — see
-# :mod:`aios.harness.throughput`. Module-level so the discrimination test runs
-# a real worker with exactly this setting.
+# :mod:`aios.harness.throughput`. And its lock is released by a DELETE, which
+# :mod:`aios.db.procrastinate_extensions` has to announce like an UPDATE.
+# Module-level so tests run a real worker with exactly this setting.
 WORKER_DELETE_JOBS = "successful"
 
 # How long the worker startup loops between boot-admission proof attempts while

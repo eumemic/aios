@@ -25,7 +25,7 @@ from aios.models.sessions import Ok
 from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 from tests.integration.conftest import compose_step_for, seed_agent_env_session
-from tests.support import reminder_rows
+from tests.support import read_message_events, reminder_rows
 
 pytestmark = [pytest.mark.integration, needs_docker]
 
@@ -93,7 +93,7 @@ async def _compose(pool: asyncpg.Pool[Any], session_id: str, *, events: list[Eve
 
 
 async def _log(pool: asyncpg.Pool[Any], session_id: str) -> list[Event]:
-    return await sessions_service.read_message_events(pool, session_id, account_id=_ACCOUNT)
+    return await read_message_events(pool, session_id, account_id=_ACCOUNT)
 
 
 async def _rows(pool: asyncpg.Pool[Any], session_id: str) -> list[Event]:

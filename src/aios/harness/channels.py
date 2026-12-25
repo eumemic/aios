@@ -24,8 +24,8 @@ LEGACY_MONOLOGUE_STAMP = "INTERNAL_MONOLOGUE_NOT_SEEN_BY_USER:"
 
 # Key under a switch_channel tool_result's ``data["metadata"]`` that
 # records the target and outcome — ``{"target": str | None, "success": bool}``.
-# :func:`derive_last_seen` / :func:`derive_unread_counts` anchor the
-# per-channel ``last_seen`` watermark off successful switches.
+# :func:`aios.db.queries.last_seen_on_channel` and :func:`derive_unread_counts`
+# anchor the per-channel ``last_seen`` watermark off successful switches.
 SWITCH_CHANNEL_METADATA_KEY = "switch_channel"
 
 # Top-level key inside the ``_meta`` field sent on JSON-RPC tool-call
@@ -334,48 +334,13 @@ def _switch_marker(e: Event) -> dict[str, Any] | None:
     return marker
 
 
-def derive_last_seen(events: Iterable[Event], channel: str) -> int:
-    """Compute ``last_seen_in_X`` — the max seq where the agent consumed
-    peer content on ``channel``.
-
-    Consumption happens via two signals:
-
-    1. A peer event whose body rendered full-content in the agent's
-       context: ``orig_channel == channel`` AND
-       ``focal_channel_at_arrival == channel``.  (A peer event on
-       ``channel`` arriving while focal is elsewhere renders only as a
-       notification marker — heads-up, not body — so it does not
-       anchor.)
-    2. A successful ``switch_channel(target=channel)`` tool_result
-       marker: the recap quotes recent peer content on ``channel`` so
-       the switch itself counts as consumption.
-
-    Agent emissions (assistant/tool events) don't anchor — they're not
-    peer content.  Failed switches and ``switch_channel(target=None)``
-    don't anchor.  Returns ``0`` when no consumption has happened.
-    """
-    last = 0
-    for e in events:
-        if e.orig_channel == channel and e.focal_channel_at_arrival == channel and e.seq > last:
-            last = e.seq
-        marker = _switch_marker(e)
-        if (
-            marker is not None
-            and marker["success"]
-            and marker["target"] == channel
-            and e.seq > last
-        ):
-            last = e.seq
-    return last
-
-
 def derive_unread_counts(events: Iterable[Event], channels: Iterable[str]) -> dict[str, int]:
     """Compute per-channel unread counts.
 
     ``unread_in_channel = count of events where orig_channel == channel
     AND seq > last_seen_in_channel`` — i.e. peer events on the channel
-    whose body the agent hasn't yet consumed (see :func:`derive_last_seen`
-    for the consumption definition).
+    whose body the agent hasn't yet consumed (see
+    :func:`aios.db.queries.last_seen_on_channel` for what counts as consumed).
 
     Single pass: build every channel's ``last_seen`` watermark and
     collect candidate events in one walk, then count candidates whose

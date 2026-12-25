@@ -18,10 +18,12 @@ turn path tomorrow is covered without anyone registering it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 import asyncpg
@@ -34,18 +36,27 @@ from aios.db.queries import (
 )
 from aios.db.queries.events import (
     _ASST_TURNS_BY_CALL_ID_SQL,
+    _CHANNEL_EVENTS_SQL,
+    _CHANNELS_IN_LOG_SQL,
+    _FIRST_FROM_PEER_SQL,
+    _LAST_READ_IN_FOCUS_SQL,
+    _LAST_SWITCH_TO_CHANNEL_SQL,
     _MODEL_TOKEN_RATIO_FIT_SQL,
     _MODEL_TOKEN_RATIO_SAMPLE_LIMIT,
     UNHARVESTED_MODEL_DISPATCH_PARKS_SQL,
 )
-from aios.db.queries.sessions import _WAKE_PRIORITY_CONTEXT_SQL
+from aios.db.queries.sessions import (
+    _WAKE_PRIORITY_CONTEXT_SQL,
+    list_attachment_paths_for_sessions,
+)
 from aios.harness import runtime
 from aios.harness.invariant_sweep import INVARIANT_CANDIDATES_SQL, sweep_session_invariants
-from aios.harness.loop import _PREEMPT_STARVATION_COUNT_SQL
+from aios.harness.loop import _PREEMPT_STARVATION_COUNT_SQL, _dispatch_confirmed_tools
 from aios.harness.sweep import (
     GHOST_ASST_SQL,
     GHOST_LIFECYCLE_SQL,
     GHOST_RESULT_ROWS_SQL,
+    GHOST_SPAN_START_SQL,
     OPEN_CANDIDATES_ASST_SQL,
     UNREACTED_ROWS_FLOORED_SQL,
     UNREACTED_ROWS_SQL,
@@ -54,7 +65,14 @@ from aios.harness.sweep import (
 )
 from aios.harness.tokens import TOKEN_BASELINE_CURRENT
 from aios.models.agents import ToolSpec
-from aios.services.sessions import get_session_event_stats, list_confirmed_unresolved_tool_calls
+from aios.services.sessions import (
+    find_latest_interrupt_seq,
+    get_session_event_stats,
+    list_confirmed_unresolved_tool_calls,
+)
+from aios.services.wake import read_source_wake_depth
+from aios.tools.registry import registry
+from aios.tools.search_events import MAX_ROWS
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.support import events_rows_examined
@@ -386,11 +404,232 @@ class TestTurnPathReadsAreBounded:
                     kind="lifecycle",
                     data={"event": "tool_confirmed", "tool_call_id": "ask", "result": "allow"},
                 )
-            calls = await list_confirmed_unresolved_tool_calls(
-                pool, long_session, account_id=_ACCOUNT
+            # As the step does it: also asks whether an interrupt came after the approval.
+            calls = await _dispatch_confirmed_tools(
+                pool,
+                long_session,
+                account_id=_ACCOUNT,
+                inflight_tool_registry=runtime.require_inflight_tool_registry(),
             )
         assert [c["id"] for c in calls] == ["ask"]
         assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
+        assert not events_work.over_budget(), _report(events_work)
+
+    async def test_denying_a_call(
+        self, harness: Harness, long_session: str, events_work: EventsWork
+    ) -> None:
+        """The refusal names the tool, which is in the message that asked for it."""
+        harness.script_model([assistant(tool_calls=[tool_call("client_tool", call_id="ask")])])
+        await harness.inject_message(long_session, "ask first")
+        await harness.run_until_idle(long_session)
+        with events_work.record():
+            await harness.confirm_tool(long_session, "ask", result="deny")
+        refusal = (await harness.events(long_session))[-1]
+        assert "Permission to use client_tool has been rejected" in refusal.data["content"]
+        assert events_work.worst and not events_work.over_budget(), _report(events_work)
+
+    async def test_recovering_a_lost_call(
+        self,
+        harness: Harness,
+        long_session: str,
+        events_work: EventsWork,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Telling "it never ran" from "it may have" means looking for the call's
+        start among the spans, and most of a session's history is spans."""
+        running = asyncio.Event()
+
+        async def hang(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            running.set()
+            await asyncio.Event().wait()
+            return {}
+
+        monkeypatch.setitem(
+            registry._tools, "lookup", replace(registry.get("lookup"), handler=hang)
+        )
+        harness.script_model([assistant(tool_calls=[tool_call("lookup", call_id="lost")])])
+        await harness.inject_message(long_session, "look it up")
+        await harness.run_step(long_session)
+        await asyncio.wait_for(running.wait(), timeout=5)
+        await harness.simulate_sigkill(long_session)
+
+        with events_work.record():
+            assert await harness.run_ghost_repair() == [(long_session, "lost")]
+        assert GHOST_SPAN_START_SQL in events_work.worst
+        assert not events_work.over_budget(), _report(events_work)
+
+
+@needs_docker
+class TestLastMessagesFromPeople:
+    """The agent writes the SQL for ``search_events`` itself, so nothing holds the
+    plan in place: the planner has to know what it is dealing with.
+
+    "What did people last say to me" asks for messages, from users, with a
+    sender. Those always come together, and are rare: one event in 280. Taken as
+    unrelated they multiply to almost nothing, and reading the newest few turns
+    into fetching all of them.
+    """
+
+    _NEWEST = 12
+
+    @pytest.fixture
+    async def session_with_people(self, long_session: str) -> str:
+        async with runtime.require_pool().acquire() as conn:
+            named = await conn.fetchval(
+                "WITH named AS (UPDATE events SET sender_name = 'Matt' WHERE id IN ("
+                "  SELECT id FROM (SELECT id, row_number() OVER (ORDER BY seq) AS n FROM events "
+                "                   WHERE session_id = $1 AND role = 'user') u WHERE n % 28 = 0) "
+                "  RETURNING 1) SELECT count(*) FROM named",
+                long_session,
+            )
+            await conn.execute("ANALYZE events")
+        assert named > 10 * self._NEWEST
+        return long_session
+
+    @pytest.mark.parametrize(
+        "who",
+        [
+            "sender_name = 'Matt'",
+            "sender_name IS NOT NULL",
+            "role = 'user' AND sender_name = 'Matt'",
+            "role = 'user' AND sender_name IS NOT NULL",
+        ],
+    )
+    async def test_reads_only_the_newest(self, session_with_people: str, who: str) -> None:
+        query = (
+            "SELECT seq, sender_name, substr(content_text, 1, 300) FROM events_search "
+            f"WHERE {who} ORDER BY seq DESC LIMIT {self._NEWEST}"
+        )
+        async with runtime.require_pool().acquire() as conn, conn.transaction():
+            await conn.execute("SELECT set_config('app.session_id', $1, true)", session_with_people)
+            examined = await _rows_examined(
+                conn, f"SELECT * FROM ({query}) _q LIMIT {MAX_ROWS + 1}", ()
+            )
+        assert max(examined.values()) == self._NEWEST, examined
+
+
+@needs_docker
+class TestRareEvents:
+    """Looked up by session, and usually there is none. Without an index to say so
+    (migration 0201), that answer takes a read of the whole history or the whole
+    table: 18 s before an approved call, 30 s each time a worker started."""
+
+    @pytest.mark.parametrize("there_is_one", [False, True])
+    async def test_finding_it(
+        self, long_session: str, events_work: EventsWork, there_is_one: bool
+    ) -> None:
+        pool = runtime.require_pool()
+        everyone = [long_session, *(f"sess_small_{n}" for n in range(1, 400))]
+        if there_is_one:
+            await self._put_one_at_the_start(pool, long_session)
+        with events_work.record():
+            interrupt = await find_latest_interrupt_seq(pool, long_session, account_id=_ACCOUNT)
+            depth = await read_source_wake_depth(pool, long_session, account_id=_ACCOUNT)
+            async with pool.acquire() as conn:
+                paths = await list_attachment_paths_for_sessions(conn, everyone)
+        assert (interrupt is not None) == there_is_one
+        assert depth == (3 if there_is_one else 0)
+        assert paths.pop(long_session) == (
+            {"/mnt/attachments/signal/a.png"} if there_is_one else set()
+        )
+        assert paths == {session_id: set() for session_id in everyone[1:]}
+        assert len(events_work.worst) == 3
+        assert not events_work.over_budget(), _report(events_work)
+
+    async def _put_one_at_the_start(self, pool: asyncpg.Pool[Any], session_id: str) -> None:
+        for kind, change in (
+            ("lifecycle", "kind = 'interrupt'"),
+            ("span", """data = '{"event": "wake_lineage", "wake_depth": 3}'"""),
+            (
+                "message",
+                "data = jsonb_set(data, '{metadata}', "
+                """'{"attachments": [{"in_sandbox_path": "/mnt/attachments/signal/a.png"}]}')""",
+            ),
+        ):
+            await pool.execute(
+                f"UPDATE events SET {change} WHERE id = ("
+                "  SELECT id FROM events WHERE session_id = $1 AND kind = $2 "
+                "     AND id LIKE 'evt_hist_%' ORDER BY seq LIMIT 1)",
+                session_id,
+                kind,
+            )
+
+
+@needs_docker
+class TestSwitchingChannelsIsBounded:
+    """The recap quotes the last few messages of one channel. Reading the whole log
+    for them took 22 s on the largest session, with every other session on the same
+    worker standing still while it was decoded."""
+
+    _BUSY, _QUIET, _OTHER = "signal/me/busy", "signal/me/quiet", "signal/me/other"
+
+    @pytest.fixture
+    async def session_with_channels(self, long_session: str) -> str:
+        """Nearly all of the history is the agent's own work on one channel, on which
+        somebody writes every 90 messages. The other was last used at the very start."""
+        async with runtime.require_pool().acquire() as conn:
+            await conn.execute(
+                """
+                WITH placed AS (
+                    SELECT id, role, data,
+                           CASE WHEN n <= 30 THEN $2 ELSE $3 END AS channel,
+                           role = 'user' AND (n <= 30 OR n % 90 = 1) AS from_peer
+                      FROM (SELECT id, role, data, row_number() OVER (ORDER BY seq) AS n FROM events
+                             WHERE session_id = $1 AND kind = 'message' AND id LIKE 'evt_hist_%') m
+                )
+                UPDATE events e
+                   SET channel = p.channel,
+                       orig_channel = CASE WHEN p.from_peer THEN p.channel END,
+                       focal_channel_at_arrival = CASE WHEN p.role <> 'tool' THEN p.channel END
+                  FROM placed p WHERE e.id = p.id
+                """,
+                long_session,
+                self._QUIET,
+                self._BUSY,
+            )
+            await conn.execute(
+                "UPDATE sessions SET focal_channel = $2, channels = $3 WHERE id = $1",
+                long_session,
+                self._BUSY,
+                [self._BUSY, self._QUIET],
+            )
+            # Not just ANALYZE: the update left the GIN index a backlog to merge.
+            await conn.execute("VACUUM (ANALYZE) events")
+        return long_session
+
+    async def test_there_and_back(
+        self,
+        harness: Harness,
+        session_with_channels: str,
+        events_work: EventsWork,
+        open_procrastinate_app: None,
+    ) -> None:
+        harness.script_model(
+            [
+                assistant(tool_calls=[tool_call("switch_channel", {"channel_id": c}, call_id=c)])
+                for c in (self._QUIET, self._BUSY, self._OTHER)
+            ]
+            + [assistant("done")]
+        )
+        with events_work.record():
+            await harness.inject_message(session_with_channels, "look around")
+            await harness.run_until_idle(session_with_channels)
+        results = {
+            e.data["tool_call_id"]: e
+            for e in await harness.events(session_with_channels)
+            if e.data.get("name") == "switch_channel" and e.data.get("role") == "tool"
+        }
+        assert "[you called: lookup({})]" in results[self._QUIET].data["content"]
+        assert "[you called: lookup({})]" in results[self._BUSY].data["content"]
+        assert results[self._OTHER].data["is_error"], "that channel has never been used"
+        for sql in (
+            _LAST_SWITCH_TO_CHANNEL_SQL,
+            _LAST_READ_IN_FOCUS_SQL,
+            _FIRST_FROM_PEER_SQL,
+            _CHANNEL_EVENTS_SQL,
+            _CHANNELS_IN_LOG_SQL,
+        ):
+            assert sql in events_work.worst, f"never executed: {sql}"
         assert not events_work.over_budget(), _report(events_work)
 
 

@@ -8,7 +8,6 @@ from typing import Any
 from aios.harness.channels import (
     FOCAL_CHANNEL_META_KEY,
     SWITCH_CHANNEL_METADATA_KEY,
-    derive_last_seen,
     derive_unread_counts,
     focal_channel_path,
 )
@@ -68,92 +67,6 @@ def _switch_result(
             },
         },
     )
-
-
-class TestDeriveLastSeen:
-    def test_no_events_returns_zero(self) -> None:
-        assert derive_last_seen([], "signal/a/chat") == 0
-
-    def test_no_matching_events_returns_zero(self) -> None:
-        events = [_evt(1, orig="signal/a/other", focal_at=None)]
-        assert derive_last_seen(events, "signal/a/chat") == 0
-
-    def test_events_while_focal_are_seen(self) -> None:
-        """Any user event with focal_at_arrival == X proves the agent was
-        focused on X at that seq; therefore all X-origin events up to
-        that seq have been visible in the focal view.
-        """
-        events = [
-            _evt(1, orig="signal/a/x", focal_at="signal/a/x"),
-            _evt(2, orig="signal/a/x", focal_at="signal/a/x"),
-        ]
-        assert derive_last_seen(events, "signal/a/x") == 2
-
-    def test_peripheral_focal_does_not_anchor(self) -> None:
-        """A user event on Y arriving while focal=X does NOT anchor
-        last_seen_in_X — it's not peer content *on* X.  The agent saw
-        something about Y, not new body content on X.
-        """
-        events = [_evt(5, orig="signal/a/y", focal_at="signal/a/x")]
-        assert derive_last_seen(events, "signal/a/x") == 0
-
-    def test_notification_on_target_does_not_anchor(self) -> None:
-        """Peer on X arriving while focal=Y renders as a notification
-        marker (preview only, not full body).  The agent was told
-        something happened on X but hasn't consumed the message, so
-        last_seen_in_X stays put until a subsequent full-render or
-        switch-to-X.
-        """
-        events = [_evt(4, orig="signal/a/x", focal_at="signal/a/y")]
-        assert derive_last_seen(events, "signal/a/x") == 0
-
-    def test_assistant_event_while_focal_does_not_anchor(self) -> None:
-        """Agent mono/tool emissions while focal=X are not peer content;
-        they don't advance last_seen_in_X.  (Kept equivalent to the old
-        output via the switch-to-X anchor that gates any focal=X span.)
-        """
-        events = [
-            _evt(
-                3,
-                role="assistant",
-                orig=None,
-                focal_at="signal/a/x",
-                data={"role": "assistant", "content": "thinking"},
-            )
-        ]
-        assert derive_last_seen(events, "signal/a/x") == 0
-
-    def test_successful_switch_anchors_last_seen(self) -> None:
-        events = [_switch_result(7, target="signal/a/x", success=True)]
-        assert derive_last_seen(events, "signal/a/x") == 7
-
-    def test_failed_switch_not_anchor(self) -> None:
-        events = [_switch_result(7, target="signal/a/x", success=False)]
-        assert derive_last_seen(events, "signal/a/x") == 0
-
-    def test_switch_to_other_channel_not_anchor(self) -> None:
-        events = [_switch_result(7, target="signal/a/other", success=True)]
-        assert derive_last_seen(events, "signal/a/x") == 0
-
-    def test_switch_to_none_does_not_anchor_any(self) -> None:
-        events = [_switch_result(7, target=None, success=True)]
-        assert derive_last_seen(events, "signal/a/x") == 0
-
-    def test_max_of_focal_and_switch_anchors(self) -> None:
-        events = [
-            _evt(3, orig="signal/a/x", focal_at="signal/a/x"),
-            _switch_result(5, target="signal/a/x", success=True),
-            _evt(6, orig="signal/a/y", focal_at="signal/a/y"),
-        ]
-        # Latest anchor for X is the switch at seq 5.
-        assert derive_last_seen(events, "signal/a/x") == 5
-
-    def test_legacy_null_events_ignored(self) -> None:
-        events = [
-            _evt(1, orig=None, focal_at=None),  # pre-migration legacy
-            _evt(2, orig="signal/a/x", focal_at="signal/a/x"),
-        ]
-        assert derive_last_seen(events, "signal/a/x") == 2
 
 
 class TestDeriveUnreadCounts:
