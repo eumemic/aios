@@ -135,18 +135,18 @@ async def stage_inbound_attachments(
             # our downsampled sibling — e.g. ``photo.jpg`` (oversize,
             # triggers inline) + ``photo.jpg.inline.jpg`` (small,
             # uploaded by the same user) would otherwise have the
-            # second hit ``target.exists()`` (the first's inline) and
+            # second find an existing ``target`` (the first's inline) and
             # silently inherit its bytes via the replay branch.
             if attachment.content_type.startswith("image/"):
                 for ext in _INLINE_EXTS:
                     target_names_seen.add(f"{target_name}.inline.{ext}")
             target = connector_dir / target_name
 
-            if target.exists():
+            existing_size = _take_existing(target)
+            if existing_size is not None:
                 # Replay: target already populated, but we still need
-                # its size for the record. ``stat`` is cheap and avoids
-                # re-reading the stream.
-                size = target.stat().st_size
+                # its size for the record.
+                size = existing_size
             else:
                 # Register the destination AFTER ``_stream_to_disk``
                 # successfully renames our ``.part`` into place. If we
@@ -191,6 +191,21 @@ async def stage_inbound_attachments(
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
         raise
+
+
+def _take_existing(path: Path) -> int | None:
+    """The size of a file that an earlier delivery left at ``path``, or ``None``.
+
+    Using such a file makes it young again. The orphan sweep deletes old files that
+    no event refers to, and until this delivery commits its event this is one. The
+    look at the file has to come last: the sweep may have judged it by its old age
+    while its age was being renewed, and then it is gone now.
+    """
+    try:
+        os.utime(path)
+        return path.stat().st_size
+    except FileNotFoundError:
+        return None
 
 
 async def _maybe_stage_inline(
@@ -243,7 +258,7 @@ async def _maybe_stage_inline(
     # bad bytes.
     for ext in _INLINE_EXTS:
         candidate = original_path.with_name(f"{original_path.name}.inline.{ext}")
-        if candidate.exists():
+        if _take_existing(candidate) is not None:
             try:
                 return await asyncio.to_thread(
                     _inline_record_from_existing,
@@ -370,7 +385,7 @@ async def _stream_to_disk(stream: UploadStream, target: Path) -> int:
         # Only unlink ``temp_path`` — never ``target``. The ``target`` slot may
         # have been atomically renamed into by a concurrent call
         # (webhook retry with same event_id) that won the race past our
-        # ``target.exists()`` check; unlinking it would delete the winner's
+        # check for an existing ``target``; unlinking it would delete the winner's
         # bytes the renderer later expects via the ``staged_records``
         # ``in_sandbox_path``. Cleanup of ``target`` for the failure path
         # in which THIS call owned it (rename succeeded, caller
