@@ -45,10 +45,13 @@ from aios.db.queries.events import (
     _MODEL_TOKEN_RATIO_SAMPLE_LIMIT,
     UNHARVESTED_MODEL_DISPATCH_PARKS_SQL,
 )
-from aios.db.queries.sessions import _WAKE_PRIORITY_CONTEXT_SQL
+from aios.db.queries.sessions import (
+    _WAKE_PRIORITY_CONTEXT_SQL,
+    list_attachment_paths_for_sessions,
+)
 from aios.harness import runtime
 from aios.harness.invariant_sweep import INVARIANT_CANDIDATES_SQL, sweep_session_invariants
-from aios.harness.loop import _PREEMPT_STARVATION_COUNT_SQL
+from aios.harness.loop import _PREEMPT_STARVATION_COUNT_SQL, _dispatch_confirmed_tools
 from aios.harness.sweep import (
     GHOST_ASST_SQL,
     GHOST_LIFECYCLE_SQL,
@@ -62,7 +65,12 @@ from aios.harness.sweep import (
 )
 from aios.harness.tokens import TOKEN_BASELINE_CURRENT
 from aios.models.agents import ToolSpec
-from aios.services.sessions import get_session_event_stats, list_confirmed_unresolved_tool_calls
+from aios.services.sessions import (
+    find_latest_interrupt_seq,
+    get_session_event_stats,
+    list_confirmed_unresolved_tool_calls,
+)
+from aios.services.wake import read_source_wake_depth
 from aios.tools.registry import registry
 from aios.tools.search_events import MAX_ROWS
 from tests.conftest import needs_docker
@@ -396,8 +404,12 @@ class TestTurnPathReadsAreBounded:
                     kind="lifecycle",
                     data={"event": "tool_confirmed", "tool_call_id": "ask", "result": "allow"},
                 )
-            calls = await list_confirmed_unresolved_tool_calls(
-                pool, long_session, account_id=_ACCOUNT
+            # As the step does it: also asks whether an interrupt came after the approval.
+            calls = await _dispatch_confirmed_tools(
+                pool,
+                long_session,
+                account_id=_ACCOUNT,
+                inflight_tool_registry=runtime.require_inflight_tool_registry(),
             )
         assert [c["id"] for c in calls] == ["ask"]
         assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
@@ -494,6 +506,53 @@ class TestLastMessagesFromPeople:
                 conn, f"SELECT * FROM ({query}) _q LIMIT {MAX_ROWS + 1}", ()
             )
         assert max(examined.values()) == self._NEWEST, examined
+
+
+@needs_docker
+class TestRareEvents:
+    """Looked up by session, and usually there is none. Without an index to say so
+    (migration 0201), that answer takes a read of the whole history or the whole
+    table: 18 s before an approved call, 30 s each time a worker started."""
+
+    @pytest.mark.parametrize("there_is_one", [False, True])
+    async def test_finding_it(
+        self, long_session: str, events_work: EventsWork, there_is_one: bool
+    ) -> None:
+        pool = runtime.require_pool()
+        everyone = [long_session, *(f"sess_small_{n}" for n in range(1, 400))]
+        if there_is_one:
+            await self._put_one_at_the_start(pool, long_session)
+        with events_work.record():
+            interrupt = await find_latest_interrupt_seq(pool, long_session, account_id=_ACCOUNT)
+            depth = await read_source_wake_depth(pool, long_session, account_id=_ACCOUNT)
+            async with pool.acquire() as conn:
+                paths = await list_attachment_paths_for_sessions(conn, everyone)
+        assert (interrupt is not None) == there_is_one
+        assert depth == (3 if there_is_one else 0)
+        assert paths.pop(long_session) == (
+            {"/mnt/attachments/signal/a.png"} if there_is_one else set()
+        )
+        assert paths == {session_id: set() for session_id in everyone[1:]}
+        assert len(events_work.worst) == 3
+        assert not events_work.over_budget(), _report(events_work)
+
+    async def _put_one_at_the_start(self, pool: asyncpg.Pool[Any], session_id: str) -> None:
+        for kind, change in (
+            ("lifecycle", "kind = 'interrupt'"),
+            ("span", """data = '{"event": "wake_lineage", "wake_depth": 3}'"""),
+            (
+                "message",
+                "data = jsonb_set(data, '{metadata}', "
+                """'{"attachments": [{"in_sandbox_path": "/mnt/attachments/signal/a.png"}]}')""",
+            ),
+        ):
+            await pool.execute(
+                f"UPDATE events SET {change} WHERE id = ("
+                "  SELECT id FROM events WHERE session_id = $1 AND kind = $2 "
+                "     AND id LIKE 'evt_hist_%' ORDER BY seq LIMIT 1)",
+                session_id,
+                kind,
+            )
 
 
 @needs_docker
