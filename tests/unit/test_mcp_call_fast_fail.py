@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 from unittest.mock import MagicMock
@@ -57,19 +58,72 @@ async def test_times_out_without_a_signal() -> None:
         await _call_tool_fast(sess, "t", {}, None, HttpErrorSink(), 0.2)  # type: ignore[arg-type]
 
 
-async def test_error_hook_records_4xx_only() -> None:
+async def test_error_hook_records_what_answers_a_call() -> None:
     sink = HttpErrorSink()
     hook = _make_error_hook(sink)
+    call = httpx.Request("POST", "https://m.example/")
+    stream = httpx.Request("GET", "https://m.example/")
+    resumed = httpx.Request("GET", "https://m.example/", headers={"Last-Event-ID": "7"})
 
-    import httpx
+    await hook(httpx.Response(200, text="ok", request=call))
+    await hook(httpx.Response(405, request=stream))
+    assert not sink.event.is_set()
 
-    await hook(httpx.Response(200, text="ok"))
-    assert not sink.event.is_set()  # success responses are ignored
-
-    await hook(httpx.Response(403, text='{"error":"nope"}'))
+    await hook(httpx.Response(403, text='{"error":"nope"}', request=call))
     assert sink.event.is_set()
     assert sink.status == 403
     assert "nope" in sink.body
+
+    sink.reset()
+    await hook(httpx.Response(404, request=resumed))  # a call's own stream, picked up again
+    assert sink.status == 404
+
+
+async def test_a_server_without_a_stream_does_not_fail_the_call_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real SDK against a server that refuses the optional GET stream while the first
+    call is running."""
+    from aios.harness import runtime
+    from aios.mcp import pool as mcp_pool
+    from aios.mcp.client import call_mcp_tool
+
+    calling, refused = asyncio.Event(), asyncio.Event()
+
+    async def server(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            await calling.wait()
+            refused.set()
+        if request.method != "POST":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        if message["method"] == "tools/call":
+            calling.set()
+            await refused.wait()
+            await asyncio.sleep(0.05)  # the refusal reaches the client first
+        result = {
+            "initialize": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "s", "version": "1"},
+            },
+            "tools/list": {"tools": [{"name": "do_thing", "inputSchema": {"type": "object"}}]},
+            "tools/call": {"content": [{"type": "text", "text": "done"}], "isError": False},
+        }[message["method"]]
+        body = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        return httpx.Response(200, json=body, headers={"mcp-session-id": "x"})
+
+    monkeypatch.setattr(mcp_pool, "PinnedTransport", lambda **_kw: httpx.MockTransport(server))
+    pool = mcp_pool.McpSessionPool()
+    monkeypatch.setattr(runtime, "mcp_session_pool", pool)
+    try:
+        result = await call_mcp_tool("https://m.example/", "v", {}, "do_thing", {})
+    finally:
+        await pool.close_all()
+    assert refused.is_set()
+    assert result == {"content": "done"}
 
 
 # ── #1698 (c): a group-shaped failure at call-time → typed error dict, no raise

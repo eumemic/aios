@@ -175,6 +175,13 @@ def _make_error_hook(sink: HttpErrorSink) -> Callable[[httpx.Response], Awaitabl
     async def _hook(response: httpx.Response) -> None:
         if response.status_code < 400 or sink.event.is_set():
             return
+        request = response.request
+        if request.method == "GET" and "last-event-id" not in request.headers:
+            # The optional server-to-client stream. The SDK asks for it once a session is
+            # open and again a second later, beside whatever call is running, and a server
+            # without one must answer 405. That says nothing about the call, which this
+            # would abort and report as failed even when the server carried it out.
+            return
         try:
             await response.aread()
             body = response.text[:800]
