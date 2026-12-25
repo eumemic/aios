@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from aios.harness.step_context import StepContext
 
 
+# Before xdist's own hook, which reads the marks.
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Under ``--dist=loadgroup``, keep the tests of a file on one worker, which then
     prepares its database once. The eval gate's tests have nothing to share, and together

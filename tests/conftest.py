@@ -275,12 +275,13 @@ _INSERT_ROOT_ACCOUNT = """
 
 
 # Leaves every table of ``public`` empty, as one ``TRUNCATE`` of them all would, but
-# touches only those that hold rows. Truncating 60 mostly empty tables with 200 indexes
+# touches only those that were used. Truncating 60 mostly unused tables with 200 indexes
 # took longer than most tests.
 #
 # A table that others refer to can only be truncated together with them, which would be
-# nearly all, so it is emptied with ``DELETE``. That leaves its files as large as they
-# were, and the planner looks at those: a table that grew is truncated after all.
+# most of them, so it is emptied with ``DELETE``. But the planner looks at how large a
+# table's files are and at what it was last told about them, and tests check its plans:
+# a table that has grown, or was analyzed, is truncated after all.
 #
 # ``alembic_version`` is schema-version *metadata*, not test data: without its row the
 # DB reads as "unmigrated", which the boot-admission gate correctly refuses
@@ -297,17 +298,19 @@ DECLARE
     referred_to regclass[] := ARRAY(
         SELECT DISTINCT confrelid FROM pg_constraint WHERE contype = 'f');
     one regclass;
-    used boolean;
+    size bigint;
+    rows_known real;
 BEGIN
     -- Wait for whatever the last test left running, as TRUNCATE does.
     EXECUTE 'LOCK TABLE ' || array_to_string(tables, ', ') || ' IN ACCESS EXCLUSIVE MODE';
     -- No foreign key checks and no triggers for the DELETEs.
     PERFORM set_config('session_replication_role', 'replica', true);
     FOREACH one IN ARRAY tables LOOP
-        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', one) INTO used;
-        IF NOT used THEN
-            CONTINUE;
-        ELSIF one = ANY (referred_to) AND pg_relation_size(one) < 200000 THEN
+        SELECT pg_relation_size(oid), reltuples INTO size, rows_known
+          FROM pg_class WHERE oid = one;
+        IF size = 0 AND rows_known = -1 THEN
+            CONTINUE;  -- as a TRUNCATE leaves it
+        ELSIF one = ANY (referred_to) AND size <= 2 * 8192 AND rows_known = -1 THEN
             EXECUTE format('DELETE FROM %s', one);
         ELSE
             EXECUTE format('TRUNCATE %s CASCADE', one);
