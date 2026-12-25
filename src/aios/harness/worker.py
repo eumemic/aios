@@ -159,20 +159,16 @@ class StartupRecoveryResult:
 
 
 async def sweep_orphan_attachments_best_effort(pool: asyncpg.Pool[Any]) -> int | None:
-    """Startup orphan-attachment sweep that can never stop the worker booting.
+    """The orphan-attachment sweep of a worker start. **This never raises.**
 
-    Extracted from :func:`worker_main` for the same reason as
-    :func:`run_startup_recovery` — so the contract is unit-testable without
-    booting a full worker process. The contract here is one line: **this
-    never raises.**
-
-    It used to. The sweep runs before the maintenance-loop tasks are created,
-    so any failure killed the process, which meant the worker could not start
-    while Postgres was busy — exactly when its maintenance loops (journal
-    prune, sandbox GC, host-dir reapers) are most needed. Observed 2026-08-28:
-    a journal drain loaded the database enough that
-    ``list_attachment_paths_for_sessions`` hit the statement timeout, and the
-    worker crash-looped three times before happening to catch a quiet moment.
+    It used to, and it ran before anything else, so any failure killed the
+    process, which meant the worker could not start while Postgres was busy —
+    exactly when its maintenance loops (journal prune, sandbox GC, host-dir
+    reapers) are most needed. Observed 2026-08-28: a journal drain loaded the
+    database enough that ``list_attachment_paths_for_sessions`` hit the statement
+    timeout, and the worker crash-looped three times before happening to catch a
+    quiet moment. When it no longer failed, every session still waited for it,
+    30 s of a start. It is now the first thing :func:`_host_dir_reaper_loop` does.
 
     The asymmetry justifies failing open: a skipped sweep only defers orphan
     reclamation to the next successful boot (disk hygiene, bounded by
@@ -546,17 +542,6 @@ async def worker_main() -> None:
 
         await procrastinate_app.open_async()
         procrastinate_opened = True
-
-        # Sweep orphan attachments at startup before any inbound POST can
-        # land.  An attachment-staging write that's in-flight elsewhere
-        # is invisible to the events table until its dedup transaction
-        # commits, so commit-happens-before-sweep ordering is governed
-        # by Postgres snapshot isolation rather than wall-clock.
-        #
-        # Never fatal — see :func:`sweep_orphan_attachments_best_effort`.
-        deleted_attachments = await sweep_orphan_attachments_best_effort(pool)
-        if deleted_attachments:
-            log.info("worker.reaped_orphan_attachments", count=deleted_attachments)
 
         log.info(
             "worker.startup",
@@ -991,8 +976,13 @@ async def _host_dir_reaper_loop(pool: asyncpg.Pool[Any]) -> None:
     the reaper for the worker's lifetime, and the first sweep runs at boot to
     reclaim the predecessor's idle scratch immediately. ``sweep_host_dirs``
     itself honours the ``host_dir_reaper_enabled`` kill-switch.
+
+    Attachments no event refers to are swept once, before the loop.
     """
     log = get_logger("aios.worker.host_dir_reaper")
+    deleted_attachments = await sweep_orphan_attachments_best_effort(pool)
+    if deleted_attachments:
+        log.info("worker.reaped_orphan_attachments", count=deleted_attachments)
     interval = get_settings().host_dir_reaper_interval_seconds
     first = True
     while True:

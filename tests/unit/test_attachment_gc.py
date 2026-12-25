@@ -19,6 +19,7 @@ created files entirely.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -296,3 +297,18 @@ async def test_sweep_reaps_orphaned_spill_file_with_no_reference(
 
     assert not spill.exists()
     assert deleted == 1
+
+
+async def test_the_walk_leaves_the_event_loop_free(
+    attachments_root: Path, fake_pool: MagicMock
+) -> None:
+    """Thousands of directories, read from disk after a restart, take seconds."""
+    threads: list[threading.Thread] = []
+
+    def walk(_root: Path, _staged_before: float) -> dict[str, dict[str, Path]]:
+        threads.append(threading.current_thread())
+        return {}
+
+    with patch("aios.harness.attachment_gc._staged_files", walk):
+        assert await sweep_orphan_attachments(fake_pool) == 0
+    assert threads and threads[0] is not threading.current_thread()
