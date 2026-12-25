@@ -4956,7 +4956,11 @@ def _capturing_client(captured: dict[str, Any]) -> type:
             captured["method"] = method
             captured["url"] = url
             captured["headers"] = kwargs.get("headers", {})
-            yield httpx.Response(200, json={"ok": True})
+            yield httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                stream=httpx.ByteStream(b'{"ok":true}'),
+            )
 
     return _Client
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
+import tracemalloc
 from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
 from typing import Any, cast
@@ -239,13 +241,18 @@ class TestClassifyToolCallArguments:
 # ── _read_body ────────────────────────────────────────────────────────────
 
 
+def _unread(response: httpx.Response) -> httpx.Response:
+    """``response`` as it comes from a network: with its body still to be read."""
+    return httpx.Response(
+        response.status_code,
+        headers=response.headers,
+        stream=httpx.ByteStream(response.content),
+    )
+
+
 class TestReadBody:
     def _response(self, content_type: str, body: bytes) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"content-type": content_type},
-            content=body,
-        )
+        return _unread(httpx.Response(200, headers={"content-type": content_type}, content=body))
 
     async def test_text_passthrough(self) -> None:
         r = self._response("text/plain", b"hello")
@@ -326,6 +333,40 @@ class TestReadBody:
         )
         assert not read
 
+    def _packed(self, packing: str, body: bytes) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain", "content-encoding": packing},
+            stream=httpx.ByteStream(body),
+        )
+
+    async def test_unpacks_gzip(self) -> None:
+        text = "Grüße, " * 50_000
+        assert await _read_body(self._packed("gzip", gzip.compress(text.encode()))) == (text, False)
+        # What a server says about the body it leaves out, as after a HEAD request.
+        assert await _read_body(self._packed("gzip", b"")) == ("", False)
+
+    async def test_a_small_body_cannot_fill_the_memory(self) -> None:
+        packed = gzip.compress(bytes(200_000_000))
+        assert len(packed) < 200_000
+        tracemalloc.start()
+        try:
+            text, truncated = await _read_body(self._packed("gzip", packed))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert (len(text), truncated) == (1_000_000, True)
+        assert peak < 10_000_000
+
+    async def test_says_when_it_cannot_unpack(self) -> None:
+        for packing in ("br", "gzip, gzip"):
+            assert await _read_body(self._packed(packing, b"packed")) == (
+                f"<content with encoding {packing!r}, unknown number of bytes — refused>",
+                False,
+            )
+        with pytest.raises(httpx.DecodingError):
+            await _read_body(self._packed("gzip", b"not packed at all"))
+
 
 # ── http_request_handler ────────────────────────────────────────────────────
 
@@ -400,7 +441,7 @@ def _make_stub_client(
                 capture["init_kwargs"] = kw
             if response is not None:
                 self._inner: httpx.AsyncClient | None = _REAL_ASYNC_CLIENT(
-                    transport=httpx.MockTransport(lambda _req: response)
+                    transport=httpx.MockTransport(lambda _req: _unread(response))
                 )
             else:
                 self._inner = None
@@ -468,6 +509,8 @@ class TestHttpRequestHandler:
                 {"server_ref": "hue", "path": "/lights/1", "method": "GET"},
             )
         assert isinstance(captured["init_kwargs"]["transport"], PinnedTransport)
+        # Asks only for what ``_read_body`` can unpack.
+        assert captured["init_kwargs"]["headers"] == {"Accept-Encoding": "gzip"}
 
     async def test_plaintext_http_with_credential_is_refused(self, _stub_runtime: Any) -> None:
         """SECURITY-02: a vault credential must not travel cleartext. A server

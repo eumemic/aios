@@ -20,8 +20,10 @@ path the raise is translated back to a value-shaped ``{"error": ...}`` dict at t
 
 from __future__ import annotations
 
+import codecs
 import os
-from collections.abc import Awaitable, Callable
+import zlib
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -72,6 +74,9 @@ def _max_response_chars() -> int:
 
 _TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
 _ALLOWED_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH")
+
+# A compressed body is unpacked in pieces of at most this size.
+_UNPACKED_PIECE_BYTES = 64 * 1024
 
 # Headers the worker manages on the agent's behalf. Agent-supplied values
 # under any casing are stripped before dispatch so the route allowlist's
@@ -279,13 +284,14 @@ async def _read_body(response: httpx.Response) -> tuple[str, bool]:
     """Read the response body as text and report whether it was truncated.
 
     Reading stops at the char cap: a server decides how much it sends, and a body kept
-    whole could be larger than the worker's memory. A binary body is not read at all.
+    whole could be larger than the worker's memory. A body that is binary, or packed in
+    a way that wasn't asked for, is not read at all.
 
     Returns ``(body, truncated)``. ``truncated`` is ``True`` only when a textish
     body exceeded the char cap and was cut — so the caller can surface a
     ``"truncated": True`` flag and NEVER hand back a body that silently lost its
     tail (aios#1294: a 100 KB cut mid-JSON broke the triage scan). A refused
-    binary body is never "truncated" in this sense — the marker IS the full,
+    body is never "truncated" in this sense — the marker IS the full,
     honest value — so it reports ``False``.
     """
     content_type = response.headers.get("content-type", "")
@@ -296,17 +302,49 @@ async def _read_body(response: httpx.Response) -> tuple[str, bool]:
         or "javascript" in content_type
         or content_type == ""
     )
-    if is_textish:
-        cap = _max_response_chars()
-        kept, size = [], 0
-        async for chunk in response.aiter_text():
-            kept.append(chunk)
-            size += len(chunk)
-            if size > cap:
-                return "".join(kept)[:cap], True
-        return "".join(kept), False
     length = response.headers.get("content-length", "unknown number of")
-    return f"<binary content of type {content_type or 'unknown'}, {length} bytes — refused>", False
+    if not is_textish:
+        return (
+            f"<binary content of type {content_type or 'unknown'}, {length} bytes — refused>",
+            False,
+        )
+    packing = response.headers.get("content-encoding", "").strip().lower()
+    if packing in ("", "identity"):
+        pieces = response.aiter_raw()
+    elif packing in ("gzip", "x-gzip"):
+        pieces = _unpacked(response.aiter_raw())
+    else:
+        return f"<content with encoding {packing!r}, {length} bytes — refused>", False
+
+    cap = _max_response_chars()
+    decoder = codecs.getincrementaldecoder(response.encoding or "utf-8")(errors="replace")
+    kept, size = [], 0
+    async for piece in pieces:
+        text = decoder.decode(piece)
+        kept.append(text)
+        size += len(text)
+        if size > cap:
+            return "".join(kept)[:cap], True
+    kept.append(decoder.decode(b"", final=True))
+    return "".join(kept), False
+
+
+async def _unpacked(packed: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """The contents of a gzip stream in small pieces.
+
+    ``httpx`` unpacks each chunk it receives in one go, and 64 KB can hold 64 MB.
+    """
+    unpacker = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)  # 16: expect a gzip header
+    try:
+        async for data in packed:
+            while data and not unpacker.eof:
+                yield unpacker.decompress(data, _UNPACKED_PIECE_BYTES)
+                data = unpacker.unconsumed_tail
+            if unpacker.eof:
+                return
+        yield unpacker.flush()
+    except zlib.error as exc:
+        raise httpx.DecodingError(str(exc)) from exc
 
 
 async def _do_http_request(
@@ -413,7 +451,11 @@ async def _do_http_request(
         # redirect hop included), closing the DNS-rebinding TOCTOU a hostname-level
         # pre-flight can't. A blocked host surfaces as httpx.ConnectError → the
         # HTTPError arm below → ToolBail.
-        async with httpx.AsyncClient(timeout=_TIMEOUT, transport=PinnedTransport()) as client:
+        async with httpx.AsyncClient(
+            timeout=_TIMEOUT,
+            transport=PinnedTransport(),
+            headers={"Accept-Encoding": "gzip"},  # all that _read_body can unpack
+        ) as client:
             kwargs: dict[str, Any] = {"headers": request_headers}
             if body:
                 kwargs["content"] = body
