@@ -480,6 +480,7 @@ _DB_HELPER_SYMBOLS = frozenset(
         "_open_invoke_workflow_capability",
         "_quiescence_owed_surfacing",
         "_record_timer_audit",
+        "_refuse_if_too_long",
         "_rekey_column",
         "_resolve_agent_call",
         "_session_owned",

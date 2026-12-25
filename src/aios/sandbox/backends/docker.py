@@ -80,9 +80,10 @@ log = get_logger("aios.sandbox.backends.docker")
 _CONTAINER_TIMEOUT_KILL_AFTER_S = 5
 _HOST_BACKSTOP_MARGIN_S = 5
 # GNU ``timeout -s KILL`` exits 137 (128+9) when it force-kills the workload
-# on timeout — verified in the sandbox image and locally. We map exactly this
-# code to ``timed_out``: our call never yields the 124 (TERM-path) code
-# from a timeout, and a command that exits 124 on its own is not a timeout.
+# on timeout — verified in the sandbox image and locally. Our call never yields
+# the 124 (TERM-path) code from a timeout, and a command that exits 124 on its
+# own is not a timeout. Nor is every 137: a command killed by anything else, most
+# often by the kernel at the sandbox's memory limit, exits with the same code.
 _CONTAINER_TIMEOUT_EXIT_CODE = 137
 
 # Metadata enumeration must remain recoverable even when the managed population
@@ -777,14 +778,18 @@ class DockerBackend:
         host_timeout_s = float(
             timeout_seconds + _CONTAINER_TIMEOUT_KILL_AFTER_S + _HOST_BACKSTOP_MARGIN_S
         )
+        started = monotonic()
         rc, stdout_bytes, stderr_bytes, timed_out = await run_subprocess_with_timeout(
             argv, timeout_s=host_timeout_s
         )
         # When the in-container ``timeout`` fires it returns 137 well before the
         # host backstop, so the host-derived ``timed_out`` is False on a real
         # timeout. Map the timeout exit code so we stop telling the model the
-        # command finished when it was actually killed (#844).
-        timed_out = timed_out or rc == _CONTAINER_TIMEOUT_EXIT_CODE
+        # command finished when it was actually killed (#844). A kill at the
+        # deadline takes at least the deadline; an earlier one is something else.
+        timed_out = timed_out or (
+            rc == _CONTAINER_TIMEOUT_EXIT_CODE and monotonic() - started >= timeout_seconds
+        )
         stdout_str, out_truncated = _decode_and_truncate(stdout_bytes, max_output_bytes)
         stderr_str, err_truncated = _decode_and_truncate(stderr_bytes, max_output_bytes)
         return CommandResult(
