@@ -27,8 +27,9 @@ import math
 import platform
 import shutil
 import tempfile
+from collections.abc import Iterable
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic
 
 from aios.config import get_settings
@@ -88,15 +89,14 @@ _CONTAINER_TIMEOUT_EXIT_CODE = 137
 # is large enough that one inspect would exceed the CLI deadline.
 _MANAGED_INSPECT_BATCH_SIZE = 100
 
-# Chain-depth backstop for the snapshot verb. The overlay2 graphdriver
-# hard-fails ``docker commit`` at ~125 stacked layers; the production
-# **containerd image store** has no such wall (a chain committed and ran
-# cleanly through 250 layers in the verification battery). So flatten is
-# driven primarily by the per-session unique-bytes budget (§5.6); this
-# depth ceiling is only a *soft* performance guard, kept generously below
-# the kernel overlayfs lower-layer max so a budget-less session can't grow
-# an unbounded chain. NOT a hard-wall dodge on the prod store.
-_FLATTEN_DEPTH_CEILING = 200
+# Chain-depth backstop for the snapshot verb. The kernel takes a mount's options in
+# one 4096-byte page, and an image too deep to fit can never be started again: its
+# session loses its sandbox for good. On a production daemon that happened at 182
+# layers. There each committed layer adds two lower directories, about 22 bytes with
+# seven-digit snapshot ids, and the ids only grow. (The overlay2 graphdriver fails
+# ``docker commit`` earlier, at about 125.) Flattening is driven first by the
+# per-session unique-bytes budget (§5.6); this holds when that never triggers.
+_FLATTEN_DEPTH_CEILING = 100
 
 # Dead-history trigger (#2349). Overlay keeps every superseded byte alive in the
 # interior layers, so a commit-per-idle-exit chain costs Σ(layer sizes) on disk
@@ -118,7 +118,7 @@ _CHAIN_DEAD_HISTORY_RATIO = 2.0
 # the parent's whole chain exceeds this multiple of the per-session budget: no
 # shared base plausibly accounts for that much (server-b bases are a few GB of
 # chain against a 4 GiB default budget), and the depth ceiling alone bounds
-# only the layer count — a 500 GB chain at depth 150 would otherwise commit.
+# only the layer count — a 500 GB chain at depth 50 would otherwise commit.
 _UNKNOWN_BASE_BUDGET_MULTIPLE = 4
 
 # Chain costs are keyed by image id, which is content-addressed and therefore
@@ -133,25 +133,57 @@ def writable_layer_delta(size_rw: int, baseline_bytes: int) -> int:
 
     Negative deltas (SizeRw shrank — rare) clamp to 0 so they still short-circuit
     as empty rather than commit a "negative write". SizeRw-only identity is not
-    enough under runsc: create-time SizeRw can overshoot the stopped corpse
+    enough: under runsc create-time SizeRw can overshoot the stopped corpse
     (gVisor self-overlay filestore, ``type=image`` operator mount), so a 64 KiB
-    tenant write still looks empty. :func:`writable_layer_diff_paths` is the veto.
+    tenant write still looks empty, and a deletion adds no bytes under any
+    runtime. The paths in ``docker diff`` are the veto.
     """
     return max(0, size_rw - baseline_bytes)
 
 
-def writable_layer_diff_paths(diff_output: str) -> frozenset[str]:
-    """Parse ``docker diff`` into the set of changed paths.
+# Files the engine puts in every container.
+_ENGINE_FILES = (
+    "/.dockerenv",
+    "/dev/console",
+    "/etc/hostname",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/sbin/docker-init",
+)
+# Debian's directory links. A path named through one is made, and shown by ``docker
+# diff``, where the link points.
+_LINKED_DIRS = {"/sbin": "/usr/sbin", "/var/run": "/run"}
 
-    Each line is ``<status><space><path>`` with status ``A``/``C``/``D``. Anything
-    else is ignored (banner, blank). Used as the create-time identity stamp so a
-    SizeRw-baseline overshoot cannot skip a layer that grew new files.
+
+def tenant_changes(diff_output: str, mount_points: Iterable[str]) -> set[str]:
+    """The paths in ``docker diff`` output that the engine did not make itself.
+
+    Starting a container makes the engine's own files and any mount point the image
+    lacks, which also touches the directories above them. Those are the only changes
+    it accounts for: a directory that changed with nothing made beneath it was
+    changed by the tenant.
     """
-    paths: set[str] = set()
-    for line in diff_output.splitlines():
-        if len(line) >= 3 and line[0] in "ACD" and line[1] == " ":
-            paths.add(line[2:])
-    return frozenset(paths)
+    # ``<status> <path>``, with status A, C or D. Anything else is a banner or blank.
+    changed = {
+        line[2:]: line[0]
+        for line in diff_output.splitlines()
+        if len(line) >= 3 and line[0] in "ACD" and line[1] == " "
+    }
+    targets = set()
+    for target in (*_ENGINE_FILES, *mount_points):
+        for link, directory in _LINKED_DIRS.items():
+            if target.startswith(f"{link}/"):
+                target = directory + target.removeprefix(link)
+        targets.add(PurePosixPath(target))
+    above = {parent for target in targets for parent in target.parents}
+    made = {
+        path
+        for path, status in changed.items()
+        if (PurePosixPath(path) in targets and status != "D")
+        or (PurePosixPath(path) in above and status == "A")
+    }
+    touched = {str(parent) for path in made for parent in PurePosixPath(path).parents}
+    return changed.keys() - made - touched
 
 
 # A runsc sandbox's netfilter lives in its Sentry, not in the Linux network
@@ -457,7 +489,6 @@ class DockerBackend:
     def __init__(self) -> None:
         self._snapshot_timeout_attempts: dict[str, int] = {}
         self._snapshot_baselines: dict[str, int] = {}
-        self._snapshot_diff_baselines: dict[str, frozenset[str]] = {}
         # image id → (Σ layer bytes, bottom layer's bytes). Keyed by the
         # content-addressed id, so an entry can never describe a different
         # image than the one measured.
@@ -688,9 +719,6 @@ class DockerBackend:
         baseline = await self._stamp_snapshot_baseline(container_id)
         if baseline is not None:
             self._snapshot_baselines[container_id] = baseline
-        diff_paths = await self._inspect_container_diff_paths(container_id)
-        if diff_paths is not None:
-            self._snapshot_diff_baselines[container_id] = diff_paths
 
         return SandboxHandle(
             owner_id=spec.session_id,
@@ -763,7 +791,6 @@ class DockerBackend:
     async def destroy(self, handle: SandboxHandle) -> None:
         """``docker rm --force`` the container. No-op if already gone."""
         self._snapshot_baselines.pop(handle.sandbox_id, None)
-        self._snapshot_diff_baselines.pop(handle.sandbox_id, None)
         argv = ["docker", "rm", "--force", handle.sandbox_id]
         try:
             rc, _, stderr_bytes = await run_docker_cli(argv)
@@ -863,7 +890,6 @@ class DockerBackend:
     async def force_remove(self, sandbox_id: str) -> None:
         """``docker rm --force`` a container by id. Logs but does not raise."""
         self._snapshot_baselines.pop(sandbox_id, None)
-        self._snapshot_diff_baselines.pop(sandbox_id, None)
         argv = ["docker", "rm", "--force", sandbox_id]
         try:
             rc, _, stderr_bytes = await run_docker_cli(argv)
@@ -1077,22 +1103,17 @@ class DockerBackend:
         #    tenant writes regardless of store or runtime. Unstamped corpses
         #    (other process, pre-upgrade) use baseline 0 (fail closed: commit).
         #
-        #    SizeRw-delta is necessary but not sufficient. gVisor's default
-        #    rootfs overlay (and the runsc ``type=image`` operator mount)
-        #    can make create-time SizeRw *overshoot* the stopped corpse, so a
-        #    64 KiB ``/root/blob`` still has delta 0. A create-time ``docker
-        #    diff`` stamp vetoes skip-empty when new paths appeared — fail
-        #    closed (commit) if the diff cannot be read back.
+        #    SizeRw-delta is necessary but not sufficient (see
+        #    :func:`writable_layer_delta`), so a layer that looks empty is also
+        #    checked for changes the engine did not make. That compares the whole
+        #    filesystem with the image, which takes seconds on a large one, so it
+        #    runs here and only when it can decide, not at every create.
         baseline = self._snapshot_baselines.get(sandbox_id, 0)
         size_is_empty = (
             size_rw is not None and writable_layer_delta(size_rw, baseline) <= empty_floor_bytes
         )
-        if size_is_empty:
-            created_paths = self._snapshot_diff_baselines.get(sandbox_id)
-            if created_paths is not None:
-                current_paths = await self._inspect_container_diff_paths(sandbox_id)
-                if current_paths is None or current_paths - created_paths:
-                    size_is_empty = False
+        if size_is_empty and await self._tenant_changed_paths(sandbox_id):
+            size_is_empty = False
         if size_is_empty:
             if tag_fields is None:
                 return SnapshotOutcome(kind="skipped_empty", image_id=None, unique_bytes=0, depth=0)
@@ -2026,25 +2047,34 @@ class DockerBackend:
             )
             return None
 
-    async def _inspect_container_diff_paths(self, sandbox_id: str) -> frozenset[str] | None:
-        """Return the ``docker diff`` path set, or ``None`` if the probe failed."""
+    async def _tenant_changed_paths(self, sandbox_id: str) -> bool:
+        """Whether the tenant changed anything in the writable layer.
+
+        True when that cannot be read, so the layer is committed rather than lost.
+        """
+        changed = await self._probe(["docker", "diff", sandbox_id])
+        mounts = await self._probe(
+            ["docker", "inspect", "--format", "{{json .Mounts}}", sandbox_id]
+        )
+        if changed is None or mounts is None:
+            return True
+        mount_points = [mount["Destination"] for mount in json.loads(mounts) or []]
+        return bool(tenant_changes(changed, mount_points))
+
+    async def _probe(self, argv: list[str]) -> str | None:
+        """A read-only docker call's stdout, or ``None`` (and a warning) if it failed."""
         try:
-            rc, stdout_bytes, stderr_bytes = await run_docker_cli(["docker", "diff", sandbox_id])
+            rc, stdout_bytes, stderr_bytes = await run_docker_cli(argv)
         except SandboxBackendError as err:
-            log.warning(
-                "sandbox.snapshot_diff_inspect_failed",
-                container_id=sandbox_id[:12],
-                error=str(err),
-            )
-            return None
+            rc, stdout_bytes, stderr_bytes = -1, b"", str(err).encode()
         if rc != 0:
             log.warning(
                 "sandbox.snapshot_diff_inspect_failed",
-                container_id=sandbox_id[:12],
+                container_id=argv[-1][:12],
                 error=stderr_bytes.decode("utf-8", errors="replace").strip(),
             )
             return None
-        return writable_layer_diff_paths(stdout_bytes.decode("utf-8", errors="replace"))
+        return stdout_bytes.decode("utf-8", errors="replace")
 
     async def _inspect_image_fields(self, ref: str) -> tuple[str, int, int, dict[str, str]] | None:
         """Return ``(image_id, size_bytes, layer_depth, labels)`` or ``None`` if absent.
