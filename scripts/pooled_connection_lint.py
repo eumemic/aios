@@ -418,6 +418,7 @@ _DB_HELPER_SYMBOLS = frozenset(
         # A DB read of the run's own grants (its row and journal), #2475.
         "request_ref_granted",
         "run_replay.request_ref_granted",
+        "wf_queries.delete_tool_result_signals",
         "wf_queries.get_workflow",
         "wf_queries.get_workflow_version",
         "wf_queries.insert_run_signal",
