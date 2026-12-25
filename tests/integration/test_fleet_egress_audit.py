@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -121,3 +122,42 @@ async def test_production_egress_events_persist_and_auditor_alerts_each_adverse_
         assert warning.call_count == 2
     finally:
         await pool.close()
+
+
+async def test_the_audit_reads_only_the_outcomes(
+    migrated_db_url: str, _reset_db_state: None
+) -> None:
+    """Of a busy day it reads the few events it asks for, not the whole day (0205)."""
+    pool = await create_pool(migrated_db_url, min_size=1, max_size=1)
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute("INSERT INTO accounts (id, display_name) VALUES ('acc', 'acc')")
+        _, _, session = await seed_agent_env_session(pool, account_id="acc", prefix="busy")
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO events (id, session_id, account_id, seq, kind, data)
+                SELECT 'evt_' || n, $1, 'acc', 1000 + n, 'lifecycle',
+                       jsonb_build_object('event', CASE WHEN n % 1000 = 0
+                                                        THEN 'egress_provisioned'
+                                                        ELSE 'trigger_fired' END,
+                                          'hosts_skipped', '[]'::jsonb)
+                  FROM generate_series(1, 5000) n
+                """,
+                session.id,
+            )
+            await conn.execute("ANALYZE events")
+            plan = json.loads(
+                await conn.fetchval(
+                    f"EXPLAIN (ANALYZE, FORMAT JSON) {audit._FLEET_EGRESS_EVENTS_SQL}"
+                )
+            )[0]["Plan"]
+        result = await audit.run_fleet_egress_audit(pool)
+    finally:
+        await pool.close()
+
+    assert result.events_examined == result.healthy_events_observed == 5
+    while "Plans" in plan:
+        (plan,) = plan["Plans"]
+    assert plan["Index Name"] == "events_egress_outcome_idx"
+    assert plan["Actual Rows"] == 5
