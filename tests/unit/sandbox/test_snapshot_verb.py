@@ -28,7 +28,6 @@ from aios.sandbox.backends.base import (
     SESSION_LABEL_KEY,
     Mount,
     SandboxBackendError,
-    SandboxGoneError,
     SandboxSnapshotTimeoutError,
     SandboxSpec,
 )
@@ -1229,6 +1228,17 @@ class TestAlreadyFlattenedParent:
         assert "--network=none" in walk and "--pull=never" in walk
 
     @pytest.mark.asyncio
+    async def test_the_walk_cannot_outlive_its_caller(self, fake_docker: _FakeDocker) -> None:
+        """Killing ``docker run`` leaves its container running, so the container has a
+        time limit of its own, and the caller waits that out."""
+        self._parent(fake_docker, layers=["13.2GB"], compressed=6_000 * 1000**2)
+        await self._snapshot()
+        ((walk, waited),) = [call for call in fake_docker.cli_timeouts if call[0][1] == "run"]
+        command = walk[walk.index(get_settings().docker_image) + 1 :]
+        assert "--entrypoint=/usr/bin/timeout" in walk
+        assert command[0] == "--signal=KILL" and float(command[1]) < waited
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("budget", [None, 12 * GIB])
     async def test_an_image_within_its_budget_is_not_walked(
         self, fake_docker: _FakeDocker, budget: int | None
@@ -2178,36 +2188,6 @@ class TestFlattenDiskGate:
 
 
 # ── timeout retry-state lifecycle (#2009 review) ─────────────────────────────
-
-
-class TestContainerAlreadyGone:
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("stderr", "gone"),
-        [
-            ("error: no such object: cid", True),
-            ("Error response from daemon: No such container: cid", True),
-            ("Cannot connect to the Docker daemon", False),
-        ],
-    )
-    async def test_only_a_confirmed_absence_is_reported_as_gone(
-        self,
-        fake_docker: _FakeDocker,
-        monkeypatch: pytest.MonkeyPatch,
-        stderr: str,
-        gone: bool,
-    ) -> None:
-        async def cli(argv: list[str], **kwargs: Any) -> tuple[int, bytes, bytes]:
-            if argv[1] == "inspect":
-                return 1, b"", stderr.encode()
-            return await fake_docker.cli(argv, **kwargs)
-
-        monkeypatch.setattr("aios.sandbox.backends.docker.run_docker_cli", cli)
-        with pytest.raises(SandboxBackendError) as failure:
-            await DockerBackend().snapshot(
-                "cid", "tag:latest", empty_floor_bytes=8192, flatten_if_unique_bytes_over=None
-            )
-        assert isinstance(failure.value, SandboxGoneError) is gone
 
 
 class TestTimeoutRetryStateCleared:

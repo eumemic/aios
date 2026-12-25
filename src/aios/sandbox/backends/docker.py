@@ -57,7 +57,6 @@ from aios.sandbox.backends.base import (
     ManagedImage,
     ManagedSandboxRef,
     SandboxBackendError,
-    SandboxGoneError,
     SandboxHandle,
     SandboxSnapshotTimeoutError,
     SandboxSpec,
@@ -1969,11 +1968,9 @@ class DockerBackend:
             ["docker", "inspect", "--format", meta_fmt, sandbox_id]
         )
         if rc != 0:
-            stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
-            # ``docker inspect`` calls whatever it was asked for an "object".
-            gone = _is_no_such_container(stderr) or "no such object" in stderr.lower()
-            raise (SandboxGoneError if gone else SandboxBackendError)(
-                f"docker inspect (container) failed (exit {rc}) for {sandbox_id[:12]}: {stderr}"
+            raise SandboxBackendError(
+                f"docker inspect (container) failed (exit {rc}) for {sandbox_id[:12]}: "
+                f"{stderr_bytes.decode('utf-8', errors='replace').strip()}"
             )
         parts = stdout_bytes.decode("utf-8").rstrip("\n").split("\t", 1)
         parent_image = parts[0].strip()
@@ -2222,12 +2219,15 @@ class DockerBackend:
         runs from the operator image: nothing in the tenant's own is executed.
         """
         settings = get_settings()
+        timeout_s = settings.sandbox_inspect_size_timeout_seconds
         argv = ["docker", "run", "--rm", "--pull=never", "--network=none"]
-        argv += ["--mount", f"type=image,src={image},dst=/image", "--entrypoint=/usr/bin/du"]
-        argv += [settings.docker_image, "--summarize", "--block-size=1", "/image"]
+        argv += ["--mount", f"type=image,src={image},dst=/image", "--entrypoint=/usr/bin/timeout"]
+        # Timed inside the container too: killing the CLI would leave the walk running.
+        argv += [settings.docker_image, "--signal=KILL", str(timeout_s)]
+        argv += ["/usr/bin/du", "--summarize", "--block-size=1", "/image"]
         try:
             rc, stdout_bytes, stderr_bytes = await run_docker_cli(
-                argv, timeout_s=settings.sandbox_inspect_size_timeout_seconds
+                argv, timeout_s=timeout_s + _HOST_BACKSTOP_MARGIN_S
             )
         except SandboxBackendError as err:
             rc, stdout_bytes, stderr_bytes = -1, b"", str(err).encode()

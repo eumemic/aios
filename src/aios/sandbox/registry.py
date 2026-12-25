@@ -69,7 +69,6 @@ from aios.sandbox.backends.base import (
     SandboxBackend,
     SandboxBackendError,
     SandboxCapacityError,
-    SandboxGoneError,
     SandboxHandle,
     SandboxSnapshotTimeoutError,
     SandboxSpec,
@@ -1484,16 +1483,6 @@ class SandboxRegistry:
                 empty_floor_bytes=settings.sandbox_snapshot_empty_floor_bytes,
                 flatten_if_unique_bytes_over=disk_limit_bytes,
             )
-        except SandboxGoneError:
-            # Already saved and removed. The cleanup tick lists containers before it
-            # takes a session's lock, and the session's next provision can get there
-            # first.
-            log.info(
-                "sandbox.snapshot_container_gone",
-                session_id=session_id,
-                container_id=sandbox_id[:12],
-            )
-            return True
         except Exception as err:
             cause = str(err)
             self._last_snapshot_failure[sandbox_id] = cause
@@ -1761,12 +1750,12 @@ class SandboxRegistry:
         if not isinstance(self._store, LocalDaemonStore):
             return
         tag = snapshot_tag(get_settings().instance_id, session_id)
-        pointer = await self._read_snapshot_pointer(session_id)
-        if pointer is not None and pointer[0] == tag:
-            return
         try:
             labels = await self._backend.image_labels(tag)
             if labels is None:
+                return
+            pointer = await self._read_snapshot_pointer(session_id)
+            if pointer is not None and pointer[0] == tag:
                 return
             view = await self._store.size(tag)
             image = ManagedImage(tag, (tag,), parent_id=None, size_bytes=view, labels=labels)
@@ -2910,6 +2899,13 @@ class SandboxRegistry:
                 ):
                     keep_fs = True
                 if keep_fs:
+                    # ``containers`` was listed before this lock was taken, and the
+                    # session's own provision may have saved and removed this one since.
+                    present = await self._backend.list_managed(
+                        instance_id=instance_id, session_id=sid
+                    )
+                    if ref.sandbox_id not in {other.sandbox_id for other in present}:
+                        continue
                     removable = await self._snapshot_and_record(
                         sid, ref.sandbox_id, disk_limit_bytes=settings.sandbox_snapshot_budget_bytes
                     )

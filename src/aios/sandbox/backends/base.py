@@ -400,10 +400,6 @@ class SandboxSnapshotTimeoutError(SandboxBackendError):
     """Size-dependent snapshot work exceeded its deadline."""
 
 
-class SandboxGoneError(SandboxBackendError):
-    """The container to snapshot does not exist: a verified absence, not a failed read."""
-
-
 class SandboxTornDownError(SandboxBackendError):
     """An exec was refused because the owner's sandbox is mid-teardown.
 
@@ -519,7 +515,9 @@ class SandboxBackend(Protocol):
         standalone layer and stripping baked config — the definitive
         secret scrub) fires when the chain depth would cross the backend's
         soft ceiling, or when ``flatten_if_unique_bytes_over`` is not
-        ``None`` and the projected unique bytes exceed it. Commit scrubs
+        ``None`` and the projected unique bytes exceed it. An image that is
+        flat already is flattened again only to free a good part of it.
+        Commit scrubs
         exactly the ``aios.env_keys`` label's named vars from the image
         config (``ENV K=``); ``base_image``/``env_keys`` are read from the
         container's labels so a salvaged crash corpse needs no spec.

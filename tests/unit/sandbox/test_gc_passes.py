@@ -15,18 +15,12 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from structlog.testing import capture_logs
 
 from aios.config import get_settings
 from aios.errors import NotFoundError
 from aios.harness import runtime
 from aios.ids import make_id
-from aios.sandbox.backends.base import (
-    ImageGcFacts,
-    ManagedImage,
-    ManagedSandboxRef,
-    SandboxGoneError,
-)
+from aios.sandbox.backends.base import ImageGcFacts, ManagedImage, ManagedSandboxRef
 from aios.sandbox.registry import GcImageVerdict, SandboxRegistry, SessionSnapshotState
 from aios.sandbox.snapshot_store import TarballStore
 from aios.sandbox.spec import snapshot_tag
@@ -90,6 +84,7 @@ async def test_corpse_pass_salvages_session_that_woke_since_tick_start(
     registry = SandboxRegistry(backend=backend)
     _patch_fresh_read(monkeypatch, dormant=False)  # woke: fresh read is active
     container = ManagedSandboxRef(sandbox_id="cid", session_id="sess_x", running=False)
+    backend.managed = [container]
 
     await registry._gc_corpse_pass(
         [container],
@@ -105,28 +100,24 @@ async def test_corpse_pass_salvages_session_that_woke_since_tick_start(
 
 
 @pytest.mark.asyncio
-async def test_a_container_that_was_already_saved_is_not_a_failed_save(
+async def test_corpse_pass_leaves_a_container_its_session_already_saved(
     fake_pool: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The session's own provision saved and removed it after this tick listed it."""
-    backend = FakeBackend()
-    monkeypatch.setattr(backend, "snapshot", AsyncMock(side_effect=SandboxGoneError("gone")))
+    """The session's own provision saved and removed it after this tick listed it.
+    Saving it again could only fail, and was logged as a save that had failed."""
+    backend = FakeBackend(managed=[])
     registry = SandboxRegistry(backend=backend)
     _patch_fresh_read(monkeypatch, dormant=False)
 
-    with capture_logs() as logs:
-        await registry._gc_corpse_pass(
-            [ManagedSandboxRef(sandbox_id="cid", session_id="sess_x", running=False)],
-            {"sess_x": _state("sess_x", dormant=False)},
-            _NOW,
-            get_settings(),
-            get_settings().instance_id,
-        )
+    await registry._gc_corpse_pass(
+        [ManagedSandboxRef(sandbox_id="cid", session_id="sess_x", running=False)],
+        {"sess_x": _state("sess_x", dormant=False)},
+        _NOW,
+        get_settings(),
+        get_settings().instance_id,
+    )
 
-    assert [(entry["event"], entry["log_level"]) for entry in logs] == [
-        ("sandbox.snapshot_container_gone", "info")
-    ]
-    assert registry._last_snapshot_failure == {}
+    assert not [call for call in backend.calls if call[0] in ("snapshot", "force_remove")]
 
 
 @pytest.mark.asyncio
@@ -138,6 +129,7 @@ async def test_corpse_pass_drops_still_dormant_session_without_commit(
     registry = SandboxRegistry(backend=backend)
     _patch_fresh_read(monkeypatch, dormant=True)
     container = ManagedSandboxRef(sandbox_id="cid", session_id="sess_x", running=False)
+    backend.managed = [container]
 
     await registry._gc_corpse_pass(
         [container],
@@ -850,6 +842,7 @@ async def test_corpse_rearchive_race_fails_closed_and_salvages() -> None:
     registry._fresh_session_state = AsyncMock(return_value=fresh)  # type: ignore[method-assign]
     registry._snapshot_and_record = AsyncMock(return_value=True)  # type: ignore[method-assign]
     corpse = ManagedSandboxRef(sandbox_id="cid", session_id="sess_x", running=False)
+    backend.managed = [corpse]
     settings = get_settings()
 
     await registry._gc_corpse_pass(
