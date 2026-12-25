@@ -50,7 +50,6 @@ async def _seed_run(conn: asyncpg.Connection[Any], *, budget_usd: float | None =
         environment_id="env_root",
         script=wf.script,
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="deadbeef",
         budget_usd=budget_usd,
         depth=10,
     )

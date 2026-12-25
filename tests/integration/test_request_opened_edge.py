@@ -77,7 +77,6 @@ async def _seed_parent_run(pool: asyncpg.Pool[Any], *, account_id: str, environm
             parent_run_id=None,
             launcher_session_id=None,
             script=wf.script,
-            script_sha="x" * 64,
             host_semantics_epoch=1,
             input=None,
             tools=[],

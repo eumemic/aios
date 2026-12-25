@@ -37,8 +37,8 @@ T = TypeVar("T", bound="WfRun")
 class WfRun:
     """A durable workflow execution instance.
 
-    ``script`` is the run's own immutable snapshot of the workflow source at
-    creation time (``script_sha`` is its hash); every wake execs exactly this.
+    ``script`` is the workflow source as it was when the run was created
+    (``script_sha`` is its hash) and never changes; every wake execs exactly this.
     ``tools``/``mcp_servers``/``http_servers`` are the matching snapshot of the
     declared tool surface — pinned at launch like ``script``, so a later
     ``update_workflow`` never shifts an in-flight run's authority.
@@ -62,7 +62,7 @@ class WfRun:
                 or `session` (only its launching session). A workflow-as-model run is `session`, and so is a run that declares a
                 replay tool (`sample_requests`, `get_request`); it has no launching session, so no agent can read it. Sub-runs
                 inherit their parent's. The operator API reads every run.
-            script (str):
+            script (None | str): The script the run executes. Null in a list of runs: read one run to get it.
             script_sha (str):
             host_semantics_epoch (int):
             status (WfRunStatus): The run's lifecycle status — the ONLY lifecycle field on a run (there is no `state` field;
@@ -111,7 +111,7 @@ class WfRun:
     environment_id: str
     principal: WfRunPrincipal
     visibility: WfRunVisibility
-    script: str
+    script: None | str
     script_sha: str
     host_semantics_epoch: int
     status: WfRunStatus
@@ -169,6 +169,7 @@ class WfRun:
 
         visibility = self.visibility.value
 
+        script: None | str
         script = self.script
 
         script_sha = self.script_sha
@@ -455,7 +456,12 @@ class WfRun:
 
         visibility = WfRunVisibility(d.pop("visibility"))
 
-        script = d.pop("script")
+        def _parse_script(data: object) -> None | str:
+            if data is None:
+                return data
+            return cast(None | str, data)
+
+        script = _parse_script(d.pop("script"))
 
         script_sha = d.pop("script_sha")
 

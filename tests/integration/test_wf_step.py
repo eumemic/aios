@@ -777,7 +777,6 @@ async def test_children_listable_by_parent_run_id(
             workflow_id=parent_run.workflow_id,
             environment_id="env_wf",
             script="async def main(i):\n    return 1",
-            script_sha="sha",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
             parent_run_id=parent_id,
             depth=9,
@@ -4004,10 +4003,13 @@ async def test_nondeterministic_replay_fails_child_open_requests(
     assert request_id is not None
 
     async with pool.acquire() as conn:
+        sha = await conn.fetchval(
+            "UPDATE wf_runs SET status = 'running' WHERE id = $1 RETURNING script_sha", run_id
+        )
         await conn.execute(
-            "UPDATE wf_runs SET script = $1, status = 'running' WHERE id = $2",
+            "UPDATE wf_scripts SET script = $1 WHERE sha = $2",
             "async def main(input):\n    return 1",
-            run_id,
+            sha,
         )
     await run_workflow_step(run_id)
 
@@ -5872,7 +5874,7 @@ async def test_update_workflow_does_not_disturb_inflight_runs(
     # The in-flight run still carries (and executes) its launch snapshot.
     async with pool.acquire() as conn:
         old_run_row = await wf_queries.get_wf_run(conn, old_run.id, account_id="acc_wf")
-    assert "OLD" in old_run_row.script
+    assert old_run_row.script is not None and "OLD" in old_run_row.script
     assert [t.type for t in old_run_row.tools] == ["web_search"]
     await run_workflow_step(old_run.id)
     async with pool.acquire() as conn:

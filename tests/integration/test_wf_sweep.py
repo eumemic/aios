@@ -77,7 +77,6 @@ async def _make_run(pool: asyncpg.Pool[Any], *, status: WfRunStatus = "suspended
             environment_id="env_sw",
             script="x",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-            script_sha="x",
             depth=10,
         )
         if status != "pending":

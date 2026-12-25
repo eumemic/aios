@@ -6,7 +6,6 @@ call to create and resume runs.
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 
 import asyncpg
@@ -538,7 +537,6 @@ async def create_run(
                 if bound is not None
                 else source_surface
             )
-        script_sha = hashlib.sha256(source_script.encode("utf-8")).hexdigest()
         # The DOWN-counting trusted depth budget (#1124). An edgeless root
         # (operator/HTTP ``POST /runs``, a trigger fire with no completing-run
         # parent) seeds at the full budget; a nested launch reads the parent
@@ -646,7 +644,6 @@ async def create_run(
             caller=caller,
             request_output_schema=request_output_schema,
             script=source_script,
-            script_sha=script_sha,
             source_version=source_version,
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
             input=None if carried else input,

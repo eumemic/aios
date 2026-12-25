@@ -20,7 +20,6 @@ The fix closes both the write gate and the read path:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from collections.abc import AsyncIterator
@@ -122,7 +121,6 @@ async def _make_run(pool: asyncpg.Pool[Any], vault_ids: list[str], *, account_id
             environment_id=env.id,
             script=wf.script,
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-            script_sha=hashlib.sha256(wf.script.encode("utf-8")).hexdigest(),
             depth=10,
         )
         await queries.workflows.set_run_vaults(conn, run.id, vault_ids, account_id=account_id)

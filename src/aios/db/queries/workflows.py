@@ -16,6 +16,7 @@ a terminal/archived run consumes no seq and leaves no gap.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, NamedTuple
 
@@ -107,7 +108,14 @@ def _row_to_workflow_version(row: asyncpg.Record) -> WorkflowVersion:
     )
 
 
-def _row_to_wf_run(row: asyncpg.Record) -> WfRun:
+# A run with its script. ``wf_scripts`` keeps each text once, however many runs were
+# launched from it.
+_RUN_WITH_SCRIPT = (
+    "SELECT r.*, s.script AS script_text FROM wf_runs r JOIN wf_scripts s ON s.sha = r.script_sha"
+)
+
+
+def _row_to_wf_run(row: asyncpg.Record, *, script: str | None) -> WfRun:
     return WfRun(
         id=row["id"],
         workflow_id=row["workflow_id"],
@@ -133,7 +141,7 @@ def _row_to_wf_run(row: asyncpg.Record) -> WfRun:
         request_id=row.get("request_id"),
         caller=row.get("caller"),
         request_output_schema=row.get("request_output_schema"),
-        script=row["script"],
+        script=script,
         script_sha=row["script_sha"],
         source_version=row.get("source_version"),
         host_semantics_epoch=row["host_semantics_epoch"],
@@ -556,14 +564,12 @@ async def get_wf_run(conn: asyncpg.Connection[Any], run_id: str, *, account_id: 
     """Account-scoped run read (the public surface). Raises ``NotFoundError`` on a
     miss — including a cross-tenant id, so it never leaks another account's run.
     (The unscoped :func:`get_run_for_step` is the internal/trusted variant.)"""
-    return await _get_scoped(
-        conn,
-        table="wf_runs",
-        id_=run_id,
-        account_id=account_id,
-        row=_row_to_wf_run,
-        noun="workflow run",
+    row = await conn.fetchrow(
+        f"{_RUN_WITH_SCRIPT} WHERE r.id = $1 AND r.account_id = $2", run_id, account_id
     )
+    if row is None:
+        raise NotFoundError(f"workflow run {run_id} not found", detail={"id": run_id})
+    return _row_to_wf_run(row, script=row["script_text"])
 
 
 async def run_exists(conn: asyncpg.Connection[Any], run_id: str, *, account_id: str) -> bool:
@@ -622,7 +628,8 @@ async def list_wf_runs(
     include_archived: bool = False,
 ) -> list[WfRun]:
     """Keyset-paginated list of an account's runs, newest first: the unarchived ones,
-    or every one with ``include_archived``.
+    or every one with ``include_archived``. The runs come without their ``script``:
+    a page of them would mostly be the same few texts over and over.
 
     ``reader`` is an agent-side read: it keeps only the runs :meth:`RunReader.can_see`
     admits. ``None`` is the operator API, which lists every run. It has no default, so
@@ -674,7 +681,7 @@ async def list_wf_runs(
         f"ORDER BY created_at DESC, id DESC LIMIT ${len(args)}",
         *args,
     )
-    return [_row_to_wf_run(row) for row in rows]
+    return [_row_to_wf_run(row, script=None) for row in rows]
 
 
 async def archive_run(conn: asyncpg.Connection[Any], run_id: str, *, account_id: str) -> WfRun:
@@ -698,18 +705,22 @@ async def archive_run(conn: asyncpg.Connection[Any], run_id: str, *, account_id:
     """
     row = await conn.fetchrow(
         """
-        UPDATE wf_runs
-           SET archived_at = now(), updated_at = now()
-         WHERE id = $1 AND account_id = $2 AND archived_at IS NULL
-           AND status = ANY($3::text[])
-        RETURNING *
+        WITH archived AS (
+            UPDATE wf_runs
+               SET archived_at = now(), updated_at = now()
+             WHERE id = $1 AND account_id = $2 AND archived_at IS NULL
+               AND status = ANY($3::text[])
+            RETURNING *
+        )
+        SELECT r.*, s.script AS script_text
+          FROM archived r JOIN wf_scripts s ON s.sha = r.script_sha
         """,
         run_id,
         account_id,
         list(TERMINAL_RUN_STATUSES),
     )
     if row is not None:
-        return _row_to_wf_run(row)
+        return _row_to_wf_run(row, script=row["script_text"])
     # The UPDATE matched no row — disambiguate WHY for a precise error. Re-read the
     # run account-scoped (raises NotFoundError on a missing/cross-tenant id).
     run = await get_wf_run(conn, run_id, account_id=account_id)
@@ -729,7 +740,6 @@ async def insert_wf_run(
     workflow_id: str | None,
     environment_id: str,
     script: str,
-    script_sha: str,
     source_version: int | None = None,
     host_semantics_epoch: int,
     input: Any = None,
@@ -753,8 +763,11 @@ async def insert_wf_run(
     request_ref: RequestRef | None = None,
     budget_run_id: str | None = None,
 ) -> WfRun:
-    """Insert a fresh ``pending`` run that snapshots ``script`` (+ ``script_sha``) and the
-    declared tool surface (``tools``/``mcp_servers``/``http_servers``) — pinned at launch.
+    """Insert a fresh ``pending`` run that snapshots ``script`` and the declared tool
+    surface (``tools``/``mcp_servers``/``http_servers``) — pinned at launch. The script is
+    kept in ``wf_scripts``, once for all runs of the same text; its hash is taken here, so
+    no caller can file one text under another's.
+
     ``launcher_session_id`` records the agent session that launched it (NULL for an
     operator launch). The row's ``principal`` is stamped by the ``wf_runs`` insert trigger
     (0184) from the launcher and the parent run, so no caller passes it.
@@ -794,6 +807,12 @@ async def insert_wf_run(
         creator_session_id = launcher_session_id
     elif parent_run_id is not None:
         creator_run_id = parent_run_id
+    script_sha = hashlib.sha256(script.encode("utf-8")).hexdigest()
+    await conn.execute(
+        "INSERT INTO wf_scripts (sha, script) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        script_sha,
+        script,
+    )
     try:
         row = await conn.fetchrow(
             """
@@ -801,15 +820,15 @@ async def insert_wf_run(
                 (id, workflow_id, account_id, environment_id, parent_run_id,
                  launcher_session_id, request_id, caller, request_output_schema,
                  workspace_mode, workspace_path,
-                 script, script_sha, source_version, host_semantics_epoch, status, input,
+                 script_sha, source_version, host_semantics_epoch, status, input,
                  tools, mcp_servers, http_servers, budget_total_microusd, default_child_model,
                  depth, tools_vocab_epoch, creator_session_id, creator_run_id, ssh_servers,
                  trigger_id, as_agent_id, as_agent_version,
                  request_ref_session_id, request_ref_id, budget_run_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $14, $15,
-                    'pending', $16::jsonb,
-                    $17::jsonb, $18::jsonb, $19::jsonb, $20, $21, $22, $23, $24, $25, $26::jsonb,
-                    $27, $28, $29, $30, $31, $32)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $14,
+                    'pending', $15::jsonb,
+                    $16::jsonb, $17::jsonb, $18::jsonb, $19, $20, $21, $22, $23, $24, $25::jsonb,
+                    $26, $27, $28, $29, $30, $31)
             ON CONFLICT (id) DO NOTHING
             RETURNING *
             """,
@@ -824,7 +843,6 @@ async def insert_wf_run(
             json.dumps(request_output_schema) if request_output_schema is not None else None,
             workspace,
             workspace_path,
-            script,
             script_sha,
             source_version,
             host_semantics_epoch,
@@ -861,10 +879,10 @@ async def insert_wf_run(
         # deterministic id. Re-fetch the winning row and re-attach (#1129). Only
         # reachable on the ``run_id``-pinned path; a fresh ULID never conflicts.
         assert run_id is not None
-        existing = await conn.fetchrow("SELECT * FROM wf_runs WHERE id = $1", run_id)
+        existing = await get_run_for_step(conn, run_id)
         assert existing is not None
-        return _row_to_wf_run(existing)
-    return _row_to_wf_run(row)
+        return existing
+    return _row_to_wf_run(row, script=script)
 
 
 class RunChildrenUsage(NamedTuple):
@@ -1264,8 +1282,8 @@ async def get_run_for_step(conn: asyncpg.Connection[Any], run_id: str) -> WfRun 
 
     Returns ``None`` if the run no longer exists, so a stray wake is a no-op.
     """
-    row = await conn.fetchrow("SELECT * FROM wf_runs WHERE id = $1", run_id)
-    return _row_to_wf_run(row) if row is not None else None
+    row = await conn.fetchrow(f"{_RUN_WITH_SCRIPT} WHERE r.id = $1", run_id)
+    return _row_to_wf_run(row, script=row["script_text"]) if row is not None else None
 
 
 async def set_run_status(

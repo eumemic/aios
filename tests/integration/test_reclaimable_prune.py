@@ -75,7 +75,6 @@ async def _make_archived_run(
         environment_id="env_root",
         script="x",
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="sha",
         depth=10,
     )
     if seq_journal:
@@ -247,7 +246,6 @@ async def test_run_prune_skips_non_archived_terminal_run(
         environment_id="env_root",
         script="x",
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="sha",
         depth=10,
     )
     await wf_queries.set_run_terminal(
@@ -280,7 +278,6 @@ async def test_terminal_archival_respects_grace_window_and_is_idempotent(
         environment_id="env_root",
         script="x",
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="old",
         depth=10,
     )
     young = await wf_queries.insert_wf_run(
@@ -290,7 +287,6 @@ async def test_terminal_archival_respects_grace_window_and_is_idempotent(
         environment_id="env_root",
         script="x",
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="young",
         depth=10,
     )
     for run in (old, young):
@@ -468,7 +464,6 @@ async def test_workflow_prune_spares_referenced_workflow(
         environment_id="env_root",
         script="x",
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="sha",
         depth=10,
     )
     await conn.execute(
@@ -804,7 +799,6 @@ async def test_a_request_copy_run_is_archived_without_the_default_grace(
             environment_id="env_root",
             script="x",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-            script_sha="sha",
             depth=10,
         )
         await wf_queries.set_run_terminal(

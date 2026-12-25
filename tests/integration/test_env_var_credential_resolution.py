@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 from collections.abc import AsyncIterator
 from typing import Any
@@ -134,7 +133,6 @@ async def _make_run(
             environment_id=environment_id,
             script=wf.script,
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-            script_sha=hashlib.sha256(wf.script.encode("utf-8")).hexdigest(),
             depth=10,
         )
         if vault_ids:

@@ -79,7 +79,6 @@ async def _seed_run(
             request_id=request_id,
             caller=caller,
             script=wf.script,
-            script_sha="x" * 64,
             host_semantics_epoch=1,
             input=None,
             tools=[],

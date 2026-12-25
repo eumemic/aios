@@ -60,7 +60,6 @@ async def _seed_agent_workflow_agent_chain(
             launcher_session_id=root.id,
             caller={"kind": "session", "id": root.id, "awaited": True},
             script="async def main(input):\n    return input\n",
-            script_sha="creation-accounting",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
             depth=10,
         )

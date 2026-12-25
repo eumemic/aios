@@ -99,7 +99,6 @@ async def child_session_scaffold(
                 workflow_id=workflow.id,
                 environment_id=env.id,
                 script=workflow.script,
-                script_sha="deadbeef",
                 host_semantics_epoch=HOST_SEMANTICS_EPOCH,
                 depth=10,
             )

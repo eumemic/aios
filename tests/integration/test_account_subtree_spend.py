@@ -70,7 +70,6 @@ async def _add_workflow_spent(conn: asyncpg.Connection[Any], account_id: str, mi
         workflow_id=None,
         environment_id=environment_id,
         script="async def main(input):\n    return input\n",
-        script_sha=f"sha-{account_id}-{micro}",
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
         depth=10,
     )

@@ -214,8 +214,8 @@ class WfRunUsage(AttributedUsage):
 class WfRun(BaseModel):
     """A durable workflow execution instance.
 
-    ``script`` is the run's own immutable snapshot of the workflow source at
-    creation time (``script_sha`` is its hash); every wake execs exactly this.
+    ``script`` is the workflow source as it was when the run was created
+    (``script_sha`` is its hash) and never changes; every wake execs exactly this.
     ``tools``/``mcp_servers``/``http_servers`` are the matching snapshot of the
     declared tool surface — pinned at launch like ``script``, so a later
     ``update_workflow`` never shifts an in-flight run's authority.
@@ -304,7 +304,9 @@ class WfRun(BaseModel):
     request_id: str | None = None
     caller: dict[str, Any] | None = None
     request_output_schema: dict[str, Any] | None = None
-    script: str
+    script: str | None = Field(
+        description="The script the run executes. Null in a list of runs: read one run to get it."
+    )
     script_sha: str
     # The workflow version this run snapshotted its script + declared surface from
     # (#1321). NULL on legacy rows that predate the column (and on rows the
