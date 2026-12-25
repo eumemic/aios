@@ -382,8 +382,8 @@ CONFIRMED_ROWS_FLOORED_SQL = f"""
 # The reaction watermark — ``MAX(COALESCE(reacting_to, seq))`` over assistant
 # messages — lives in exactly ONE writable place: the ``last_reacted_seq``
 # UPDATE in ``append_event`` (db/queries/events.py), seeded once by migration
-# 0066's backfill. This gate consumes that maintained scalar directly via a
-# JOIN; it does NOT recompute the watermark. Re-deriving the formula here (the
+# 0066's backfill. This gate consumes that maintained scalar directly (read off
+# the driving ``sessions`` row); it does NOT recompute the watermark. Re-deriving the formula here (the
 # pre-#1080 ``session_max_reacting`` CTE) re-introduces the #155-class drift
 # the deletion in #1080 foreclosed — keep this an equality JOIN, not a CTE.
 # Every unreacted tool result counts (matching the scalar gate's ``is_stimulus``
@@ -395,15 +395,33 @@ CONFIRMED_ROWS_FLOORED_SQL = f"""
 # definition); exclude them here too or a reminder past the watermark would
 # defeat the incomplete-batch filter below, and a quiet result would wake the
 # session it was written to leave idle.
+#
+# Plan shape (#2625): the query is DRIVEN FROM the requested ``sessions`` rows
+# (``s.id = ANY($1)`` on the primary key — once per distinct id, so duplicate
+# requested ids never duplicate output) and reads each session's events through
+# a correlated ``LATERAL`` whose index range carries BOTH ``e.session_id = s.id``
+# AND ``e.seq > <watermark>``. The ``OFFSET 0`` is an optimization barrier: the
+# planner cannot pull the subquery up and re-flatten it into a plain join, so it
+# cannot regress to the pre-#2625 production plan — scan the whole session's
+# message history off ``events_session_message_seq_idx``, evaluate the JSONB
+# metadata exclusion on every row (~222k estimated on a 2.3M-event session) and
+# only THEN apply ``seq > last_reacted_seq`` as a join filter against an inner
+# ``sessions`` scan, which blew the statement timeout. The JSONB exclusion runs
+# OUTSIDE the barrier, i.e. only over the bounded unreacted tail.
 _UNREACTED_ROWS_TEMPLATE = f"""
     SELECT e.session_id, e.role, e.data->>'tool_call_id' AS tool_call_id
-      FROM events e
-      JOIN sessions s ON s.id = e.session_id
-     WHERE e.session_id = ANY($1::text[])
-       AND e.kind = 'message'
-       AND e.role <> 'assistant'
+      FROM sessions s
+     CROSS JOIN LATERAL (
+            SELECT e.data, e.session_id, e.role
+              FROM events e
+             WHERE e.session_id = s.id
+               AND e.kind = 'message'
+               AND e.seq > {{watermark_expr}}
+               AND e.role <> 'assistant'
+            OFFSET 0
+           ) e
+     WHERE s.id = ANY($1::text[])
        AND {NON_STIMULUS_EXCLUDE_SQL.format(col="e.data")}
-       AND e.seq > {{watermark_expr}}
 """
 
 UNREACTED_ROWS_SQL = _UNREACTED_ROWS_TEMPLATE.format(watermark_expr="s.last_reacted_seq")
