@@ -143,6 +143,21 @@ class InflightToolRegistry:
                 result[sid] = active
         return result
 
+    def live_step_start_seqs(self) -> dict[str, int | None]:
+        """Return ``{session_id: start_seq}`` for every session with a step running now.
+
+        A step commits its assistant message and only then launches the calls in
+        it, so for a moment those calls are recorded but in no in-flight set.
+        Consumed by ``sweep.find_and_repair_ghosts``: a call recorded after the
+        running step's ``start_seq`` may be about to launch, and is not lost.
+        ``None`` means the step was registered without a seq.
+        """
+        return {
+            sid: self._step_start_seq.get(sid)
+            for sid, task in self._step_tasks.items()
+            if not task.done()
+        }
+
     def tracked_session_ids(self) -> set[str]:
         """Return every ``session_id`` with a live in-flight tool task and/or a
         registered step task on THIS worker.

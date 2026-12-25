@@ -87,6 +87,33 @@ class TestDispatchConfirmedTools:
             )
         assert [tc["id"] for tc in pending] == ["tc_Y"]
 
+    async def test_skips_a_call_that_finishes_while_the_log_is_read(self) -> None:
+        """Its result lands just after the read that would have shown it, and its
+        task is gone by the time that read returns. It ran; it must not run again."""
+        registry = InflightToolRegistry()
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        registry.add("sess_x", "tc_X", fut)  # type: ignore[arg-type]
+
+        async def read_then_finish(*_: Any, **__: Any) -> list[dict[str, Any]]:
+            unresolved = [_tool_call("tc_X")]
+            registry.remove("sess_x", "tc_X")
+            return unresolved
+
+        with (
+            patch(
+                "aios.harness.loop.sessions_service.list_confirmed_unresolved_tool_calls",
+                read_then_finish,
+            ),
+            patch(
+                "aios.harness.loop.sessions_service.find_latest_interrupt_seq",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            pending = await _dispatch_confirmed_tools(
+                MagicMock(), "sess_x", account_id="acc_test_stub", inflight_tool_registry=registry
+            )
+        assert pending == []
+
 
 class TestConfirmThenInterruptGuard:
     """Confirm-then-interrupt (#1756): a ``tool_confirmed``/``allow`` whose
