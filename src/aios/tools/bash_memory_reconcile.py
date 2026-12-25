@@ -797,16 +797,20 @@ async def _reconcile_db_phase(
         log.info(event, session_id=session_id, store_id=store_id, store_path=store_path)
 
     # ── Deleted files ────────────────────────────────────────────────────
+    # Look once more before believing it. By walking, not by path: a directory above
+    # the file may be a symlink by now. Once per store: a command can delete hundreds.
+    present: set[tuple[str, str]] = set()
+    for store_id in {store_id for store_id, _ in real_deletes}:
+        files = await asyncio.to_thread(_walk_store_files, scanned.store_dirs[store_id])
+        present.update((store_id, path) for _, path in files)
     for store_id, store_path in real_deletes:
+        if (store_id, store_path) in present:
+            continue  # written again since the scan, by someone who records it
         existing = await memory_service.get_memory_by_path(
             pool, store_id, store_path, include_content=False, account_id=account_id
         )
         if existing is None:
             continue  # already gone from DB; nothing to do
-        # By walking, not by path: a directory above it may be a symlink by now.
-        now = await asyncio.to_thread(_walk_store_files, scanned.store_dirs[store_id])
-        if store_path in {path for _, path in now}:
-            continue  # written again since the scan, by someone who records it
         await memory_service.delete_memory(
             pool,
             store_id=store_id,

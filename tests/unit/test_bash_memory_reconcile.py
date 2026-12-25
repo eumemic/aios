@@ -1014,25 +1014,25 @@ class TestRecordedMemoryWrites:
         (store / "dir").mkdir()
         (store / "dir" / "new.md").write_text("old")
         mocks = self._service(existing="old")
-        prefix = "aios.tools.bash_memory_reconcile.memory_service."
-        row = mocks[prefix + "get_memory_by_path"].return_value
+        prefix = "aios.tools.bash_memory_reconcile."
 
-        def they_write(*_args: Any, **_kwargs: Any) -> Any:
+        def they_write(*_args: Any, **_kwargs: Any) -> str:
             if back_as == "file":
                 (store / "dir").mkdir()
                 (store / "dir" / "new.md").write_text("theirs")
             else:
                 (store / "dir").symlink_to(elsewhere)
-            return row
+            return "acc_1"
 
-        mocks[prefix + "get_memory_by_path"].side_effect = they_write
-        mocks[prefix + "delete_memory"] = AsyncMock()
+        # The first thing awaited after the scan.
+        mocks[prefix + "sessions_service.load_session_account_id"].side_effect = they_write
+        mocks[prefix + "memory_service.delete_memory"] = delete = AsyncMock()
         with _patch_all(mocks):
             async with recorded_memory_writes(SESSION_ID, seen_by_model=True):
                 (store / "dir" / "new.md").unlink()
                 (store / "dir").rmdir()
 
-        assert mocks[prefix + "delete_memory"].await_count == (0 if back_as == "file" else 1)
+        assert delete.await_count == (0 if back_as == "file" else 1)
 
     def test_a_scan_that_could_not_tell_does_not_block_the_save(self, store: Path) -> None:
         """On a filesystem without change times no two readings ever compare equal."""
