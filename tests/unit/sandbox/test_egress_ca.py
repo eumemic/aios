@@ -10,12 +10,15 @@ What matters here, in order of load-bearingness:
   instance's cert (different serial / validity window) — the
   cross-process contract that makes per-process cert regeneration sound.
 - ``install_egress_ca`` ships the exact command shape that works under
-  ``bash -c`` (rationale in its docstring).
+  ``bash -c`` (rationale in its docstring), and does nothing in a sandbox that
+  already trusts this CA.
 """
 
 from __future__ import annotations
 
 import base64
+import stat
+import subprocess
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -34,6 +37,7 @@ from aios.sandbox.egress_ca import (
     LEAF_VALIDITY_DAYS,
     SYSTEM_CA_BUNDLE_PATH,
     EgressCA,
+    derive_egress_ca_seed,
     get_egress_ca,
     mint_server_leaf,
 )
@@ -186,6 +190,29 @@ class TestGetEgressCA:
         assert ca_b.private_key.private_numbers() != ca_a.private_key.private_numbers()
 
 
+def _run_install(command: str, root: Path) -> int:
+    """Run an install command with its trust store moved under ``root``; return how
+    many times it regenerated the bundle."""
+    drop_in, bundle = root / "drop-ins" / "aios-egress-ca.crt", root / "bundle.crt"
+    command = command.replace(CA_CERT_SANDBOX_PATH, str(drop_in))
+    command = command.replace(str(Path(CA_CERT_SANDBOX_PATH).parent), str(drop_in.parent))
+    command = command.replace(SYSTEM_CA_BUNDLE_PATH, str(bundle))
+    regenerated = root / "regenerated"
+    regenerated.write_text("")
+    stub = root / "update-ca-certificates"
+    stub.write_text(f"#!/bin/sh\necho x >> {regenerated}\ncat {drop_in} > {bundle}\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    done = subprocess.run(
+        ["bash", "-c", command],
+        env={"PATH": f"{root}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    assert drop_in.read_text() in bundle.read_text()
+    return len(regenerated.read_text().split())
+
+
 class TestInstallEgressCA:
     async def test_command_shape(self, crypto_box_runtime: CryptoBox) -> None:
         backend = FakeBackend()
@@ -201,7 +228,39 @@ class TestInstallEgressCA:
         # option under bash -c.
         assert "printf '%s' '-----BEGIN CERTIFICATE-----" in cmd
         assert f"> {CA_CERT_SANDBOX_PATH} && update-ca-certificates" in cmd
-        assert cmd.startswith("mkdir -p /usr/local/share/ca-certificates && ")
+
+    async def _run(self, tmp_path: Path) -> int:
+        backend = FakeBackend()
+        await install_egress_ca(backend, make_handle())
+        (call,) = [c[1] for c in backend.calls if c[0] == "exec"]
+        return _run_install(call["command"], tmp_path)
+
+    async def test_a_resumed_sandbox_is_left_alone(
+        self, crypto_box_runtime: CryptoBox, tmp_path: Path
+    ) -> None:
+        """Including after a worker restart, when the certificate differs and only its
+        key is the same."""
+        assert await self._run(tmp_path) == 1
+        assert await self._run(tmp_path) == 0
+        with patch(
+            "aios.sandbox.setup.get_egress_ca", return_value=EgressCA(derive_egress_ca_seed())
+        ):
+            assert await self._run(tmp_path) == 0
+
+    async def test_a_new_key_is_installed_over_the_old_one(
+        self, crypto_box_runtime: CryptoBox, tmp_path: Path
+    ) -> None:
+        await self._run(tmp_path)
+        with patch("aios.sandbox.setup.get_egress_ca", return_value=EgressCA(SEED_B)):
+            assert await self._run(tmp_path) == 1
+            assert await self._run(tmp_path) == 0
+
+    async def test_a_bundle_that_lost_the_certificate_is_regenerated(
+        self, crypto_box_runtime: CryptoBox, tmp_path: Path
+    ) -> None:
+        await self._run(tmp_path)
+        (tmp_path / "bundle.crt").write_text("-----BEGIN CERTIFICATE-----\nsomething else\n")
+        assert await self._run(tmp_path) == 1
 
     async def test_failure_is_logged_not_raised(self, crypto_box_runtime: CryptoBox) -> None:
         backend = FakeBackend()

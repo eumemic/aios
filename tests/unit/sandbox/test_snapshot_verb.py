@@ -36,8 +36,8 @@ from aios.sandbox.backends.docker import (
     _SNAPSHOT_TIMEOUT_FLOOR_S,
     DockerBackend,
     _parse_history_sizes,
+    tenant_changes,
     writable_layer_delta,
-    writable_layer_diff_paths,
 )
 
 _Usage = namedtuple("_Usage", ["total", "used", "free"])
@@ -94,6 +94,8 @@ class _FakeDocker:
         # size-scaled timeout.
         self.pipeline_timeouts: list[tuple[float, float]] = []
         self.diff_output = ""
+        # Where the container's mounts land, as ``docker inspect`` lists them.
+        self.mount_points: list[str] = []
 
     def _lookup(self, ref: str) -> dict[str, Any] | None:
         """Resolve an image by tag OR by content id, as ``docker`` does — the
@@ -121,6 +123,8 @@ class _FakeDocker:
         if sub == "inspect" and "--size" in argv:
             # The budgeted writable-layer size-walk: `{{.SizeRw}}` only.
             return 0, f"{self.size_rw}".encode(), b""
+        if sub == "inspect" and "{{json .Mounts}}" in argv:
+            return 0, json.dumps([{"Destination": m} for m in self.mount_points]).encode(), b""
         if sub == "inspect":
             # The cheap metadata probe: `{{.Image}}\t{{json .Config.Labels}}`.
             out = f"{self.parent_image}\t{json.dumps(self.container_labels)}"
@@ -335,22 +339,56 @@ class TestSkipEmptyFloor:
         assert writable_layer_delta(70_000, 70_000) == 0
         assert writable_layer_delta(70_000, 80_000) == 0
 
-    def test_writable_layer_diff_paths_parses_status_lines(self) -> None:
-        assert writable_layer_diff_paths(
-            "C /etc/hosts\nA /.dockerenv\nD /tmp/gone\n\nbogus\n"
-        ) == frozenset({"/etc/hosts", "/.dockerenv", "/tmp/gone"})
+    @pytest.mark.parametrize(
+        ("diff", "tenant"),
+        [
+            pytest.param("C /root\nA /root/.cache\nC /mnt\nA /mnt/memory\n", set(), id="mounts"),
+            pytest.param("C /run\nA /run/aios\nA /run/aios/tool-broker.sock\n", set(), id="link"),
+            pytest.param("C /usr\nC /usr/sbin\nA /usr/sbin/docker-init\n", set(), id="init"),
+            pytest.param("C /etc\nC /etc/hosts\nA /.dockerenv\n", set(), id="engine-files"),
+            pytest.param("C /root\nA /root/blob\n", {"/root", "/root/blob"}, id="new-file"),
+            pytest.param("C /usr\nD /usr/x\n", {"/usr", "/usr/x"}, id="deleted-file"),
+            # A resumed image already has its mount points, so the engine makes none and
+            # a directory above one changes only if the tenant changed it.
+            pytest.param("C /root\n", {"/root"}, id="permissions-of-a-parent"),
+            pytest.param("D /etc/hosts\n", {"/etc/hosts"}, id="deleted-engine-file"),
+            pytest.param("\nbogus\n", set(), id="noise"),
+        ],
+    )
+    def test_tenant_changes(self, diff: str, tenant: set[str]) -> None:
+        mount_points = [
+            "/workspace",
+            "/root/.cache",
+            "/mnt/memory/notes",
+            "/var/run/aios/tool-broker.sock",
+        ]
+        assert tenant_changes(diff, mount_points) == tenant
 
+    def test_a_chain_at_the_depth_ceiling_still_fits_in_a_mount_call(self) -> None:
+        """Two lower directories per layer, with room for nine-digit snapshot ids and
+        for the upper and work directories. Beyond one page the kernel refuses, and
+        the session can never start its sandbox again."""
+        assert 2 * _FLATTEN_DEPTH_CEILING * len("123456789/fs:") + 400 < 4096
+
+    @pytest.mark.parametrize(
+        "diff",
+        [
+            pytest.param("C /etc/hosts\nC /root\nA /root/blob\n", id="new-file"),
+            pytest.param("C /usr\nC /usr/bin\nD /usr/bin/node\n", id="deleted-file"),
+            pytest.param("A /mnt/uploads2\n", id="beside-a-mount-point"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_overshot_baseline_with_new_diff_paths_commits(
-        self, fake_docker: _FakeDocker
+    async def test_a_changed_path_commits_though_no_bytes_were_added(
+        self, fake_docker: _FakeDocker, diff: str
     ) -> None:
-        """Create-time SizeRw overshoot: snapshot SizeRw == baseline so the
-        delta is 0, but docker diff grew a tenant file — must commit."""
+        """The size can hide a change: runsc's create-time SizeRw overshoots, and a
+        deletion adds nothing under any runtime."""
         fake_docker.size_rw = 70_000
-        fake_docker.diff_output = "C /etc/hosts\nA /root/blob\n"
+        fake_docker.mount_points = ["/root/.cache", "/mnt/uploads"]
+        fake_docker.diff_output = diff
         backend = DockerBackend()
         backend._snapshot_baselines["cid"] = 70_000
-        backend._snapshot_diff_baselines["cid"] = frozenset({"/etc/hosts"})
         out = await backend.snapshot(
             "cid", "tag:latest", empty_floor_bytes=8192, flatten_if_unique_bytes_over=None
         )
@@ -358,44 +396,57 @@ class TestSkipEmptyFloor:
         assert _committed(fake_docker)
 
     @pytest.mark.asyncio
-    async def test_overshot_baseline_without_new_diff_paths_is_skipped(
-        self, fake_docker: _FakeDocker
-    ) -> None:
+    async def test_paths_the_engine_made_are_not_a_change(self, fake_docker: _FakeDocker) -> None:
+        """What a container shows before anything ran in it: its mount points, the init
+        binary, and the directories above them."""
         fake_docker.size_rw = 70_000
-        fake_docker.diff_output = "C /etc/hosts\nA /.dockerenv\n"
+        fake_docker.mount_points = ["/workspace", "/root/.cache", "/mnt/memory/notes"]
+        fake_docker.diff_output = (
+            "A /workspace\nC /root\nA /root/.cache\nC /mnt\nA /mnt/memory\n"
+            "A /mnt/memory/notes\nC /usr\nC /usr/sbin\nA /usr/sbin/docker-init\n"
+            "C /etc\nC /etc/hosts\nA /.dockerenv\n"
+        )
         backend = DockerBackend()
         backend._snapshot_baselines["cid"] = 70_000
-        backend._snapshot_diff_baselines["cid"] = frozenset({"/etc/hosts", "/.dockerenv"})
         out = await backend.snapshot(
             "cid", "tag:latest", empty_floor_bytes=8192, flatten_if_unique_bytes_over=None
         )
         assert out.kind == "skipped_empty"
         assert not _committed(fake_docker)
 
+    @pytest.mark.parametrize("unreadable", ["diff", "{{json .Mounts}}"])
     @pytest.mark.asyncio
-    async def test_overshot_baseline_unreadable_diff_commits_fail_closed(
-        self, fake_docker: _FakeDocker, monkeypatch: pytest.MonkeyPatch
+    async def test_unreadable_changes_commit_fail_closed(
+        self, fake_docker: _FakeDocker, monkeypatch: pytest.MonkeyPatch, unreadable: str
     ) -> None:
         fake_docker.size_rw = 70_000
         backend = DockerBackend()
         backend._snapshot_baselines["cid"] = 70_000
-        backend._snapshot_diff_baselines["cid"] = frozenset({"/etc/hosts"})
-
         real_cli = fake_docker.cli
 
-        async def failing_diff(
+        async def failing(
             argv: list[str], *, timeout_s: float = 30.0, snapshot_timeout: bool = False
         ) -> tuple[int, bytes, bytes]:
-            if argv[1] == "diff":
-                return 1, b"", b"diff failed"
+            if unreadable in argv:
+                return 1, b"", b"failed"
             return await real_cli(argv, timeout_s=timeout_s, snapshot_timeout=snapshot_timeout)
 
-        monkeypatch.setattr("aios.sandbox.backends.docker.run_docker_cli", failing_diff)
+        monkeypatch.setattr("aios.sandbox.backends.docker.run_docker_cli", failing)
         out = await backend.snapshot(
             "cid", "tag:latest", empty_floor_bytes=8192, flatten_if_unique_bytes_over=None
         )
         assert out.kind == "committed"
         assert _committed(fake_docker)
+
+    @pytest.mark.asyncio
+    async def test_a_layer_that_plainly_changed_is_not_compared(
+        self, fake_docker: _FakeDocker
+    ) -> None:
+        """The comparison reads the whole filesystem, so it runs only when it decides."""
+        await DockerBackend().snapshot(
+            "cid", "tag:latest", empty_floor_bytes=8192, flatten_if_unique_bytes_over=None
+        )
+        assert not [call for call in fake_docker.calls if call[1] == "diff"]
 
 
 def _create_spec() -> SandboxSpec:
@@ -431,8 +482,7 @@ class TestSnapshotBaselineStamp:
                 return 0, b"cid123deadbeef\n", b""
             if argv[1] == "inspect" and "--size" in argv:
                 return 0, b"4096\n", b""
-            if argv[1] == "diff":
-                return 0, b"C /etc/hosts\nA /.dockerenv\n", b""
+            # Notably no ``docker diff``: it reads the whole filesystem.
             raise AssertionError(f"unexpected docker cli: {argv}")
 
         monkeypatch.setattr("aios.sandbox.backends.docker.run_docker_cli", fake_run)
@@ -440,9 +490,6 @@ class TestSnapshotBaselineStamp:
         handle = await backend.create(_create_spec())
         assert handle.snapshot_baseline_bytes == 4096
         assert backend._snapshot_baselines[handle.sandbox_id] == 4096
-        assert backend._snapshot_diff_baselines[handle.sandbox_id] == frozenset(
-            {"/etc/hosts", "/.dockerenv"}
-        )
 
     @pytest.mark.asyncio
     async def test_create_survives_unparseable_sizerw(
@@ -458,8 +505,6 @@ class TestSnapshotBaselineStamp:
                 return 0, b"cid123deadbeef\n", b""
             if argv[1] == "inspect":
                 return 0, b"not-a-number\n", b""
-            if argv[1] == "diff":
-                return 0, b"", b""
             raise AssertionError(f"unexpected docker cli: {argv}")
 
         monkeypatch.setattr("aios.sandbox.backends.docker.run_docker_cli", fake_run)
@@ -640,7 +685,7 @@ class TestFlattenTriggers:
 
     @pytest.mark.asyncio
     async def test_depth_ceiling_flattens(self, fake_docker: _FakeDocker) -> None:
-        """The soft depth backstop fires at the ceiling even under budget."""
+        """The depth backstop fires at the ceiling even under budget."""
         fake_docker.images["img_S1"] = {
             "id": "img_S1",
             "size": 500_000,
@@ -1544,9 +1589,9 @@ class TestUninspectableBase:
 
 class TestUnknownBaseByteBound:
     """#2538 N1: with an uninspectable base the budget saw only ``rw``, so the
-    200-layer depth ceiling was the only bound — on layer COUNT, not bytes.
-    Reproduction: absent base, a 500 GB parent chain at depth 150 and a 4 GiB
-    budget committed; only depth 199 flattened."""
+    depth ceiling was the only bound — on layer COUNT, not bytes. Reproduction:
+    absent base, a 500 GB parent chain below the depth ceiling and a 4 GiB budget
+    committed."""
 
     BASE_REF = "base:latest"
 
@@ -1564,7 +1609,7 @@ class TestUnknownBaseByteBound:
             "id": "img_S1",
             "size": parent_view,
             "chain": parent_chain,
-            "depth": 150,
+            "depth": _FLATTEN_DEPTH_CEILING // 2,
             "labels": {"aios.base_image": cls.BASE_REF},
         }
         fake_docker.container_labels = {"aios.base_image": cls.BASE_REF}
