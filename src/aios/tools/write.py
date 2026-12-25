@@ -112,13 +112,13 @@ async def write_handler(session_id: str, arguments: dict[str, Any]) -> dict[str,
                 detail={"path": path},
             )
 
-    settings = get_settings()
+    content_bytes = content.encode("utf-8")
     sandbox = runtime.require_sandbox_registry()
     handle = await sandbox.get_or_provision(session_id, pool=runtime.require_pool())
 
     if target is not None:
-        # Durable DB write first; the FS mirror below is for in-container
-        # visibility. The cached read sha gates the update so concurrent
+        # The memory service saves the durable copy and renews the one that
+        # sandboxes see. The cached read sha gates the update so concurrent
         # modifications surface as a typed precondition error.
         pool = runtime.require_pool()
         precondition_sha = runtime.get_read_sha(session_id, target.store_id, target.store_path)
@@ -171,10 +171,10 @@ async def write_handler(session_id: str, arguments: dict[str, Any]) -> dict[str,
             session_id,
             target.store_id,
             target.store_path,
-            hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            hashlib.sha256(content_bytes).hexdigest(),
         )
+        return {"path": path, "bytes_written": len(content_bytes)}
 
-    content_bytes = content.encode("utf-8")
     b64 = base64.b64encode(content_bytes).decode("ascii")
 
     quoted_path = shlex.quote(path)
@@ -191,21 +191,10 @@ async def write_handler(session_id: str, arguments: dict[str, Any]) -> dict[str,
         # tool, not just bash. Falls back to the global default when no
         # env override is set.
         timeout_seconds=await resolve_bash_timeout_ceiling(session_id),
-        max_output_bytes=settings.bash_max_output_bytes,
+        max_output_bytes=get_settings().bash_max_output_bytes,
     )
 
     if result.exit_code != 0:
-        # FS mirror failed AFTER the durable DB write committed. Tell the
-        # model exactly that — the bytes are persisted, but the in-container
-        # view of the file won't reflect them until the session restarts.
-        if target is not None:
-            raise ToolBail(
-                "durable write succeeded but the in-container mirror "
-                f"failed: {result.stderr.strip() or f'exit {result.exit_code}'}. "
-                "Subsequent reads in this session may return stale "
-                "content until the session restarts.",
-                detail={"path": path},
-            )
         raise ToolBail(
             result.stderr.strip() or f"write failed with exit code {result.exit_code}",
             detail={"path": path},
