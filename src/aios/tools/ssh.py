@@ -41,6 +41,7 @@ stream was capped at ``settings.ssh_max_output_chars``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -57,6 +58,8 @@ from aios.services import vaults as vaults_service
 from aios.services.vaults import ResolvedSshKey
 from aios.tools.invoke import ToolBail
 from aios.tools.registry import registry
+
+_READ_SIZE = 64 * 1024
 
 SSH_DESCRIPTION = (
     "Run a shell command on one of the agent's declared ssh_servers. Specify "
@@ -142,11 +145,21 @@ def _resolve_timeout(arguments: dict[str, Any]) -> int:
     return min(raw, ceiling)
 
 
-def _cap(text: str, limit: int) -> tuple[str, bool]:
-    """Cap a stream at ``limit`` chars, reporting whether it was truncated."""
-    if len(text) <= limit:
-        return text, False
-    return text[:limit], True
+async def _collect(stream: asyncssh.SSHReader[str], limit: int) -> tuple[str, bool]:
+    """The first ``limit`` chars of ``stream``, and whether there was more.
+
+    All of it is read, because a command whose output nobody takes stands still, but no
+    more is kept: a ``cat`` of the wrong log would otherwise fill the worker's memory, and
+    every session goes down with it. A lost connection ends the stream.
+    """
+    kept: list[str] = []
+    size = 0
+    with contextlib.suppress(asyncssh.Error):
+        while chunk := await stream.read(_READ_SIZE):
+            if size < limit:
+                kept.append(chunk[: limit - size])
+            size += len(chunk)
+    return "".join(kept), size > limit
 
 
 async def _do_ssh(
@@ -253,11 +266,16 @@ async def _do_ssh(
     except (asyncssh.Error, OSError) as exc:
         raise ToolBail(f"SSH transport error: {type(exc).__name__}: {exc}") from exc
 
+    limit = settings.ssh_max_output_chars
     try:
         async with conn:
             try:
                 async with asyncio.timeout(timeout):
-                    proc = await conn.run(command, check=False, encoding="utf-8", errors="replace")
+                    proc = await conn.create_process(command, encoding="utf-8", errors="replace")
+                    (stdout, stdout_trunc), (stderr, stderr_trunc) = await asyncio.gather(
+                        _collect(proc.stdout, limit), _collect(proc.stderr, limit)
+                    )
+                    await proc.wait_closed()
             except TimeoutError as exc:
                 conn.abort()
                 raise ToolBail(
@@ -266,11 +284,8 @@ async def _do_ssh(
     except asyncssh.Error as exc:
         raise ToolBail(f"SSH transport error: {type(exc).__name__}: {exc}") from exc
 
-    limit = settings.ssh_max_output_chars
-    stdout, stdout_trunc = _cap(str(proc.stdout or ""), limit)
-    stderr, stderr_trunc = _cap(str(proc.stderr or ""), limit)
     # ``exit_status`` is None when the remote process died by signal; surface -1
-    # (and note the signal in stderr is already present in ``proc.stderr``).
+    # (and note the signal in stderr is already present in ``stderr``).
     exit_code = proc.exit_status if proc.exit_status is not None else -1
     result: dict[str, Any] = {"exit_code": exit_code, "stdout": stdout, "stderr": stderr}
     if stdout_trunc:

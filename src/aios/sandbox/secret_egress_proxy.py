@@ -154,14 +154,10 @@ _HOP_BY_HOP_REQUEST_HEADERS: frozenset[str] = frozenset(
     }
 )
 
-# Stripped from the response before streaming it back. ``content-encoding``
-# is dropped because httpx decodes the body (we re-stream decoded bytes).
-# ``content-length`` is handled separately in ``_stream_response`` (kept when
-# the length is still accurate, dropped when we re-decode the body).
+# Stripped from the response before streaming it back.
 _HOP_BY_HOP_RESPONSE_HEADERS: frozenset[str] = frozenset(
     {
         "connection",
-        "content-encoding",
         "transfer-encoding",
         "keep-alive",
         "proxy-authenticate",
@@ -1129,28 +1125,21 @@ class SecretEgressProxy:
     async def _stream_response(
         self, conn: h11.Connection, writer: asyncio.StreamWriter, upstream: httpx.Response
     ) -> None:
-        # httpx decodes content-encoding in aiter_bytes, so a content-length
-        # from an encoded response would be wrong — drop it then and let h11
-        # re-frame as chunked. With no content-encoding the length is accurate;
-        # keep it so a known-length or bodiless response (e.g. a HEAD reply) is
-        # length-framed instead of carrying a spurious Transfer-Encoding.
-        had_encoding = any(name.lower() == b"content-encoding" for name, _ in upstream.headers.raw)
-        resp_headers: list[tuple[bytes, bytes]] = []
-        for name, value in upstream.headers.raw:
-            lname = name.decode("latin-1").lower()
-            if lname == "content-length":
-                if not had_encoding:
-                    resp_headers.append((name, value))
-                continue
-            if lname in _HOP_BY_HOP_RESPONSE_HEADERS:
-                continue
-            resp_headers.append((name, value))
+        # The body goes back exactly as it came, so what the headers say about its
+        # encoding and length stays true. Unpacking it here would take a decoder for
+        # everything a client may ask for (httpx has none for brotli and would hand on
+        # the packed bytes), and 64 KB can unpack to 64 MB of this worker's memory.
+        resp_headers: list[tuple[bytes, bytes]] = [
+            (name, value)
+            for name, value in upstream.headers.raw
+            if name.decode("latin-1").lower() not in _HOP_BY_HOP_RESPONSE_HEADERS
+        ]
         resp_headers.append((b"connection", b"close"))
         writer.write(
             _h11_send(conn, h11.Response(status_code=upstream.status_code, headers=resp_headers))
         )
         # Responses are NOT scrubbed (#881) — stream straight back.
-        async for chunk in upstream.aiter_bytes():
+        async for chunk in upstream.aiter_raw():
             framed = _h11_send(conn, h11.Data(data=chunk))
             if framed:
                 writer.write(framed)

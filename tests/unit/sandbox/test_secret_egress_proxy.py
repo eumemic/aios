@@ -44,6 +44,7 @@ from aios.sandbox.secret_egress_proxy import (
     _request_path,
 )
 from aios.services.vaults import SECRET_PLACEHOLDER_PREFIX, ResolvedEnvVarCredential
+from tests.helpers.responses import packed, unread
 
 SEED = bytes(range(32))
 # TEST-NET-3 sentinel: what the monkeypatched resolver pins to. Never dialed
@@ -90,7 +91,7 @@ def crypto_box_runtime() -> Iterator[None]:
 def _mock_upstream(captured: list[httpx.Request]) -> httpx.MockTransport:
     async def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        return httpx.Response(200, headers={"x-upstream": "ok"}, content=b"upstream-body")
+        return unread(httpx.Response(200, headers={"x-upstream": "ok"}, content=b"upstream-body"))
 
     return httpx.MockTransport(handler)
 
@@ -713,7 +714,7 @@ class TestOutboundOnly:
         # hard boundary, not this proxy. A reflecting host returns the real
         # secret straight back into the sandbox.
         async def echo(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=b"you sent ghp_REALSECRET")
+            return unread(httpx.Response(200, content=b"you sent ghp_REALSECRET"))
 
         proxy, _ = await make_proxy(
             [_cred("GH_TOKEN", "ghp_REALSECRET", ("api.allowed.test",), PH_GH)],
@@ -1191,7 +1192,8 @@ class TestExpect100Continue:
 class TestResponseFraming:
     async def test_known_length_response_is_length_framed(self, make_proxy: MakeProxy) -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=b"hello")  # httpx sets content-length: 5
+            # httpx sets content-length: 5
+            return unread(httpx.Response(200, content=b"hello"))
 
         proxy, _ = await make_proxy(
             [_cred("GH_TOKEN", "ghp_REALSECRET", ("api.allowed.test",), PH_GH)],
@@ -1205,10 +1207,31 @@ class TestResponseFraming:
             body = await asyncio.wait_for(reader.read(4096), 5)
         finally:
             writer.close()
-        # No content-encoding → length is accurate → length-framed, not chunked.
         assert b"content-length: 5" in head
         assert b"transfer-encoding" not in head
         assert b"hello" in body
+
+    @pytest.mark.parametrize("packing", ["gzip", "br"])
+    async def test_packed_response_goes_back_as_it_came(
+        self, make_proxy: MakeProxy, packing: str
+    ) -> None:
+        """What Node's ``fetch`` and browsers get from many servers. Unpacked here, a
+        small one could fill the worker's memory; httpx can't unpack brotli at all."""
+        proxy, _ = await make_proxy(
+            [_cred("GH_TOKEN", "ghp_REALSECRET", ("api.allowed.test",), PH_GH)],
+            transport=httpx.MockTransport(lambda _request: packed(packing, b"packed-body")),
+        )
+        reader, writer = await _open_tls(proxy, "api.allowed.test")
+        try:
+            writer.write(b"GET /x HTTP/1.1\r\nHost: api.allowed.test\r\n\r\n")
+            await writer.drain()
+            head = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)).lower()
+            body = await asyncio.wait_for(reader.read(), 5)
+        finally:
+            writer.close()
+        assert b"content-encoding: " + packing.encode() in head
+        assert b"content-length: 11" in head
+        assert body == b"packed-body"
 
 
 class TestRequestBodyCap:

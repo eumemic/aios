@@ -25,6 +25,7 @@ import pytest
 import uvicorn
 
 from aios.sandbox.git_proxy import GitProxy, repo_key
+from tests.helpers.responses import packed
 
 
 def _basic_auth(token: str) -> str:
@@ -47,7 +48,7 @@ def _make_mock_transport(captured: list[httpx.Request]) -> httpx.MockTransport:
                 "transfer-encoding": "chunked",
                 "connection": "keep-alive",
             },
-            content=b"upstream-body",
+            stream=httpx.ByteStream(b"upstream-body"),
         )
 
     return httpx.MockTransport(handler)
@@ -187,6 +188,21 @@ class TestForwarding:
                 f"http://127.0.0.1:{proxy.port}/git/{proxy.secret}/acme/foo/info/refs"
             )
             assert r.content == b"upstream-body"
+
+    async def test_packed_response_goes_back_as_it_came(self) -> None:
+        p = GitProxy({"acme/foo": "ghp_TEST"})
+        await p._client.aclose()
+        p._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: packed("br", b"packed-body"))
+        )
+        await p.start()
+        try:
+            url = f"http://127.0.0.1:{p.port}/git/{p.secret}/acme/foo/info/refs"
+            async with httpx.AsyncClient() as client, client.stream("GET", url) as r:
+                assert (r.headers["content-encoding"], r.headers["content-length"]) == ("br", "11")
+                assert b"".join([chunk async for chunk in r.aiter_raw()]) == b"packed-body"
+        finally:
+            await p.stop()
 
 
 class TestUpstreamFailure:
