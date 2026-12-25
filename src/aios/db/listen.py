@@ -217,6 +217,13 @@ async def _open_drop_oldest_listener(
     for the new one and logs ``log_key`` with ``log_fields`` (+ ``queue_max``).
     SSE consumers recover from drops by reconnecting with ``?after_seq=``.
 
+    When the connection is lost (Postgres restarted, the backend was killed, the
+    network dropped) the queue is shut down: ``get`` hands out what is already in it
+    and then raises :class:`asyncio.QueueShutDown`. Without that the consumer waits
+    forever for announcements that cannot come, and an SSE client goes on believing
+    in the stream because its pings keep arriving: after a restart of Postgres,
+    connectors kept receiving messages but sent none until they were restarted too.
+
     ``on_connected`` is an optional post-``add_listener`` hook run on the
     dedicated connection. It exists for exactly one caller —
     :func:`open_listen_for_events`, which passes ``acquire_subscriber_lock`` to
@@ -258,6 +265,7 @@ async def _open_drop_oldest_listener(
                 except (asyncio.QueueEmpty, asyncio.QueueFull):
                     pass
 
+        conn.add_termination_listener(lambda _conn: queue.shutdown())
         await conn.add_listener(channel, _callback)
         if on_connected is not None:
             await on_connected(conn)
@@ -444,6 +452,7 @@ async def listen_for_connector_result(
                 except asyncio.QueueFull:
                     log.warning("listen.connector_result_queue_full", call_id=call_id)
 
+            conn.add_termination_listener(lambda _conn: queue.shutdown())
             await conn.add_listener(channel, _callback)
             yield queue
         finally:
@@ -586,6 +595,7 @@ async def listen_for_browser_result(
                 except asyncio.QueueFull:
                     log.warning("listen.browser_result_queue_full", call_id=call_id)
 
+            conn.add_termination_listener(lambda _conn: queue.shutdown())
             await conn.add_listener(channel, _callback)
             yield queue
         finally:

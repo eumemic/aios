@@ -1224,7 +1224,9 @@ async def wait_for_events(
                     break
                 try:
                     payload = await asyncio.wait_for(queue.get(), timeout=remaining)
-                except TimeoutError:
+                except (TimeoutError, asyncio.QueueShutDown):
+                    # Time is up, or the LISTEN connection is gone and nothing more
+                    # would be announced: the client asks again either way.
                     break
                 if payload.startswith("{"):
                     continue
