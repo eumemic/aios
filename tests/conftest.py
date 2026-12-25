@@ -1,6 +1,6 @@
 """Shared pytest fixtures for aios tests.
 
-* ``postgres_container`` — session-scoped testcontainer running Postgres 16
+* ``postgres_container`` — session-scoped testcontainer running Postgres
 * ``migrated_db_url`` — runs alembic upgrade head + applies the procrastinate
   schema and aios lock-release trigger against the testcontainer
 * ``_truncate_sql`` — session-scoped: the ``TRUNCATE`` statement covering
@@ -114,6 +114,12 @@ needs_docker = pytest.mark.skipif(
 )
 
 
+# The major version production runs, so that query plans are checked against the
+# planner that will choose them. ``compose.yml`` starts 16, which CI covers by
+# setting ``AIOS_TEST_POSTGRES_IMAGE`` on the non-docker e2e shard.
+_POSTGRES_IMAGE = "postgres:18-alpine"
+
+
 @pytest.fixture(scope="session")
 def postgres_container() -> Iterator[Any]:
     if not _docker_available():
@@ -124,7 +130,8 @@ def postgres_container() -> Iterator[Any]:
     # container, so trade it for markedly cheaper commits and DDL.  This
     # speeds the TRUNCATE-per-test reset and every alembic replay, most
     # visibly on fsync-slow CI runner disks.
-    with PostgresContainer("postgres:16-alpine").with_command(
+    image = os.environ.get("AIOS_TEST_POSTGRES_IMAGE", _POSTGRES_IMAGE)
+    with PostgresContainer(image).with_command(
         "postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off"
     ) as pg:
         yield pg
