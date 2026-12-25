@@ -139,6 +139,30 @@ class TestBuildIptablesScript:
         script = build_iptables_script(allowed_hosts={"api.example.com"})
         assert '"$IPT" -P OUTPUT DROP' in script
 
+    def test_refuses_what_it_does_not_allow_instead_of_letting_it_time_out(self) -> None:
+        """The refusal is the last rule: anything after it could never match."""
+        script = build_iptables_script(
+            {"example.com"},
+            [("aios-worker", 8080)],
+            dnat_hosts=["api.secret.com"],
+            dnat_target=("aios-worker", 49152),
+            dns_port=53535,
+        )
+        rules = [line.strip() for line in script.splitlines() if " -A OUTPUT " in line]
+        v4_filter = [r for r in rules if r.startswith('"$IPT" -A OUTPUT ')]
+        assert v4_filter[-1] == '"$IPT" -A OUTPUT -j REJECT --reject-with icmp-port-unreachable'
+
+    def test_a_credential_host_gets_no_direct_rule_however_it_is_spelled(self) -> None:
+        """Its traffic must go through the proxy, so its real addresses stay refused."""
+        script = build_iptables_script(
+            {"API.secret.com", "example.com"},
+            dnat_hosts=["api.secret.com"],
+            dnat_target=("aios-worker", 49152),
+            dns_port=53535,
+        )
+        assert "# Allow example.com" in script
+        assert "# Allow API.secret.com" not in script
+
     def test_includes_each_allowed_host(self) -> None:
         script = build_iptables_script(allowed_hosts={"api.example.com", "cdn.example.com"})
         assert "resolve_ipv4 api.example.com" in script

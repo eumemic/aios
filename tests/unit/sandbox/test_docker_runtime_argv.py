@@ -642,3 +642,24 @@ async def test_create_resume_does_not_restamp_base_image_id(
 
     assert not any(c[1] == "pull" for c in calls)
     assert not any(a.startswith(f"{BASE_IMAGE_ID_LABEL_KEY}=") for a in _run_argv(calls))
+
+
+async def test_pinned_hosts_become_hosts_file_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_run(
+        argv: list[str], *, timeout_s: float = 30.0, snapshot_timeout: bool = False
+    ) -> tuple[int, bytes, bytes]:
+        del timeout_s
+        calls.append(list(argv))
+        return 0, b"deadbeefcafe\n", b""
+
+    monkeypatch.setattr(docker_backend, "run_docker_cli", fake_run)
+    pins = {"b.example": "203.0.113.2", "a.example": "203.0.113.1"}
+    await DockerBackend().create(replace(_spec(), pinned_hosts=pins))
+
+    run = _run_argv(calls)
+    assert [run[i + 1] for i, token in enumerate(run) if token == "--add-host"] == [
+        "a.example:203.0.113.1",
+        "b.example:203.0.113.2",
+    ]

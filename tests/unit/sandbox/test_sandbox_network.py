@@ -3,10 +3,14 @@ runner is patched so no real daemon is required."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
+import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -17,6 +21,7 @@ from aios.sandbox.network import (
     WORKER_NETWORK_ALIAS,
     ensure_browser_network,
     ensure_sandbox_network,
+    pin_hosts,
     resolve_host_gateway,
     resolve_network_alias_ipv4,
 )
@@ -475,3 +480,57 @@ class TestResolveNetworkAliasIPv4:
         install_docker_responder(monkeypatch, responder)
         with pytest.raises(RuntimeError, match="listing containers on network"):
             await resolve_network_alias_ipv4(WORKER_NETWORK_ALIAS)
+
+
+class TestPinHosts:
+    """Each name is resolved once, to one address, for the life of a sandbox."""
+
+    @staticmethod
+    def _answer(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[str]]) -> None:
+        def getaddrinfo(host: str, port: object, family: int, type: int) -> list[Any]:
+            assert family == socket.AF_INET
+            if host not in answers:
+                raise socket.gaierror(socket.EAI_NONAME, "unknown")
+            return [(family, type, 6, "", (address, 0)) for address in answers[host]]
+
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+    async def test_one_address_per_name_and_a_miss_is_left_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._answer(monkeypatch, {"a.example": ["8.8.8.8", "8.8.4.4"], "b.example": ["1.1.1.1"]})
+        assert await pin_hosts(["b.example", "gone.example", "a.example"]) == {
+            "a.example": "8.8.8.8",
+            "b.example": "1.1.1.1",
+        }
+
+    async def test_a_private_address_is_never_pinned(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The worker can resolve names on networks the sandbox is not on, such as
+        another container's. Those stay for the sandbox's own network to answer."""
+        self._answer(
+            monkeypatch,
+            {"database": ["172.18.0.2"], "mixed.example": ["10.0.0.9", "8.8.8.8"]},
+        )
+        assert await pin_hosts(["database", "mixed.example"]) == {"mixed.example": "8.8.8.8"}
+
+    async def test_a_name_that_never_answers_holds_up_nothing_else(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Neither the other names nor the threads the rest of the worker uses."""
+        release = threading.Event()
+
+        def getaddrinfo(host: str, port: object, family: int, type: int) -> list[Any]:
+            if host.startswith("slow"):
+                release.wait(30)
+            return [(family, type, 6, "", ("8.8.8.8", 0))]
+
+        monkeypatch.setattr(sandbox_network, "_PIN_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        try:
+            async with asyncio.timeout(5):
+                slow = [f"slow{n}.example" for n in range(3)]
+                assert await pin_hosts([*slow, "a.example"]) == {"a.example": "8.8.8.8"}
+                await asyncio.to_thread(lambda: None)
+        finally:
+            release.set()
