@@ -3,8 +3,10 @@
 Procrastinate emits ``job_inserted`` NOTIFY only on INSERT, so a queued
 same-session wake's lock-release transition is invisible to the worker
 and pickup waits up to ``fetch_job_polling_interval`` (5s default).
-This trigger fires the same NOTIFY on ``doing → !doing`` transitions
-(issue #237). The 5s polling remains as a correctness backstop.
+This trigger fires the same NOTIFY when a job stops being ``doing``
+(issue #237), which it does in either of two ways: a failed one has its
+status updated, a successful one is deleted (``WORKER_DELETE_JOBS``). The
+5s polling remains as a correctness backstop.
 
 The DDL takes an AccessExclusive lock on ``procrastinate_jobs`` — the
 hottest table in the system — so ``aios migrate`` only runs it when the
@@ -24,10 +26,10 @@ _LOCK_RELEASE_FUNCTION_BODY = """
 DECLARE
     payload TEXT;
 BEGIN
-    SELECT json_build_object('type', 'job_inserted', 'job_id', NEW.id)::text INTO payload;
-    PERFORM pg_notify('procrastinate_queue_v1#' || NEW.queue_name, payload);
+    SELECT json_build_object('type', 'job_inserted', 'job_id', OLD.id)::text INTO payload;
+    PERFORM pg_notify('procrastinate_queue_v1#' || OLD.queue_name, payload);
     PERFORM pg_notify('procrastinate_any_queue_v1', payload);
-    RETURN NEW;
+    RETURN NULL;
 END;
 """
 
@@ -40,9 +42,9 @@ AS $${_LOCK_RELEASE_FUNCTION_BODY}$$;
 DROP TRIGGER IF EXISTS {LOCK_RELEASE_TRIGGER_NAME} ON procrastinate_jobs;
 
 CREATE TRIGGER {LOCK_RELEASE_TRIGGER_NAME}
-    AFTER UPDATE OF status ON procrastinate_jobs
+    AFTER DELETE OR UPDATE OF status ON procrastinate_jobs
     FOR EACH ROW
-    WHEN (OLD.status = 'doing' AND NEW.status != 'doing')
+    WHEN (OLD.status = 'doing')
     EXECUTE FUNCTION {LOCK_RELEASE_FUNCTION_NAME}();
 """
 
@@ -91,10 +93,9 @@ def expected_triggerdef(table_schema: str) -> str:
     printed unqualified (it lives in the same schema as the table).
     """
     return (
-        f"CREATE TRIGGER {LOCK_RELEASE_TRIGGER_NAME} AFTER UPDATE OF status ON "
+        f"CREATE TRIGGER {LOCK_RELEASE_TRIGGER_NAME} AFTER DELETE OR UPDATE OF status ON "
         f"{_quote_ident(table_schema)}.procrastinate_jobs FOR EACH ROW WHEN "
-        "(((old.status = 'doing'::procrastinate_job_status) AND "
-        "(new.status <> 'doing'::procrastinate_job_status))) "
+        "((old.status = 'doing'::procrastinate_job_status)) "
         f"EXECUTE FUNCTION {LOCK_RELEASE_FUNCTION_NAME}()"
     )
 
