@@ -29,10 +29,13 @@ def _install_exec_capture(
     calls: dict[str, object] = {}
     now = 1000.0
 
-    async def fake_run(argv: list[str], *, timeout_s: float) -> tuple[int, bytes, bytes, bool]:
+    async def fake_run(
+        argv: list[str], *, timeout_s: float, max_output_bytes: int
+    ) -> tuple[int, bytes, bytes, bool]:
         nonlocal now
         calls["argv"] = list(argv)
         calls["timeout_s"] = timeout_s
+        calls["max_output_bytes"] = max_output_bytes
         now += ran_s
         return rc, b"out", b"err", timed_out
 
@@ -144,6 +147,13 @@ async def test_ordinary_exit_codes_not_flagged(monkeypatch: pytest.MonkeyPatch) 
         _handle(), "false", timeout_seconds=30, max_output_bytes=1000
     )
     assert result.timed_out is False
+
+
+async def test_output_is_bounded_while_it_is_collected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cutting it afterwards is too late: by then all of it was in the worker's memory."""
+    calls = _install_exec_capture(monkeypatch)
+    await DockerBackend().exec(_handle(), "yes", timeout_seconds=30, max_output_bytes=1000)
+    assert calls["max_output_bytes"] == 1000
 
 
 async def test_host_backstop_path_preserved(monkeypatch: pytest.MonkeyPatch) -> None:

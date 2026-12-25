@@ -780,7 +780,7 @@ class DockerBackend:
         )
         started = monotonic()
         rc, stdout_bytes, stderr_bytes, timed_out = await run_subprocess_with_timeout(
-            argv, timeout_s=host_timeout_s
+            argv, timeout_s=host_timeout_s, max_output_bytes=max_output_bytes
         )
         # When the in-container ``timeout`` fires it returns 137 well before the
         # host backstop, so the host-derived ``timed_out`` is False on a real
