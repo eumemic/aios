@@ -287,9 +287,12 @@ async def test_the_sample_is_answered_deduped_capped_and_seeded(
 
     again = await _sample(run, agent_id=agent)
     assert again == result
-    other = await _sample(run, agent_id=agent, seed="s2", n=2)
-    first_two = await _sample(run, agent_id=agent, n=2)
-    assert other["items"] != first_two["items"]
+    # The ids are random, so any one seed may draw the same two of the five.
+    drawn = [
+        [i["request_ref"]["request_id"] for i in (await _sample(run, **args))["items"]]
+        for args in ({"agent_id": agent, "n": 2, "seed": f"s{n}"} for n in range(12))
+    ]
+    assert any(ids != drawn[0] for ids in drawn)
 
 
 async def test_a_sampled_request_is_paired_with_its_own_answer(

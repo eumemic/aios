@@ -646,8 +646,9 @@ async def test_unavailable_items_are_replaced_from_the_sample(pool: asyncpg.Pool
     so it still has the n its power needs (12 of the 12 that can be)."""
     out, _ = await _gate(pool, _bar(), unavailable=4)
     assert out["stats"]["n"] == 12
-    excluded = out["exclusions"]["unavailable"]
-    assert 1 <= excluded <= 4
+    # Once in 1,820 runs the sample meets none of the four.
+    excluded = out["exclusions"].get("unavailable", 0)
+    assert excluded <= 4
     assert out["diagnostics"]["considered"] == 12 + excluded
 
 

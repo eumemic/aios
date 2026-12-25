@@ -369,7 +369,22 @@ async def test_reverse_index_used_by_children_of_predicate(
     """EXPLAIN pins the 0103 reverse indexes to the exact children-of predicate."""
     pool, account_id, env_id = pool_env
     root = await _seed_run(pool, account_id=account_id, environment_id=env_id)
+    _agent, _env, session = await seed_agent_env_session(
+        pool, account_id=account_id, prefix="callers"
+    )
     async with pool.acquire() as conn:
+        # Requests from many callers: on a nearly empty table every index on them
+        # costs the same, and which one is taken is chance.
+        await conn.execute(
+            "INSERT INTO events (id, session_id, account_id, seq, kind, data) "
+            "SELECT 'evt_caller_' || g, $1, $2, 1000 + g, 'lifecycle', jsonb_build_object("
+            "  'event', 'request_opened', 'request_id', 'req_' || g,"
+            "  'caller', jsonb_build_object('kind', 'run', 'id', 'wfr_' || g)) "
+            "FROM generate_series(1, 500) g",
+            session.id,
+            account_id,
+        )
+        await conn.execute("ANALYZE events")
         # The runtime planner only prefers the index on a non-trivial table; force
         # index consideration so the plan shape is deterministic in a small test
         # table (seqscan is otherwise cheaper).

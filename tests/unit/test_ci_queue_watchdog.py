@@ -62,7 +62,16 @@ def test_every_code_validation_job_has_a_finite_timeout() -> None:
             )
 
     # The jobs themselves are a contract: losing one silently would drop its timeout check.
-    assert set(timeouts) == {"detect", "lint", "unit", "connectors", "integration", "e2e"}
+    assert set(timeouts) == {
+        "detect",
+        "lint",
+        "unit",
+        "connectors",
+        "integration-part",
+        "integration",
+        "e2e",
+        "e2e-docker",
+    }
 
 
 def test_watchdog_flags_oldest_nonterminal_master_run_past_twice_p95() -> None:

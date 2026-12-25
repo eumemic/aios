@@ -341,7 +341,7 @@ async def test_save_on_top_of_a_flattened_image(
     # A budget of 0 forces the flatten path.
     assert (
         await cycle(
-            "head -c 400000000 /dev/zero > /root/bulk && echo one > /root/first",
+            "head -c 100000000 /dev/zero > /root/bulk && echo one > /root/first",
             resume=False,
             budget=0,
         )
@@ -376,7 +376,7 @@ async def test_save_on_top_of_a_flattened_image(
             'printf "%s %s" "$HOME" "${PATH:+path}"',
         )
         assert rc == 0, output
-        assert output.split() == ["400000000", "65536", "gone", "/root", "path"]
+        assert output.split() == ["100000000", "65536", "gone", "/root", "path"]
     finally:
         await backend.destroy(handle)
 
@@ -386,7 +386,7 @@ async def test_save_on_top_of_a_flattened_image(
     assert await cycle("rm /root/bulk", resume=True, budget=1) == "committed"
     assert await cycle("echo four > /root/fourth", resume=True, budget=1) == "flattened"
     shrunk = await backend.image_disk_cost(tag)
-    assert shrunk.chain is not None and shrunk.chain < flat.chain - 390_000_000
+    assert shrunk.chain is not None and shrunk.chain < flat.chain - 90_000_000
 
 
 async def test_lockdown_survives_poisoned_iptables_on_resume(
