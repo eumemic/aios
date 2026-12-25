@@ -643,6 +643,10 @@ jobs:
         # cannot reconstruct a failure during session fixture setup. A stable
         # regression remains blocking because it fails both attempts.
         if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'non-docker'
+        env:
+          # What ``compose.yml`` starts. Every other suite runs the version in
+          # tests/conftest.py, the one production runs.
+          AIOS_TEST_POSTGRES_IMAGE: postgres:16-alpine
         run: |
           if ! uv run pytest tests/e2e -q -m "not docker" -n 0 --durations=25; then
             echo "::warning::FLAKE_RETRY e2e-non-docker"
