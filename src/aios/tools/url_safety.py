@@ -71,21 +71,27 @@ def is_blocked_ip(ip_str: str) -> bool:
 
 
 def is_safe_url(url: str) -> bool:
-    """Return True if the URL target is not a private/internal address.
+    """Return True if the URL target is not a private/internal address."""
+    return why_unsafe(url) is None
+
+
+def why_unsafe(url: str) -> str | None:
+    """Why ``url`` must not be fetched, or ``None`` if nothing speaks against it.
 
     Resolves the hostname to an IP and checks against private ranges.
     Fails closed: DNS errors and unexpected exceptions block the request.
     """
+    internal = "URL targets a private/internal address"
     try:
         parsed = urlparse(url)
         hostname = (parsed.hostname or "").strip().lower()
         if not hostname:
-            return False
+            return "URL has no host name"
 
         # Block known internal hostnames
         if hostname in _BLOCKED_HOSTNAMES:
             log.warning("blocked_internal_hostname", hostname=hostname)
-            return False
+            return internal
 
         # Try to resolve and check IP
         try:
@@ -94,7 +100,7 @@ def is_safe_url(url: str) -> bool:
             # DNS resolution failed — fail closed. If DNS can't resolve it,
             # the HTTP client will also fail, so blocking loses nothing.
             log.warning("blocked_dns_resolution_failed", hostname=hostname)
-            return False
+            return f"no address found for host {hostname!r}"
 
         for _family, _, _, _, sockaddr in addr_info:
             ip_str = sockaddr[0]
@@ -105,15 +111,15 @@ def is_safe_url(url: str) -> bool:
 
             if _is_blocked_ip(ip):
                 log.warning("blocked_private_address", hostname=hostname, ip=ip_str)
-                return False
+                return internal
 
-        return True
+        return None
 
     except Exception as exc:
         # Fail closed on unexpected errors — don't let parsing edge cases
         # become SSRF bypass vectors
         log.warning("blocked_url_safety_error", url=url, error=str(exc))
-        return False
+        return "URL could not be checked"
 
 
 def is_cleartext_credential_target(url: str, *, allow_hosts: frozenset[str] = frozenset()) -> bool:
