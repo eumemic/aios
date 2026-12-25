@@ -33,35 +33,18 @@ import pytest
 from nacl.secret import SecretBox
 
 from tests.conftest import PROJECT_ROOT, needs_docker
+from tests.helpers.alembic import run_alembic
 
 pytestmark = pytest.mark.integration
 
 _MIGRATION_0154 = PROJECT_ROOT / "migrations" / "versions" / "0154_rehome_fleet_to_eumemic_child.py"
 
 
-def _run_alembic(args: list[str], db_url: str, key: bytes) -> subprocess.CompletedProcess[str]:
-    """Subprocess on purpose — do NOT switch to the in-process runner.
-
-    ``_PreFix0154`` rewrites ``migrations/versions/0154_*.py`` on disk between
-    invocations; a fresh interpreter guarantees alembic loads the rewritten
-    file rather than anything a previous in-process run left cached.
-    """
-    uv = shutil.which("uv")
-    if uv is None:
-        raise FileNotFoundError("uv not found on PATH")
-    return subprocess.run(
-        [uv, "run", "alembic", *args],
-        cwd=PROJECT_ROOT,
-        env={
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
-            "HOME": str(Path.home()),
-            "AIOS_DB_URL": db_url,
-            "AIOS_VAULT_KEY": base64.b64encode(key).decode(),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _run_alembic(
+    args: list[str], db_url: str, key: bytes, migrations: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = {"AIOS_VAULT_KEY": base64.b64encode(key).decode()}
+    return run_alembic(args, db_url, extra_env=env, migrations=migrations)
 
 
 def _original_0154_text() -> str:
@@ -92,16 +75,13 @@ def _original_0154_text() -> str:
     return text
 
 
-class _PreFix0154:
-    """Swap 0154's file for its pre-fix text for the duration of the block."""
-
-    def __enter__(self) -> _PreFix0154:
-        self._original = _MIGRATION_0154.read_text()
-        _MIGRATION_0154.write_text(_original_0154_text())
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        _MIGRATION_0154.write_text(self._original)
+@pytest.fixture
+def original_migrations(tmp_path: Path) -> Path:
+    """A copy of the migrations, with 0154 as production ran it."""
+    copy = tmp_path / "migrations"
+    shutil.copytree(_MIGRATION_0154.parents[1], copy, ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / "versions" / _MIGRATION_0154.name).write_text(_original_0154_text())
+    return copy
 
 
 async def _seed(db_url: str, key: bytes) -> None:
@@ -182,7 +162,9 @@ async def _account_tree(db_url: str) -> list[tuple[str, str | None, str]]:
 
 
 @needs_docker
-def test_0165_repairs_a_database_the_original_0154_stranded(migration_db_url: str) -> None:
+def test_0165_repairs_a_database_the_original_0154_stranded(
+    migration_db_url: str, original_migrations: Path
+) -> None:
     """RED then GREEN on the state production is actually in."""
     db_url = migration_db_url
     key = os.urandom(SecretBox.KEY_SIZE)
@@ -193,9 +175,8 @@ def test_0165_repairs_a_database_the_original_0154_stranded(migration_db_url: st
     assert {"acc_tenantA", "acc_tenantB", "acc_grandchild"} <= before
 
     # Apply the migration production actually ran, then stop short of 0165.
-    with _PreFix0154():
-        result = _run_alembic(["upgrade", "0159"], db_url, key)
-        assert result.returncode == 0, result.stderr
+    result = _run_alembic(["upgrade", "0159"], db_url, key, original_migrations)
+    assert result.returncode == 0, result.stderr
 
     # RED: exactly the accounts the issue names have lost provider resolution.
     stranded = asyncio.run(_resolving_accounts(db_url))
@@ -267,15 +248,15 @@ def test_0165_repairs_a_database_the_original_0154_stranded(migration_db_url: st
 
 
 @needs_docker
-def test_0165_is_idempotent(migration_db_url: str) -> None:
+def test_0165_is_idempotent(migration_db_url: str, original_migrations: Path) -> None:
     """Re-running the forward migration changes nothing."""
     db_url = migration_db_url
     key = os.urandom(SecretBox.KEY_SIZE)
 
     assert _run_alembic(["upgrade", "0152"], db_url, key).returncode == 0
     asyncio.run(_seed(db_url, key))
-    with _PreFix0154():
-        assert _run_alembic(["upgrade", "0159"], db_url, key).returncode == 0
+    result = _run_alembic(["upgrade", "0159"], db_url, key, original_migrations)
+    assert result.returncode == 0, result.stderr
     assert _run_alembic(["upgrade", "0165"], db_url, key).returncode == 0
 
     tree_once = asyncio.run(_account_tree(db_url))

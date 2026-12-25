@@ -21,8 +21,6 @@ from tests.e2e.conftest import wait_for_predicate
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.support import read_message_events
 
-pytestmark = pytest.mark.docker
-
 
 async def _read_session_row(harness: Harness, session_id: str) -> dict[str, Any]:
     """Read the maintained scalar columns off ``sessions`` directly (#1746

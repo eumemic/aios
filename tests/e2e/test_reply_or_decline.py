@@ -33,8 +33,6 @@ from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant, tool_call
 
-pytestmark = pytest.mark.docker
-
 _ACCOUNT = "acc_test_stub"
 _CHANNEL = "signal/+1/chat-a"
 

@@ -23,8 +23,6 @@ from aios.models.events import ERRORED_LIFECYCLE_STATUS, ERRORED_LIFECYCLE_STOP_
 from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 
-pytestmark = pytest.mark.docker
-
 
 async def _ensure_agent_and_env(pool: asyncpg.Pool[Any]) -> tuple[str, str]:
     """Idempotently seed the FK targets ``create_session`` needs."""

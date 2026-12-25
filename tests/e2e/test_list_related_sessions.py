@@ -19,8 +19,6 @@ from aios.tools.list_related_sessions import list_related_sessions_handler
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness
 
-pytestmark = pytest.mark.docker
-
 
 async def _make_caller_session(harness: Harness, account_id: str, *, suffix: str) -> str:
     """Create an agent + environment + session under ``account_id``; return

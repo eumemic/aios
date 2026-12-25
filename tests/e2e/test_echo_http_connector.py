@@ -34,8 +34,6 @@ from tests.helpers.connections import (
     issue_runtime_token,
 )
 
-pytestmark = pytest.mark.docker
-
 
 @pytest.fixture
 async def live_server(aios_env: dict[str, str]) -> AsyncIterator[str]:

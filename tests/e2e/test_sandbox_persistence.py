@@ -19,6 +19,7 @@ These tests run real ``docker`` and pull/run the sandbox image; they are
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,7 @@ from aios.sandbox.backends.base import (
 )
 from aios.sandbox.backends.docker import DockerBackend
 from aios.sandbox.spec import snapshot_tag
-from tests.conftest import needs_docker
+from tests.conftest import _POSTGRES_IMAGE, needs_docker
 from tests.helpers.sandbox import run_sandbox
 
 pytestmark = [needs_docker, pytest.mark.docker]
@@ -55,6 +56,7 @@ def _spec(
     workspace: Path,
     snapshot_image: str | None = None,
     env: dict[str, str] | None = None,
+    image: str = IMAGE,
 ) -> SandboxSpec:
     environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", **(env or {})}
     return SandboxSpec(
@@ -68,15 +70,41 @@ def _spec(
             INSTANCE_LABEL_KEY: instance_id,
             SESSION_LABEL_KEY: session_id,
             ENV_KEYS_LABEL_KEY: ",".join(sorted(environment)),
-            BASE_IMAGE_LABEL_KEY: IMAGE,
+            BASE_IMAGE_LABEL_KEY: image,
         },
         network_policy=UnrestrictedNetworking(),
         host_gateway_alias=None,
-        image=IMAGE,
+        image=image,
         snapshot_image=snapshot_image,
         seccomp_profile=SECCOMP_PROFILE,
         runtime=get_settings().sandbox_runtime,
     )
+
+
+@pytest.fixture
+def small_image() -> str:
+    """A base image with little in it, for a test that rewrites its image more than
+    once: with the sandbox image each time takes 15 to 20 seconds.
+
+    Made from the image of the test database, which is there already. Under gVisor
+    only the sandbox image is allowed."""
+    if get_settings().sandbox_runtime == "runsc":
+        return IMAGE
+    name = "aios-test-small-base:ci"
+    subprocess.run(
+        ["docker", "build", "--quiet", "--tag", name, "-"],
+        input=f"""
+FROM {_POSTGRES_IMAGE} AS full
+RUN rm -rf /usr/local/* /usr/lib/llvm* /usr/lib/libLLVM* /usr/share/*
+FROM scratch
+COPY --from=full / /
+CMD ["/usr/bin/tail", "-f", "/dev/null"]
+""",
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    return name
 
 
 async def _write_substantial(backend: DockerBackend, handle: SandboxHandle) -> None:
@@ -306,6 +334,7 @@ async def test_resume_integrity_path_home_pwd(
 
 async def test_save_on_top_of_a_flattened_image(
     daemon: tuple[DockerBackend, str, str, Path],
+    small_image: str,
 ) -> None:
     """After a flatten the next save adds one layer, and the session resumes
     from the pair with everything in place.
@@ -323,6 +352,7 @@ async def test_save_on_top_of_a_flattened_image(
                 session_id=session_id,
                 workspace=workspace,
                 snapshot_image=tag if resume else None,
+                image=small_image,
             )
         )
         try:
@@ -365,7 +395,11 @@ async def test_save_on_top_of_a_flattened_image(
 
     handle = await backend.create(
         _spec(
-            instance_id=instance_id, session_id=session_id, workspace=workspace, snapshot_image=tag
+            instance_id=instance_id,
+            session_id=session_id,
+            workspace=workspace,
+            snapshot_image=tag,
+            image=small_image,
         )
     )
     try:

@@ -3,9 +3,11 @@
 * ``postgres_container`` — session-scoped testcontainer running Postgres
 * ``migrated_db_url`` — runs alembic upgrade head + applies the procrastinate
   schema and aios lock-release trigger against the testcontainer
-* ``_truncate_sql`` — session-scoped: the ``TRUNCATE`` statement covering
-  every public-schema table, computed once after migrations
-* ``_reset_db_state`` — function-scoped: TRUNCATEs all public-schema tables
+* ``seeded_databases`` — session-scoped: databases that take long to fill, filled
+  once and copied for each test
+* ``_empty_tables_function`` — session-scoped: installs the function that
+  empties every public-schema table, once after migrations
+* ``_reset_db_state`` — function-scoped: empties all public-schema tables
   before each test so the session-scoped DB stays isolated between tests.
   Yields the asyncpg connection so downstream fixtures (``aios_env``) can
   reuse it without paying a second connect round-trip
@@ -21,17 +23,21 @@ runs only the unit tests, which is what most local dev iterations use.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import os
 import secrets
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest import mock
+from urllib.parse import urlsplit, urlunsplit
 
+import asyncpg
 import pytest
 import structlog
 
@@ -128,13 +134,18 @@ def postgres_container() -> Iterator[Any]:
 
     # Ephemeral test server: crash-durability is meaningless for a throwaway
     # container, so trade it for markedly cheaper commits and DDL.  This
-    # speeds the TRUNCATE-per-test reset and every alembic replay, most
-    # visibly on fsync-slow CI runner disks.
+    # speeds every alembic replay, most visibly on fsync-slow CI runner disks.
     image = os.environ.get("AIOS_TEST_POSTGRES_IMAGE", _POSTGRES_IMAGE)
-    with PostgresContainer(image).with_command(
+    container = PostgresContainer(image).with_command(
         "postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off"
-    ) as pg:
-        yield pg
+    )
+    container.start()
+    try:
+        yield container
+    finally:
+        # Takes 5 to 20 s after a whole suite. A CI runner is thrown away anyway.
+        if not os.environ.get("CI"):
+            container.stop()
 
 
 @pytest.fixture(scope="session")
@@ -157,8 +168,6 @@ def db_url(request: pytest.FixtureRequest) -> str:
 def migrated_db_url(db_url: str) -> str:
     """Run alembic upgrade head against the testcontainer, then apply the
     procrastinate schema and the aios lock-release trigger. Returns the URL."""
-    import asyncio
-
     from aios.db.migrations import apply_procrastinate_schema, upgrade_to_head
 
     upgrade_to_head(db_url)
@@ -166,60 +175,178 @@ def migrated_db_url(db_url: str) -> str:
     return db_url
 
 
+def _sibling(url: str, suffix: str) -> str:
+    """The URL of another database on the server of ``url``."""
+    parts = urlsplit(url)
+    return urlunsplit(parts._replace(path=f"{parts.path}_{suffix}"))
+
+
+async def _create_database(url: str, *, like: str) -> None:
+    """Create the database at ``url``, or replace it, as a copy of the one at ``like``,
+    planner statistics included. Takes a tenth of a second for 100 MB. Nobody may be
+    connected to ``like``."""
+    await _drop_database(url)
+    name, original = (urlsplit(one).path[1:] for one in (url, like))
+    await _on_server(url, f'CREATE DATABASE "{name}" TEMPLATE "{original}" STRATEGY FILE_COPY')
+
+
+async def _drop_database(url: str) -> None:
+    await _on_server(url, f'DROP DATABASE IF EXISTS "{urlsplit(url).path[1:]}" WITH (FORCE)')
+
+
+async def _on_server(url: str, sql: str) -> None:
+    conn = await asyncpg.connect(urlunsplit(urlsplit(url)._replace(path="/postgres")))
+    try:
+        await conn.execute(sql)
+    finally:
+        await conn.close()
+
+
+class SeededDatabases:
+    """Databases that take long to fill: filled once, then copied for each test."""
+
+    def __init__(self, migrated_db_url: str) -> None:
+        self._url = migrated_db_url
+        self._filled: dict[Callable[..., Any], tuple[str, Any]] = {}
+
+    @asynccontextmanager
+    async def copy(
+        self, seed: Callable[[asyncpg.Pool[Any]], Awaitable[Any]]
+    ) -> AsyncIterator[tuple[asyncpg.Pool[Any], Any]]:
+        """A pool on a copy of the database that ``seed`` filled, and what it returned.
+
+        ``seed`` gets a migrated database with the account ``acc_test_stub``.
+        """
+        async with self.copy_url(seed) as (url, result), self._pool(url) as pool:
+            yield pool, result
+
+    @asynccontextmanager
+    async def copy_url(
+        self, seed: Callable[[asyncpg.Pool[Any]], Awaitable[Any]]
+    ) -> AsyncIterator[tuple[str, Any]]:
+        if seed not in self._filled:
+            url = _sibling(self._url, f"seeded_{len(self._filled)}")
+            await _create_database(url, like=await self._empty())
+            async with self._pool(url) as pool:
+                await pool.execute(_INSERT_ROOT_ACCOUNT)
+                self._filled[seed] = url, await seed(pool)
+        url, result = self._filled[seed]
+        copy_url = _sibling(url, "copy")
+        await _create_database(copy_url, like=url)
+        try:
+            yield copy_url, result
+        finally:
+            await _drop_database(copy_url)
+
+    async def _empty(self) -> str:
+        """A migrated database without any rows. Not a copy of the one the tests share,
+        which has connections."""
+        from aios.db.migrations import apply_procrastinate_schema, upgrade_to_head
+
+        url = _sibling(self._url, "empty")
+        if not self._filled:
+            await _drop_database(url)
+            await _on_server(url, f'CREATE DATABASE "{urlsplit(url).path[1:]}"')
+            await asyncio.to_thread(upgrade_to_head, url)
+            await apply_procrastinate_schema(url)
+        return url
+
+    @staticmethod
+    @asynccontextmanager
+    async def _pool(url: str) -> AsyncIterator[asyncpg.Pool[Any]]:
+        from aios.db.pool import create_pool
+
+        pool = await create_pool(url, min_size=1, max_size=4)
+        try:
+            yield pool
+        finally:
+            await pool.close()
+
+
 @pytest.fixture(scope="session")
-def _truncate_sql(migrated_db_url: str) -> str:
-    """Pre-built ``TRUNCATE`` statement covering every public-schema table.
+def seeded_databases(migrated_db_url: str) -> SeededDatabases:
+    return SeededDatabases(migrated_db_url)
 
-    The schema is fixed once :func:`migrated_db_url` has run, so the
-    ``pg_tables`` lookup belongs at session scope, not in every
-    :func:`_reset_db_state` call.  Eliminating the per-test catalog scan
-    shaves ~3 ms per test off the e2e suite.
-    """
-    import asyncio
 
-    import asyncpg
+_INSERT_ROOT_ACCOUNT = """
+    INSERT INTO accounts (id, parent_account_id, can_mint_children, display_name)
+    VALUES ('acc_test_stub', NULL, TRUE, 'test-root')
+"""
 
-    async def fetch() -> str:
+
+# Leaves every table of ``public`` empty, as one ``TRUNCATE`` of them all would, but
+# touches only those that were used. Truncating 60 mostly unused tables with 200 indexes
+# took longer than most tests.
+#
+# A table that others refer to can only be truncated together with them, which would be
+# most of them, so it is emptied with ``DELETE``. But the planner looks at how large a
+# table's files are and at what it was last told about them, and tests check its plans:
+# a table that has grown, or was analyzed, is truncated after all.
+#
+# ``alembic_version`` is schema-version *metadata*, not test data: without its row the
+# DB reads as "unmigrated", which the boot-admission gate correctly refuses
+# (tests/integration/test_boot_admission_gate_db.py).
+_EMPTY_TABLES_FUNCTION = """
+CREATE SCHEMA test_support;
+CREATE FUNCTION test_support.empty_tables() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    tables regclass[] := ARRAY(
+        SELECT oid FROM pg_class
+         WHERE relnamespace = 'public'::regnamespace AND relkind = 'r'
+           AND relname <> 'alembic_version'
+         ORDER BY oid);
+    referred_to regclass[] := ARRAY(
+        SELECT DISTINCT confrelid FROM pg_constraint WHERE contype = 'f');
+    one regclass;
+    size bigint;
+    rows_known real;
+BEGIN
+    -- Wait for whatever the last test left running, as TRUNCATE does.
+    EXECUTE 'LOCK TABLE ' || array_to_string(tables, ', ') || ' IN ACCESS EXCLUSIVE MODE';
+    -- No foreign key checks and no triggers for the DELETEs.
+    PERFORM set_config('session_replication_role', 'replica', true);
+    FOREACH one IN ARRAY tables LOOP
+        SELECT pg_relation_size(oid), reltuples INTO size, rows_known
+          FROM pg_class WHERE oid = one;
+        IF size = 0 AND rows_known = -1 THEN
+            CONTINUE;  -- as a TRUNCATE leaves it
+        ELSIF one = ANY (referred_to) AND size <= 2 * 8192 AND rows_known = -1 THEN
+            EXECUTE format('DELETE FROM %s', one);
+        ELSE
+            EXECUTE format('TRUNCATE %s CASCADE', one);
+        END IF;
+    END LOOP;
+    PERFORM setval(format('%I.%I', schemaname, sequencename)::regclass, start_value, false)
+       FROM pg_sequences
+      WHERE schemaname = 'public' AND last_value IS NOT NULL;
+END $$;
+"""
+
+
+@pytest.fixture(scope="session")
+def _empty_tables_function(migrated_db_url: str) -> None:
+    async def create() -> None:
         conn = await asyncpg.connect(migrated_db_url)
         try:
-            rows = await conn.fetch(
-                # ``alembic_version`` is schema-version *metadata*, not test
-                # data: it is stamped once by :func:`migrated_db_url` and must
-                # survive the per-test reset.  Truncating it leaves the DB
-                # reading as "unmigrated" (``version_num`` empty), which the
-                # boot-admission gate (tests/integration/test_boot_admission_gate_db.py)
-                # correctly treats as behind every ``contract_rev`` — so the
-                # clean-DB case wrongly raises ``DatabaseBehindContract``.
-                # Exclude it from the truncate so reset clears rows, not schema.
-                "SELECT tablename FROM pg_tables "
-                "WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
-            )
+            await conn.execute(_EMPTY_TABLES_FUNCTION)
         finally:
             await conn.close()
-        if not rows:
-            return ""
-        quoted = ", ".join(f'"{r["tablename"]}"' for r in rows)
-        return f"TRUNCATE {quoted} RESTART IDENTITY CASCADE"
 
-    return asyncio.run(fetch())
+    asyncio.run(create())
 
 
 @pytest.fixture
-async def _reset_db_state(migrated_db_url: str, _truncate_sql: str) -> AsyncIterator[Any]:
-    """TRUNCATE every public-schema table before each test, yielding the
+async def _reset_db_state(migrated_db_url: str, _empty_tables_function: None) -> AsyncIterator[Any]:
+    """Empty every public-schema table before each test, yielding the
     connection so downstream fixtures (``aios_env``) can reuse it instead
     of opening their own.
 
     Restores the cross-test isolation that module-scoped Postgres used to
-    provide.  ``TRUNCATE`` is metadata-only in Postgres, so this is
-    O(tables) regardless of row count.
+    provide.
     """
-    import asyncpg
-
     conn = await asyncpg.connect(migrated_db_url)
     try:
-        if _truncate_sql:
-            await conn.execute(_truncate_sql)
+        await conn.execute("SELECT test_support.empty_tables()")
         yield conn
     finally:
         await conn.close()
@@ -321,13 +448,7 @@ async def aios_env(aios_env_minimal: dict[str, str], _reset_db_state: Any) -> di
     # to the same account_id every test body uses as its scoping arg.
     # Bypasses ``bootstrap_root_account`` (which would generate a fresh
     # ULID we'd have to thread back through 44 test files).
-    await conn.execute(
-        """
-        INSERT INTO accounts
-            (id, parent_account_id, can_mint_children, display_name)
-        VALUES ('acc_test_stub', NULL, TRUE, 'test-root')
-        """
-    )
+    await conn.execute(_INSERT_ROOT_ACCOUNT)
     await conn.execute(
         """
         INSERT INTO account_keys (key_id, account_id, hash, label)

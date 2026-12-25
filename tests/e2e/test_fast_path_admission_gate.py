@@ -46,8 +46,6 @@ from aios.models.events import ERRORED_LIFECYCLE_STATUS, ERRORED_LIFECYCLE_STOP_
 from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 
-pytestmark = pytest.mark.docker
-
 _ACCOUNT = "acc_test_stub"
 
 

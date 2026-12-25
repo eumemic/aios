@@ -31,6 +31,7 @@ import asyncpg
 import pytest
 
 from aios.db.queries.events import UNRESOLVED_TOOL_CALLS_SQL
+from tests.conftest import SeededDatabases
 
 pytestmark = pytest.mark.integration
 
@@ -79,7 +80,7 @@ def _sid(account: str, i: int) -> str:
 
 
 async def _seed(conn: asyncpg.Connection[Any], rng: random.Random) -> None:
-    for acct, parent in ((_ACCOUNT, None), (_OTHER, _ACCOUNT)):
+    for acct, parent in ((_ACCOUNT, "acc_test_stub"), (_OTHER, _ACCOUNT)):
         await conn.execute(
             "INSERT INTO accounts (id, parent_account_id, can_mint_children, display_name) "
             "VALUES ($1, $2, TRUE, $1)",
@@ -172,16 +173,15 @@ async def _seed(conn: asyncpg.Connection[Any], rng: random.Random) -> None:
     await conn.execute("ANALYZE events")
 
 
+async def _seed_pool(pool: asyncpg.Pool[Any]) -> None:
+    async with pool.acquire() as conn:
+        await _seed(conn, random.Random(2560))
+
+
 @pytest.fixture
-async def seeded(
-    migrated_db_url: str, _reset_db_state: None
-) -> AsyncIterator[asyncpg.Connection[Any]]:
-    conn = await asyncpg.connect(migrated_db_url)
-    await _seed(conn, random.Random(2560))
-    try:
+async def seeded(seeded_databases: SeededDatabases) -> AsyncIterator[asyncpg.Connection[Any]]:
+    async with seeded_databases.copy(_seed_pool) as (pool, _), pool.acquire() as conn:
         yield conn
-    finally:
-        await conn.close()
 
 
 def _walk(plan: dict[str, Any]) -> list[dict[str, Any]]:

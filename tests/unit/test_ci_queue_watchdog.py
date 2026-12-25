@@ -14,13 +14,14 @@ from scripts.ci_queue_watchdog import Breach, InsufficientHistory, evaluate_runs
 
 _ROOT = Path(__file__).parents[2]
 _TIMEOUT_EXPRESSION = re.compile(
-    r"\$\{\{\s*matrix\.shard\s*==\s*(?:'docker'|\"docker\")\s*"
+    r"\$\{\{\s*(?:matrix\.shard\s*==\s*'[^']+'|startsWith\(matrix\.shard,\s*'[^']+'\))\s*"
     r"&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}"
 )
 
 
 def _timeout_expression_branches(value: str) -> tuple[int, int] | None:
-    """Return both finite branches of the one expression form this contract supports.
+    """Return both finite branches of the one expression form this contract supports:
+    a test of the shard's name, a number if it holds, a number if not.
 
     Rejecting unrecognised forms is intentional: extracting numeric tokens from an arbitrary
     expression cannot prove that every evaluation path returns one of those numbers.
@@ -35,7 +36,7 @@ def test_every_code_validation_job_has_a_finite_timeout() -> None:
     """Every job must carry a finite timeout -- the defect was a job with NONE.
 
     Asserts the PROPERTY, not exact literals. The e2e timeout is a per-shard expression
-    (docker gets longer for image fallbacks; non-docker stays short so a wedge fails fast),
+    (docker gets longer for image fallbacks; the others stay short so a wedge fails fast),
     so a fixed-value assertion would re-break on every legitimate tuning while proving
     nothing more about the hazard: a job that can hang unbounded.
     """
@@ -62,7 +63,16 @@ def test_every_code_validation_job_has_a_finite_timeout() -> None:
             )
 
     # The jobs themselves are a contract: losing one silently would drop its timeout check.
-    assert set(timeouts) == {"detect", "lint", "unit", "connectors", "integration", "e2e"}
+    assert set(timeouts) == {
+        "detect",
+        "lint",
+        "unit",
+        "connectors",
+        "integration-part",
+        "integration",
+        "e2e",
+        "e2e-docker",
+    }
 
 
 def test_watchdog_flags_oldest_nonterminal_master_run_past_twice_p95() -> None:
