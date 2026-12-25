@@ -592,6 +592,7 @@ class SecretEgressProxy:
         if task is not None:
             self._conns.add(task)
         upstream_writer: asyncio.StreamWriter | None = None
+        host: str | None = None
         try:
             hello, host = await self._read_client_hello(reader)
             if host is None:
@@ -651,7 +652,15 @@ class SecretEgressProxy:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("secret_egress_proxy.dispatch_error", error_type=type(exc).__name__)
+            # A client that hung up is not a failure: Python's HTTP clients reset the
+            # connection as soon as they have their answer, on every request.
+            if reader.exception() is None:
+                log.warning(
+                    "secret_egress_proxy.dispatch_error",
+                    error_type=type(exc).__name__,
+                    server_name=host,
+                    owner_id=self._owner_id,
+                )
         finally:
             if task is not None:
                 self._conns.discard(task)
