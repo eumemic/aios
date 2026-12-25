@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from aios.sandbox.volumes import (
     attachments_root,
     ensure_session_attachments_dir,
     ensure_session_uploads_dir,
+    read_regular_file,
     resolve_to_host_path,
     session_attachments_dir,
     session_uploads_dir,
@@ -327,3 +329,40 @@ class TestResolveToHostPathTraversal:
 
         result = resolve_to_host_path("sess-1", "/workspace/alias.jpg", workspace_path=ws)
         assert result == target.resolve()
+
+
+class TestReadRegularFile:
+    """What an agent puts into its folders can be anything (see the function)."""
+
+    def test_reads_no_more_than_asked_and_tells_the_size(self, tmp_path: Path) -> None:
+        file = tmp_path / "sub" / "large"
+        file.parent.mkdir()
+        file.write_bytes(b"0123456789")
+        assert read_regular_file(tmp_path, file, max_bytes=4) == (b"0123", 10)
+        assert read_regular_file(tmp_path, file, max_bytes=100) == (b"0123456789", 10)
+
+    def test_refuses_what_is_not_a_file(self, tmp_path: Path) -> None:
+        os.mkfifo(tmp_path / "pipe")
+        (tmp_path / "folder").mkdir()
+        probe = os.open(tmp_path, os.O_RDONLY)
+        os.close(probe)
+        for name in ("pipe", "folder", "", "missing", "folder/missing"):
+            with pytest.raises(OSError):
+                read_regular_file(tmp_path, tmp_path / name, max_bytes=100)
+        # Nothing was left open: the lowest free descriptor is still the same.
+        after = os.open(tmp_path, os.O_RDONLY)
+        os.close(after)
+        assert after == probe
+
+    def test_follows_no_link_on_the_way(self, tmp_path: Path) -> None:
+        """One may have been put there after the path was checked."""
+        outside, root = tmp_path / "outside", tmp_path / "root"
+        outside.mkdir()
+        root.mkdir()
+        (outside / "secret").write_text("of somebody else")
+        (root / "folder").symlink_to(outside)
+        (root / "file").symlink_to(outside / "secret")
+        for path in (root / "folder" / "secret", root / "file"):
+            assert path.read_text() == "of somebody else"
+            with pytest.raises(OSError):
+                read_regular_file(root, path, max_bytes=100)
