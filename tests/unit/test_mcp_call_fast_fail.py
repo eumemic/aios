@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -124,6 +125,138 @@ async def test_a_server_without_a_stream_does_not_fail_the_call_in_flight(
         await pool.close_all()
     assert refused.is_set()
     assert result == {"content": "done"}
+
+
+# ── a session the server no longer accepts is replaced ───────────────────────
+
+
+class _Server:
+    """An MCP server that knows its sessions and which tokens are good."""
+
+    def __init__(self) -> None:
+        self.sessions: set[str] = set()
+        self.tokens = {"Bearer one"}
+        self.opened = 0
+        self.ran = 0
+        self.resumed = 0
+        self.refuse_calls_with: int | None = None
+        self.drop_replies = False
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if "last-event-id" in request.headers:
+            self.resumed += 1
+            return httpx.Response(404, text="invalid session")
+        if request.method != "POST":
+            return httpx.Response(405)
+        if request.headers.get("authorization") not in self.tokens:
+            return httpx.Response(401, text="bad token")
+        message = json.loads(request.content)
+        headers = {}
+        if message["method"] == "initialize":
+            self.opened += 1
+            headers["mcp-session-id"] = f"s{self.opened}"
+            self.sessions.add(headers["mcp-session-id"])
+            result: dict[str, Any] = {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "s", "version": "1"},
+            }
+        elif request.headers.get("mcp-session-id") not in self.sessions:
+            return httpx.Response(404, text="invalid session")
+        elif "id" not in message:
+            return httpx.Response(202)
+        elif message["method"] == "tools/list":
+            result = {"tools": [{"name": "do_thing", "inputSchema": {"type": "object"}}]}
+        elif self.refuse_calls_with is not None:
+            return httpx.Response(self.refuse_calls_with, text="refused")
+        else:
+            self.ran += 1
+            await asyncio.sleep(0.01)  # so that two calls at once need two sessions
+            if self.drop_replies:
+                stream = {"content-type": "text/event-stream"}
+                return httpx.Response(200, text="id: 1\nretry: 1\ndata: \n\n", headers=stream)
+            result = {"content": [{"type": "text", "text": "done"}], "isError": False}
+        body = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        return httpx.Response(200, json=body, headers=headers)
+
+
+@pytest.fixture
+async def mcp_server(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Server]:
+    """A server with two sessions idle in the worker's pool, after two calls at once."""
+    from aios.harness import runtime
+    from aios.mcp import pool as mcp_pool
+
+    server = _Server()
+    monkeypatch.setattr(mcp_pool, "PinnedTransport", lambda **_kw: httpx.MockTransport(server))
+    pool = mcp_pool.McpSessionPool()
+    monkeypatch.setattr(runtime, "mcp_session_pool", pool)
+    assert list(await asyncio.gather(_call(), _call())) == [{"content": "done"}] * 2
+    assert (server.opened, server.ran) == (2, 2)
+    yield server
+    await pool.close_all()
+
+
+async def _call(token: str = "one") -> dict[str, Any]:
+    from aios.mcp.client import call_mcp_tool
+
+    headers = {"Authorization": f"Bearer {token}"}
+    return await call_mcp_tool("https://m.example/", "v", headers, "do_thing", {})
+
+
+async def test_a_session_the_server_forgot_is_replaced(mcp_server: _Server) -> None:
+    """A server restart forgets every session. Each pooled one would answer 404 for as
+    long as calls kept it from idling out, so all of them have to go."""
+    mcp_server.sessions.clear()
+
+    assert await _call() == {"content": "done"}
+    assert (mcp_server.opened, mcp_server.ran) == (3, 3)  # one new session, one run
+
+    assert await _call() == {"content": "done"}
+    assert mcp_server.opened == 3
+
+
+async def test_a_session_whose_token_expired_is_replaced(mcp_server: _Server) -> None:
+    mcp_server.tokens = {"Bearer two"}
+
+    assert await _call("two") == {"content": "done"}
+    assert (mcp_server.opened, mcp_server.ran) == (3, 3)
+
+
+async def test_a_call_that_may_have_run_is_never_repeated(mcp_server: _Server) -> None:
+    """The tool runs, its reply stream breaks off, and by the time the SDK picks it up
+    again the server has forgotten the session."""
+    mcp_server.drop_replies = True
+
+    result = await _call()
+
+    assert result["error"] == "MCP server returned HTTP 404: invalid session"
+    assert mcp_server.resumed == 1
+    assert mcp_server.ran == 3  # the two calls before, and this one once
+
+
+@pytest.mark.parametrize("status", [401, 404])
+async def test_a_new_session_that_is_refused_too_ends_the_call(
+    mcp_server: _Server, status: int
+) -> None:
+    mcp_server.refuse_calls_with = status
+
+    result = await _call()
+
+    assert result["error"] == f"MCP server returned HTTP {status}: refused"
+    assert mcp_server.opened == 3
+
+
+async def test_an_error_about_the_call_is_not_repeated_and_costs_only_that_call(
+    mcp_server: _Server,
+) -> None:
+    """The SDK ends its transport on an error reply, so the session goes with it. The
+    next call must not be handed the remains."""
+    mcp_server.refuse_calls_with = 403
+    assert (await _call())["error"] == "MCP server returned HTTP 403: refused"
+    assert mcp_server.opened == 2
+    mcp_server.refuse_calls_with = None
+
+    assert [await _call(), await _call()] == [{"content": "done"}] * 2
 
 
 # ── #1698 (c): a group-shaped failure at call-time → typed error dict, no raise

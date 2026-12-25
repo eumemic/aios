@@ -153,6 +153,12 @@ def validate_mcp_arguments(
     return _format_argument_validation_error(tool_name, arguments, errors)
 
 
+# Statuses that refuse the session itself. 404: the server no longer knows it, and MCP
+# has the client open a new one. 401: it no longer accepts the token the session was
+# opened with.
+_SESSION_REFUSED = frozenset({401, 404})
+
+
 class _McpHttpError(Exception):
     """A tool call hit an HTTP error response (e.g. 403) on the MCP transport.
 
@@ -160,10 +166,12 @@ class _McpHttpError(Exception):
     actionable message instead of a generic timeout.
     """
 
-    def __init__(self, status: int | None, body: str) -> None:
-        self.status = status
-        self.body = body
-        super().__init__(f"HTTP {status}")
+    def __init__(self, sink: HttpErrorSink) -> None:
+        self.status = sink.status
+        self.body = sink.body
+        # The server turned the session away before running anything.
+        self.never_ran = sink.refused_call and sink.status in _SESSION_REFUSED
+        super().__init__(f"HTTP {sink.status}")
 
 
 async def _call_tool_fast(
@@ -207,7 +215,7 @@ async def _call_tool_fast(
     with contextlib.suppress(BaseException):
         await call_task
     if sink is not None and sink.event.is_set():
-        raise _McpHttpError(sink.status, sink.body)
+        raise _McpHttpError(sink)
     raise TimeoutError(f"tool call exceeded {timeout_s:.0f}s")
 
 
@@ -779,36 +787,36 @@ async def call_mcp_tool(
                     ),
                     "code": "transport_error",
                 }
-            entry = await _pool.acquire(url, vault_id, hkey, merged)
-            try:
-                result = await _call_tool_fast(
-                    entry.session,
-                    tool_name,
-                    arguments,
-                    meta,
-                    entry.error_sink,
-                    _TOOL_CALL_TIMEOUT_S,
-                )
-            except _McpHttpError:
-                # Benign application-level HTTP error (e.g. 403 "API not
-                # enabled") — the transport/session is healthy, so return it to
-                # idle for reuse rather than tearing it down and re-handshaking.
-                # shield so a second cancellation can't strand the entry checked
-                # out (leaking a per-key cap slot).
+            while True:
+                entry = await _pool.acquire(url, vault_id, hkey, merged)
+                try:
+                    result = await _call_tool_fast(
+                        entry.session,
+                        tool_name,
+                        arguments,
+                        meta,
+                        entry.error_sink,
+                        _TOOL_CALL_TIMEOUT_S,
+                    )
+                except BaseException as err:
+                    # The session may be broken, and after an HTTP error it is: the SDK
+                    # ends the transport on one. Discard it so the next caller doesn't
+                    # reuse it. shield so a second cancellation can't strand the entry
+                    # checked out (leaking a per-key cap slot).
+                    await asyncio.shield(_pool.discard(url, vault_id, hkey, entry))
+                    if entry.reused and isinstance(err, _McpHttpError) and err.never_ran:
+                        # The other pooled sessions may be refused too, so go on down to
+                        # one opened just now.
+                        continue
+                    # Otherwise don't retry: by the time the error surfaces the request
+                    # may already have reached the server (timeout mid-response-read,
+                    # broken pipe, TCP reset, HTTP/2 GOAWAY), so a retry could duplicate
+                    # a side effect — e.g. ``signal_send`` delivering the same message
+                    # twice. Surface the error so the model can retry through the
+                    # session log.
+                    raise
                 await asyncio.shield(_pool.release(url, vault_id, hkey, entry))
-                raise
-            except BaseException:
-                # Transport failure or cancellation — the session may be broken.
-                # Discard so the next caller doesn't reuse it. Don't retry: by
-                # the time the error surfaces the request may already have
-                # reached the server (timeout mid-response-read, broken pipe, TCP
-                # reset, HTTP/2 GOAWAY), so a retry could duplicate a side effect
-                # — e.g. ``signal_send`` delivering the same message twice.
-                # Surface the error so the model can retry through the session log.
-                await asyncio.shield(_pool.discard(url, vault_id, hkey, entry))
-                raise
-            else:
-                await asyncio.shield(_pool.release(url, vault_id, hkey, entry))
+                break
         else:
             async with AsyncExitStack() as stack:
                 session, _ = await _open_session(url, merged, stack)

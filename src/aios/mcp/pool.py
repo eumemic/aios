@@ -22,8 +22,8 @@ Pool lifecycle:
   caller waits on a per-key :class:`asyncio.Condition` until a release/discard
   frees a slot. The Condition is held across the open so the cap is strict.
 - :meth:`release` returns a healthy session to idle; :meth:`discard` drops a
-  broken one (fire-and-forget close). A benign HTTP error (e.g. 403) releases —
-  the transport is fine; only transport failures discard.
+  broken one (fire-and-forget close). An HTTP error reply breaks one too: the SDK
+  ends its transport on it.
 - The idle reaper closes sessions idle longer than the TTL (idle entries only —
   an in-use entry is by definition active).
 - :meth:`close_all` is called from ``worker_main``'s ``finally`` at shutdown and
@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import json
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack
@@ -153,16 +154,32 @@ class HttpErrorSink:
     event: asyncio.Event = field(default_factory=asyncio.Event)
     status: int | None = None
     body: str = ""
+    # Whether the refused request was the one that asks for the tool to be run. If it
+    # was another, the tool may have run.
+    refused_call: bool = False
 
     def reset(self) -> None:
         self.event.clear()
         self.status = None
         self.body = ""
+        self.refused_call = False
 
-    def record(self, status: int, body: str) -> None:
+    def record(self, status: int, body: str, *, refused_call: bool = False) -> None:
         self.status = status
         self.body = body
+        self.refused_call = refused_call
         self.event.set()
+
+
+def _asks_for_a_tool(request: httpx.Request) -> bool:
+    """Whether ``request`` is a ``tools/call``. Others go out during a call: its reply
+    stream being picked up again, or a notification."""
+    if request.method != "POST":
+        return False
+    try:
+        return bool(json.loads(request.content)["method"] == "tools/call")
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def _make_error_hook(sink: HttpErrorSink) -> Callable[[httpx.Response], Awaitable[None]]:
@@ -187,7 +204,7 @@ def _make_error_hook(sink: HttpErrorSink) -> Callable[[httpx.Response], Awaitabl
             body = response.text[:800]
         except Exception:
             body = ""
-        sink.record(response.status_code, body)
+        sink.record(response.status_code, body, refused_call=_asks_for_a_tool(request))
 
     return _hook
 
@@ -236,6 +253,9 @@ class _Entry:
         # ClientSession baked in the OLD bearer at open time, so it must not
         # return to idle for reuse: :meth:`release` discards it instead (#1030).
         self.discard_on_release = False
+        # Whether this checkout found the session idle in the pool, so opened by an
+        # earlier one: the server may have dropped it since.
+        self.reused = False
 
     async def close(self) -> None:
         """Signal the owner task to exit its contexts and await its completion.
@@ -504,6 +524,7 @@ class McpSessionPool:
                 idle = self._idle.get(key)
                 if idle:
                     entry = idle.pop()
+                    entry.reused = True
                     if not idle:
                         del self._idle[key]
                     self._in_use.setdefault(key, set()).add(entry)
@@ -549,10 +570,8 @@ class McpSessionPool:
     ) -> None:
         """Return a healthy entry to the idle pool for reuse.
 
-        Called when the session is fine — a successful call, or a benign
-        application-level HTTP error (the transport is unaffected). Stamps
-        ``last_used`` (the reaper's staleness signal) and notifies one waiter
-        that a slot is free.
+        Called after a successful call. Stamps ``last_used`` (the reaper's
+        staleness signal) and notifies one waiter that a slot is free.
 
         Exception: if :meth:`evict_by_vault` flagged this entry (an operator
         rotated the vault credential), the entry's live session still carries
@@ -584,7 +603,8 @@ class McpSessionPool:
     ) -> None:
         """Drop a broken entry and close it in the background.
 
-        Called when the session may be broken (transport failure, cancellation).
+        Called when the session may be broken (HTTP error, transport failure,
+        cancellation).
         The caller can't block on close (the owner task may wait up to the httpx
         read timeout before unwinding), so the close is fire-and-forget. Skipping
         close entirely would strand the owner task + httpx client + SSE stream —
