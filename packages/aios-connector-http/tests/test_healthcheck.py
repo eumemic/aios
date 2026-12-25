@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
 
+import aios_connector_http
 import pytest
+from aios_connector_http import _exports
 from aios_connector_http.healthcheck import (
     DEFAULT_HEARTBEAT_PATH,
     heartbeat_is_fresh,
@@ -453,6 +457,25 @@ def test_every_connector_image_defines_a_healthcheck() -> None:
     assert dockerfiles
     for dockerfile in dockerfiles:
         assert "HEALTHCHECK" in dockerfile.read_text(), dockerfile
+
+
+def test_healthcheck_loads_nothing_but_the_standard_library() -> None:
+    """Every connector container starts it every ten seconds, so it must start fast."""
+    script = (
+        "import sys; before = set(sys.modules); import aios_connector_http.healthcheck; "
+        "print(*{name.split('.')[0] for name in set(sys.modules) - before})"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert set(result.stdout.split()) - sys.stdlib_module_names == {"aios_connector_http"}
+
+
+def test_the_package_still_offers_what_it_loads_on_first_use() -> None:
+    for name in _exports.__all__:
+        assert getattr(aios_connector_http, name) is getattr(_exports, name)
+    with pytest.raises(AttributeError):
+        _ = aios_connector_http.no_such_name  # type: ignore[attr-defined]
 
 
 def test_healthcheck_rejects_stale_or_missing_heartbeat(tmp_path: Path) -> None:
