@@ -586,6 +586,37 @@ async def model_token_class_ratios(
         )
 
 
+# The newest ``$2`` calibration spans for a model. Run it only through
+# :func:`model_token_class_ratio_fit`, which rules out the plan that sorts.
+_MODEL_TOKEN_RATIO_FIT_SQL = """
+    SELECT
+        (data->'model_usage'->>'input_tokens')::float AS it,
+        data->'local_tokens_by_class'                 AS by_class
+    FROM events
+    WHERE kind = 'span'
+      AND data->>'event' = 'model_request_end'
+      AND (data->>'is_error')::boolean = false
+      AND data->>'model' = $1
+      AND (data->>'token_baseline_v')::smallint = $3
+      AND data ? 'local_tokens'
+      AND data ? 'local_tokens_by_class'
+      AND data ? 'model'
+      AND (data->'model_usage') ? 'input_tokens'
+      AND (data->'model_usage'->>'input_tokens') IS NOT NULL
+      -- Regex gates make the casts defensive against future malformed or
+      -- non-integral JSON values (e.g. "150.5").
+      AND (data->'model_usage'->>'input_tokens') ~ '^[0-9]+$'
+      AND (data->'model_usage'->>'input_tokens')::numeric > 0
+      AND (data->>'local_tokens') ~ '^[0-9]+$'
+      AND (data->>'local_tokens')::numeric > 0
+    -- Bound the scan to the globally most recent N spans (issue #1711).
+    -- seq is session-local, so created_at must lead across sessions.
+    -- MIN_SAMPLES is still checked below the fetch.
+    ORDER BY created_at DESC, session_id DESC, seq DESC
+    LIMIT $2
+"""
+
+
 async def model_token_class_ratio_fit(
     conn: asyncpg.Connection[Any], model: str, *, account_id: str
 ) -> tuple[dict[str, float] | None, int]:
@@ -607,37 +638,22 @@ async def model_token_class_ratio_fit(
     Its coefficients are byte-identical to a legitimately under-sampled fit,
     so the ``calibration.fit_timeout`` warning emitted at the except site is
     the ONLY runtime signal that separates the two (issue #2401).
+
+    ``enable_sort = off`` is what makes the ``LIMIT`` a bound. Postgres cannot
+    estimate these JSON predicates and assumes one matching row, so reading
+    every span the model ever produced and sorting them costs the same on paper
+    as walking ``events_model_calibration_recency_idx`` newest-first and
+    stopping. It took the sort: 84k spans read to keep 1,000. The transaction
+    only scopes the setting and is always rolled back, so it cannot outlive the
+    read even on a connection that already has a transaction open.
     """
     del account_id
+    tx = conn.transaction()
+    await tx.start()
     try:
+        await conn.execute("SET LOCAL enable_sort = off")
         rows = await conn.fetch(
-            """
-            SELECT
-                (data->'model_usage'->>'input_tokens')::float AS it,
-                data->'local_tokens_by_class'                 AS by_class
-            FROM events
-            WHERE kind = 'span'
-              AND data->>'event' = 'model_request_end'
-              AND (data->>'is_error')::boolean = false
-              AND data->>'model' = $1
-              AND (data->>'token_baseline_v')::smallint = $3
-              AND data ? 'local_tokens'
-              AND data ? 'local_tokens_by_class'
-              AND data ? 'model'
-              AND (data->'model_usage') ? 'input_tokens'
-              AND (data->'model_usage'->>'input_tokens') IS NOT NULL
-              -- Regex gates make the casts defensive against future malformed or
-              -- non-integral JSON values (e.g. "150.5").
-              AND (data->'model_usage'->>'input_tokens') ~ '^[0-9]+$'
-              AND (data->'model_usage'->>'input_tokens')::numeric > 0
-              AND (data->>'local_tokens') ~ '^[0-9]+$'
-              AND (data->>'local_tokens')::numeric > 0
-            -- Bound the scan to the globally most recent N spans (issue #1711).
-            -- seq is session-local, so created_at must lead across sessions.
-            -- MIN_SAMPLES is still checked below the fetch.
-            ORDER BY created_at DESC, session_id DESC, seq DESC
-            LIMIT $2
-            """,
+            _MODEL_TOKEN_RATIO_FIT_SQL,
             model,
             _MODEL_TOKEN_RATIO_SAMPLE_LIMIT,
             TOKEN_BASELINE_CURRENT,
@@ -647,6 +663,8 @@ async def model_token_class_ratio_fit(
         # busy database's statement timeout into a failed product wake.
         log.warning("calibration.fit_timeout", model=model)
         return _neutral_class_targets(), 0
+    finally:
+        await tx.rollback()
     return _fit_class_ratios(rows), len(rows)
 
 
@@ -2616,13 +2634,24 @@ async def replace_event_data(
 async def get_session_event_stats(
     conn: asyncpg.Connection[Any], session_id: str, *, account_id: str
 ) -> tuple[int, datetime | None]:
+    """How many events a session has had, and when the newest one was written.
+
+    The total is the last sequence number handed out. Sequences are gapless as
+    written, so that is the row count too, except on sessions old enough to have
+    had duplicate tool results deleted by migration 0097, where it is higher by
+    the number deleted. Counting rows instead read a session's whole history on
+    every ``GET /v1/sessions/{id}``, and timed out on the longest.
+    """
     row = await conn.fetchrow(
-        "SELECT COUNT(*) AS total, MAX(created_at) AS last_at FROM events "
-        "WHERE session_id = $1 AND account_id = $2",
+        "SELECT s.last_event_seq AS total, "
+        "       (SELECT e.created_at FROM events e "
+        "         WHERE e.session_id = s.id ORDER BY e.seq DESC LIMIT 1) AS last_at "
+        "  FROM sessions s WHERE s.id = $1 AND s.account_id = $2",
         session_id,
         account_id,
     )
-    assert row is not None  # COUNT(*) always returns a row
+    if row is None:
+        return 0, None
     return int(row["total"]), row["last_at"]
 
 

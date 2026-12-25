@@ -31,6 +31,12 @@ _MEASUREMENT_ONLY_CLAUSES: frozenset[str] = frozenset({"abandoned_api_lease"})
 
 # One bounded query deliberately keeps the creation-edge lateral pinned to the
 # parent run.  In particular, a later inbound Ask must never reclassify a Tell.
+#
+# ``open_edges`` reads the requests of unarchived sessions and probes for each
+# one's response. Both ``OFFSET 0``s are load-bearing. As plain joins the same
+# predicates also describe reading every request and response of every session
+# ever archived, or every response in a session once per request. Postgres costs
+# the latter within 0.02% of this plan, so which one ran was down to chance.
 INVARIANT_CANDIDATES_SQL = f"""
 WITH candidate AS (
  SELECT s.id AS session_id, s.account_id, s.created_at, s.parent_run_id,
@@ -58,13 +64,18 @@ WITH candidate AS (
  WHERE s.archived_at IS NULL AND ($7::text IS NULL OR s.id = $7::text)
 ), open_edges AS (
  SELECT c.*, e.data AS edge, e.created_at AS edge_created
- FROM candidate c JOIN events e ON e.session_id=c.session_id AND e.account_id=c.account_id
- WHERE e.kind='lifecycle' AND e.data->>'event'='request_opened'
-   AND COALESCE((e.data->>'awaited')::boolean, true)
-   AND NOT EXISTS (SELECT 1 FROM events rr WHERE rr.session_id=e.session_id
-     AND rr.account_id=e.account_id AND rr.kind='lifecycle'
-     AND rr.data->>'event'='request_response'
-     AND rr.data->>'request_id'=e.data->>'request_id')
+ FROM candidate c CROSS JOIN LATERAL (
+   SELECT e.data, e.created_at FROM events e
+    WHERE e.session_id=c.session_id AND e.account_id=c.account_id
+      AND e.kind='lifecycle' AND e.data->>'event'='request_opened'
+      AND COALESCE((e.data->>'awaited')::boolean, true)
+      AND NOT EXISTS (SELECT 1 FROM events rr WHERE rr.session_id=e.session_id
+        AND rr.account_id=e.account_id AND rr.kind='lifecycle'
+        AND rr.data->>'event'='request_response'
+        AND rr.data->>'request_id'=e.data->>'request_id'
+        OFFSET 0)
+   OFFSET 0
+ ) e
 ), selected AS (
  SELECT c.session_id, c.account_id, 'revoked_lease'::text AS clause
  FROM candidate c JOIN wf_runs p ON p.id=c.parent_run_id AND p.account_id=c.account_id

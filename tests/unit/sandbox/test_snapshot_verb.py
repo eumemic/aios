@@ -35,7 +35,7 @@ from aios.sandbox.backends.docker import (
     _FLATTEN_DEPTH_CEILING,
     _SNAPSHOT_TIMEOUT_FLOOR_S,
     DockerBackend,
-    _sum_history_sizes,
+    _parse_history_sizes,
     writable_layer_delta,
     writable_layer_diff_paths,
 )
@@ -1051,6 +1051,107 @@ class TestBaseRelativeChainTriggers:
         assert fake_docker.pipelines
 
 
+class TestAlreadyFlattenedParent:
+    """A flattened image's dead history is what was committed on top of it.
+
+    Its ``.Size`` is no guide. On the containerd store that is the compressed
+    size, so an image straight out of a flatten, with nothing dead in it at all,
+    read as "more than half dead" whenever its content compressed past 2x. Every
+    worker restart then rewrote every such sandbox in full. The largest one
+    (11.5 GB, 5.4 GB compressed) was without a sandbox for 20 minutes each time.
+    """
+
+    @staticmethod
+    def _parent(
+        fake_docker: _FakeDocker, *, layers: list[str], compressed: int, budget_base: bool = True
+    ) -> None:
+        """``layers`` is the ``docker history`` body, newest first; the last one
+        is the flattened filesystem."""
+        fake_docker.parent_image = "img_S1"
+        fake_docker.images["img_S1"] = {
+            "id": "img_S1",
+            "size": compressed,
+            "depth": len(layers),
+            "labels": {"aios.flattened": "true"},
+        }
+        fake_docker.history_output["img_S1"] = ("\n".join(layers) + "\n").encode()
+        if budget_base:
+            fake_docker.container_labels = {"aios.base_image": "base:latest"}
+            fake_docker.images["base:latest"] = {
+                "id": "base",
+                "size": 141 * 1000**2,
+                "chain": 547 * 1000**2,
+                "depth": 10,
+                "labels": {},
+            }
+
+    async def _snapshot(self, *, budget: int | None = 12 * GIB) -> str:
+        out = await DockerBackend().snapshot(
+            "cid", "tag:latest", empty_floor_bytes=8192, flatten_if_unique_bytes_over=budget
+        )
+        return out.kind
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_base", [True, False])
+    async def test_compressible_image_is_not_rewritten(
+        self, fake_docker: _FakeDocker, with_base: bool
+    ) -> None:
+        """The production numbers: 11.5 GB flat, 5.4 GB compressed, 82 MB new."""
+        self._parent(
+            fake_docker, layers=["11.5GB"], compressed=5_405 * 1000**2, budget_base=with_base
+        )
+        fake_docker.size_rw = 82 * 1000**2
+        assert await self._snapshot() == "committed"
+        assert not fake_docker.pipelines
+
+    @pytest.mark.asyncio
+    async def test_stays_a_commit_as_small_layers_pile_up(self, fake_docker: _FakeDocker) -> None:
+        self._parent(fake_docker, layers=["82MB"] * 9 + ["11.5GB"], compressed=5_800 * 1000**2)
+        fake_docker.size_rw = 82 * 1000**2
+        assert await self._snapshot(budget=None) == "committed"
+
+    @pytest.mark.asyncio
+    async def test_flattens_once_commits_outweigh_the_flattened_layer(
+        self, fake_docker: _FakeDocker
+    ) -> None:
+        """2.5 GB on disk over a 1 GB filesystem: real dead history, reclaimed
+        even though the image compresses so well that ``.Size`` is tiny."""
+        self._parent(fake_docker, layers=["700MB", "800MB", "1GB"], compressed=900 * 1000**2)
+        assert await self._snapshot(budget=None) == "flattened"
+
+    @pytest.mark.asyncio
+    async def test_exactly_twice_is_not_enough(self, fake_docker: _FakeDocker) -> None:
+        self._parent(fake_docker, layers=["1GB", "1GB"], compressed=300 * 1000**2)
+        assert await self._snapshot(budget=None) == "committed"
+
+    @pytest.mark.asyncio
+    async def test_budget_still_flattens(self, fake_docker: _FakeDocker) -> None:
+        self._parent(fake_docker, layers=["3GB", "11.5GB"], compressed=6_000 * 1000**2)
+        assert await self._snapshot() == "flattened"
+
+    @pytest.mark.asyncio
+    async def test_budget_charges_what_accounting_charges(self, fake_docker: _FakeDocker) -> None:
+        """13.2 GB is over a 12 GiB budget, and the session is told so. Less the
+        547 MB base it no longer shares, it would read as under."""
+        self._parent(fake_docker, layers=["13.2GB"], compressed=6_000 * 1000**2)
+        assert await self._snapshot() == "flattened"
+
+    @pytest.mark.asyncio
+    async def test_unreadable_history_never_buys_a_rewrite(self, fake_docker: _FakeDocker) -> None:
+        self._parent(fake_docker, layers=["11.5GB"], compressed=5_405 * 1000**2)
+        fake_docker.history_fails.add("img_S1")
+        assert await self._snapshot(budget=None) == "committed"
+
+    @pytest.mark.asyncio
+    async def test_first_layer_survives_the_cache(self, fake_docker: _FakeDocker) -> None:
+        self._parent(fake_docker, layers=["82MB", "11.5GB"], compressed=5_405 * 1000**2)
+        backend = DockerBackend()
+        first = await backend.image_disk_cost("img_S1")
+        assert first == await backend.image_disk_cost("img_S1")
+        assert (first.chain, first.first_layer) == (11_582_000_000, 11_500_000_000)
+        assert sum(1 for c in fake_docker.calls if c[1] == "history") == 1
+
+
 class TestChainUnitMismatch:
     """A failed ``docker history`` probe leaves that image measured as its VIEW
     (``.Size``), not its chain. Subtracting a successfully measured base CHAIN
@@ -1192,7 +1293,7 @@ class TestHistorySizeParsing:
         ],
     )
     def test_human_readable_sizes_parse(self, rendered: str, expected: int) -> None:
-        assert _sum_history_sizes(rendered) == expected
+        assert _parse_history_sizes(rendered) == [expected]
 
     @pytest.mark.parametrize(
         ("rendered", "expected"),
@@ -1207,10 +1308,14 @@ class TestHistorySizeParsing:
         ],
     )
     def test_iec_and_exponent_sizes_parse(self, rendered: str, expected: int) -> None:
-        assert _sum_history_sizes(rendered) == expected
+        assert _parse_history_sizes(rendered) == [expected]
 
-    def test_lines_sum(self) -> None:
-        assert _sum_history_sizes("1GB\n0B\n\n500MB\n", expected_layers=3) == 1_500_000_000
+    def test_one_entry_per_layer_newest_first(self) -> None:
+        assert _parse_history_sizes("1GB\n0B\n\n500MB\n", expected_layers=3) == [
+            1_000_000_000,
+            0,
+            500_000_000,
+        ]
 
     @pytest.mark.parametrize(
         "body",
@@ -1229,13 +1334,13 @@ class TestHistorySizeParsing:
     def test_unparseable_history_is_not_a_measurement(self, body: str) -> None:
         """FAIL CLOSED: any line that does not parse is an unknown number of
         bytes, so the sum is not a measurement — never a partial floor."""
-        assert _sum_history_sizes(body) is None
+        assert _parse_history_sizes(body) is None
 
     def test_fewer_lines_than_layers_is_not_a_measurement(self) -> None:
         """History lists at least one entry per filesystem layer; a shorter
         body is truncated and its sum an under-count."""
-        assert _sum_history_sizes("1GB\n2GB\n", expected_layers=3) is None
-        assert _sum_history_sizes("1GB\n2GB\n0B\n", expected_layers=3) == 3_000_000_000
+        assert _parse_history_sizes("1GB\n2GB\n", expected_layers=3) is None
+        assert _parse_history_sizes("1GB\n2GB\n0B\n", expected_layers=3) is not None
 
 
 class TestUnparseableHistoryIsNotCached:

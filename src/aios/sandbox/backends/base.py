@@ -297,11 +297,18 @@ class ImageDiskCost:
 
     ``view`` is ``.Size`` (always readable when the image exists). ``chain`` is
     Σ layer bytes from ``docker history``, or ``None`` when that probe failed.
-    The two are different units: a chain is >= its view, often by multiples.
+    The two are different units: on the containerd image store ``.Size`` is the
+    sum of the COMPRESSED layers, so ``chain / view`` there is mostly how well
+    the content compresses, not how much of it is superseded.
+
+    ``first_layer`` is the bottom layer's own bytes, in the chain's unit. For a
+    flattened image that layer is the whole filesystem as of the flatten, which
+    makes it the one like-for-like figure for "how much of the chain is live".
     """
 
     view: int
     chain: int | None
+    first_layer: int | None = None
 
     @property
     def best(self) -> int:

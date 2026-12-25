@@ -27,13 +27,20 @@ from typing import Any
 import asyncpg
 import pytest
 
-from aios.db.queries import append_event, session_errored_predicate
+from aios.db.queries import (
+    _clear_model_token_ratio_cache,
+    append_event,
+    session_errored_predicate,
+)
 from aios.db.queries.events import (
     _ASST_TURNS_BY_CALL_ID_SQL,
+    _MODEL_TOKEN_RATIO_FIT_SQL,
+    _MODEL_TOKEN_RATIO_SAMPLE_LIMIT,
     UNHARVESTED_MODEL_DISPATCH_PARKS_SQL,
 )
 from aios.db.queries.sessions import _WAKE_PRIORITY_CONTEXT_SQL
 from aios.harness import runtime
+from aios.harness.invariant_sweep import INVARIANT_CANDIDATES_SQL, sweep_session_invariants
 from aios.harness.loop import _PREEMPT_STARVATION_COUNT_SQL
 from aios.harness.sweep import (
     GHOST_ASST_SQL,
@@ -45,8 +52,9 @@ from aios.harness.sweep import (
     find_sessions_needing_inference,
     wake_sessions_needing_inference,
 )
+from aios.harness.tokens import TOKEN_BASELINE_CURRENT
 from aios.models.agents import ToolSpec
-from aios.services.sessions import list_confirmed_unresolved_tool_calls
+from aios.services.sessions import get_session_event_stats, list_confirmed_unresolved_tool_calls
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.support import events_rows_examined
@@ -76,6 +84,9 @@ _SMALL_EVENTS = 6
 _BUDGET = 400
 
 _PAGE_COSTS = (1.1, 4.0, 40.0)
+
+# Reads whose bound is a sample size rather than the session's tail.
+_SAMPLED = {_MODEL_TOKEN_RATIO_FIT_SQL: _MODEL_TOKEN_RATIO_SAMPLE_LIMIT}
 
 # Recovery's fleet-wide park scan names no session, so there is no tail to bound
 # it by: it reads every park there is, through a partial index holding nothing
@@ -120,7 +131,7 @@ class EventsWork:
         return {
             sql: w
             for sql, w in self.worst.items()
-            if sql not in _FLEET_WIDE and max(w.values()) > _BUDGET
+            if sql not in _FLEET_WIDE and max(w.values()) > _SAMPLED.get(sql, _BUDGET)
         }
 
     @contextmanager
@@ -205,6 +216,11 @@ async def _backfill_history(pool: asyncpg.Pool[Any], session_id: str) -> None:
                      WHEN k = 4 THEN jsonb_build_object('event', 'step_start')
                      WHEN k = 5 THEN jsonb_build_object('event', 'tool_execute_start',
                                                         'tool_call_id', 'old_' || b)
+                     WHEN k = 6 THEN jsonb_build_object(
+                          'event', 'model_request_end', 'is_error', false, 'model', 'fake/test',
+                          'token_baseline_v', $12::int, 'local_tokens', 1000 + b % 7,
+                          'local_tokens_by_class', jsonb_build_object('text', 1000 + b % 7),
+                          'model_usage', jsonb_build_object('input_tokens', 1000 + b % 7))
                      WHEN k = 9 THEN jsonb_build_object('event', 'step_end')
                      ELSE jsonb_build_object('event', 'sweep_start')
                    END,
@@ -228,6 +244,7 @@ async def _backfill_history(pool: asyncpg.Pool[Any], session_id: str) -> None:
             base["tool_result"],
             _TOKENS,
             _BLOCKS,
+            TOKEN_BASELINE_CURRENT,
         )
         end = base["seq"] + _HISTORY
         await conn.execute(
@@ -285,7 +302,10 @@ async def long_session(harness: Harness) -> AsyncIterator[str]:
     )
     await harness.run_until_idle(session.id)
     await _backfill_history(runtime.require_pool(), session.id)
+    # The first step cached a fit from before there was any history to sample.
+    _clear_model_token_ratio_cache()
     yield session.id
+    _clear_model_token_ratio_cache()
 
 
 # ─── the gate ────────────────────────────────────────────────────────────────
@@ -338,6 +358,7 @@ class TestTurnPathReadsAreBounded:
             OPEN_CANDIDATES_ASST_SQL,
             _PREEMPT_STARVATION_COUNT_SQL,
             _WAKE_PRIORITY_CONTEXT_SQL,
+            _MODEL_TOKEN_RATIO_FIT_SQL,
             UNHARVESTED_MODEL_DISPATCH_PARKS_SQL.format(scope_clause="AND ev.session_id = $1"),
         ):
             assert sql in ran, f"never executed: {sql}"
@@ -371,6 +392,78 @@ class TestTurnPathReadsAreBounded:
         assert [c["id"] for c in calls] == ["ask"]
         assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
         assert not events_work.over_budget(), _report(events_work)
+
+
+@needs_docker
+class TestSessionViewIsBounded:
+    """``GET /v1/sessions/{id}`` is how anyone looks at a session that seems
+    stuck. It must not cost a read of everything the session ever did."""
+
+    async def test_event_stats(self, long_session: str, events_work: EventsWork) -> None:
+        pool = runtime.require_pool()
+        with events_work.record():
+            stats = await get_session_event_stats(pool, long_session, account_id=_ACCOUNT)
+        async with pool.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT count(*) FROM events WHERE session_id = $1", long_session
+            )
+            newest = await conn.fetchval(
+                "SELECT created_at FROM events WHERE session_id = $1 ORDER BY seq DESC LIMIT 1",
+                long_session,
+            )
+            # Migration 0097 deleted rows, so the last sequence number may have none.
+            await conn.execute(
+                "DELETE FROM events e USING sessions s "
+                " WHERE s.id = $1 AND e.session_id = s.id AND e.seq = s.last_event_seq",
+                long_session,
+            )
+        assert count > _HISTORY
+        assert stats == (count, newest)
+        assert events_work.worst and not events_work.over_budget(), _report(events_work)
+        total, last_at = await get_session_event_stats(pool, long_session, account_id=_ACCOUNT)
+        assert total == count and last_at is not None
+
+
+@needs_docker
+class TestInvariantSweepReadsOnlyLiveRequests:
+    """The low-cadence invariant sweep covers the fleet, so it reads every
+    request an unarchived session ever served, a few times each. It may read
+    neither the archived sessions' requests, which are nearly all of them, nor a
+    session's responses once per request."""
+
+    async def test_reads_each_live_request_a_fixed_number_of_times(
+        self, long_session: str, events_work: EventsWork
+    ) -> None:
+        pool = runtime.require_pool()
+        per_session, keep_one_in = 3, 20
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO events (id, session_id, account_id, seq, kind, data) "
+                "SELECT 'evt_req_' || g || '_' || r || '_' || answered, 'sess_small_' || g, $1, "
+                "       $2::int + r * 2 + answered + 1, 'lifecycle', "
+                "       jsonb_build_object('request_id', 'small_' || g || '_' || r, 'event', "
+                "           CASE answered WHEN 0 THEN 'request_opened' ELSE 'request_response' END) "
+                "  FROM generate_series(1, $3::int) g, generate_series(0, $4::int - 1) r, "
+                "       generate_series(0, 1) answered",
+                _ACCOUNT,
+                _SMALL_EVENTS,
+                _SMALL_SESSIONS,
+                per_session,
+            )
+            await conn.execute(
+                "UPDATE sessions SET archived_at = now() "
+                " WHERE id LIKE 'sess_small_%' AND substr(id, 12)::int % $1::int <> 0",
+                keep_one_in,
+            )
+            await conn.execute("ANALYZE events")
+            await conn.execute("ANALYZE sessions")
+        live = _REQUESTS + per_session * _SMALL_SESSIONS // keep_one_in
+
+        with events_work.record():
+            await sweep_session_invariants(pool, dry_run=True)
+
+        work = events_work.worst[INVARIANT_CANDIDATES_SQL]
+        assert live < max(work.values()) <= 5 * live, work
 
 
 # ─── the removed forms ───────────────────────────────────────────────────────
