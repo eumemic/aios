@@ -200,7 +200,7 @@ async def test_drifted_trigger_runs_ddl_under_lock_timeout() -> None:
     from aios.db.procrastinate_extensions import LOCK_RELEASE_TRIGGER_DDL
 
     state = _current_state()
-    state["functiondef"] = state["functiondef"].replace("RETURN NEW", "RETURN NULL")
+    state["functiondef"] = state["functiondef"].replace("RETURN NULL", "RETURN OLD")
     conn = _fake_conn(present="procrastinate_jobs")
     conn.fetchrow = AsyncMock(return_value=state)
     with patch("asyncpg.connect", new=AsyncMock(return_value=conn)):
@@ -286,5 +286,5 @@ def test_is_current_false_when_trigger_definition_differs() -> None:
     from aios.db.procrastinate_extensions import lock_release_trigger_is_current
 
     state: dict[str, str | None] = dict(_current_state())
-    state["triggerdef"] = str(state["triggerdef"]).replace("AFTER UPDATE", "BEFORE UPDATE")
+    state["triggerdef"] = str(state["triggerdef"]).replace("AFTER DELETE OR UPDATE", "AFTER UPDATE")
     assert not lock_release_trigger_is_current(**state)
