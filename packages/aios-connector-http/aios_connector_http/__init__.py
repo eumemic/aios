@@ -10,58 +10,17 @@ they need an operation not exposed at the base-class level.
 
 from __future__ import annotations
 
-from ._time import iso_from_ms
-from .runner import (
-    HttpConnector,
-    ManagementHandlerError,
-    SandboxPathError,
-    management_handler,
-    tool,
-)
-from .sandbox import (
-    ATTACHMENT_CAP_ENV,
-    FALLBACK_MARKER,
-    MAX_ATTACHMENT_BYTES,
-    MAX_IMAGE_ATTACHMENT_BYTES,
-    Attachment,
-    AttachmentError,
-    SandboxPath,
-    append_markers,
-    coerce_size,
-    document_attachment_cap,
-    drop_attachment,
-    effective_attachment_cap,
-    format_size,
-    is_failed_download,
-    is_over_cap,
-    rejection_marker,
-    safe_marker,
-)
-from .spool import SqliteAnsweredSpool
+from importlib import import_module
+from typing import TYPE_CHECKING
 
-__all__ = [
-    "ATTACHMENT_CAP_ENV",
-    "FALLBACK_MARKER",
-    "MAX_ATTACHMENT_BYTES",
-    "MAX_IMAGE_ATTACHMENT_BYTES",
-    "Attachment",
-    "AttachmentError",
-    "HttpConnector",
-    "ManagementHandlerError",
-    "SandboxPath",
-    "SandboxPathError",
-    "SqliteAnsweredSpool",
-    "append_markers",
-    "coerce_size",
-    "document_attachment_cap",
-    "drop_attachment",
-    "effective_attachment_cap",
-    "format_size",
-    "is_failed_download",
-    "is_over_cap",
-    "iso_from_ms",
-    "management_handler",
-    "rejection_marker",
-    "safe_marker",
-    "tool",
-]
+if TYPE_CHECKING:
+    from ._exports import *  # noqa: F403
+else:
+
+    def __getattr__(name: str) -> object:
+        # Not imported with the package: every connector image's health check runs
+        # ``python -m aios_connector_http.healthcheck`` every ten seconds, and loading
+        # the runner and the SDK first cost it over a second of CPU each time.
+        exports = import_module("._exports", __name__)
+        # Importing those bound the submodules here, so ``name`` may be one of them.
+        return globals()[name] if name in globals() else getattr(exports, name)
