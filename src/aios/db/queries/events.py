@@ -2655,23 +2655,6 @@ async def get_session_event_stats(
     return int(row["total"]), row["last_at"]
 
 
-async def read_message_events(
-    conn: asyncpg.Connection[Any], session_id: str, *, account_id: str
-) -> list[Event]:
-    """Read every message-kind event for a session in chronological order.
-
-    Used by callers that need the full unwindowed log (e.g.
-    ``confirm_tool_deny`` searching for a tool_call_id).
-    """
-    rows = await conn.fetch(
-        "SELECT * FROM events WHERE session_id = $1 AND account_id = $2 "
-        "AND kind = 'message' ORDER BY seq ASC",
-        session_id,
-        account_id,
-    )
-    return [_row_to_event(r) for r in rows]
-
-
 async def list_session_channels(
     conn: asyncpg.Connection[Any], session_id: str, *, account_id: str
 ) -> list[str]:
@@ -2697,35 +2680,146 @@ async def list_session_channels(
     return sorted(row["channels"] or [])
 
 
+# One index probe per channel: each finds the next larger channel in
+# ``events_session_channel_seq_idx`` instead of reading every row to list the
+# few there are. Only messages carry a channel.
+_CHANNELS_IN_LOG_SQL = """
+    WITH RECURSIVE found(channel) AS (
+        (SELECT channel FROM events
+          WHERE session_id = $1 AND channel IS NOT NULL
+          ORDER BY channel LIMIT 1)
+        UNION ALL
+        SELECT (SELECT e.channel FROM events e
+                 WHERE e.session_id = $1 AND e.channel IS NOT NULL AND e.channel > found.channel
+                 ORDER BY e.channel LIMIT 1)
+          FROM found WHERE found.channel IS NOT NULL
+    )
+    SELECT channel FROM found
+     WHERE channel IS NOT NULL
+       AND EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND account_id = $2)
+     ORDER BY channel
+"""
+
+
 async def recompute_session_channels(
     conn: asyncpg.Connection[Any], session_id: str, *, account_id: str
 ) -> list[str]:
     """Recompute the channel set straight from the event log (fallback).
 
-    This is the OLD ``list_session_channels`` DISTINCT-scan query, kept
-    as the ground-truth recomputation for the repair path (issue #1742):
-    a rolling-deploy window where an old (pre-migration-code) container
-    appends a new channel after the ``channels`` column has already been
-    backfilled leaves the stored array stale relative to the event log.
-    Callers use this ONLY at cold hard-reject sites (``switch_channel``'s
-    membership check, the POST ``metadata.channel`` bound-check) — never
-    in the hot per-step loop path, which stays an O(1) ``sessions`` read
-    via :func:`list_session_channels`.
+    The ground-truth recomputation for the repair path (issue #1742): a
+    rolling-deploy window where an old (pre-migration-code) container appends a
+    new channel after the ``channels`` column has already been backfilled leaves
+    the stored array stale relative to the event log. Callers use this ONLY at
+    cold hard-reject sites (``switch_channel``'s membership check, the POST
+    ``metadata.channel`` bound-check) — never in the hot per-step loop path,
+    which stays an O(1) ``sessions`` read via :func:`list_session_channels`.
+    """
+    rows = await conn.fetch(_CHANNELS_IN_LOG_SQL, session_id, account_id)
+    return [str(r["channel"]) for r in rows]
+
+
+# ── one channel, for the switch_channel recap ────────────────────────────────
+#
+# Each walks ``events_session_channel_seq_idx`` or ``events_session_tool_name_seq_idx``
+# from one end and stops at its answer. The ``CASE`` is what keeps Postgres to that.
+# Conditions that usually hold together it multiplies as if unrelated, so it would
+# expect no row to pass, and read and sort the whole channel instead (82,000 rows on
+# one production session, for an answer 120 rows from the end). Of a ``CASE`` it
+# assumes that every other row passes, whatever the statistics say.
+
+_LAST_SWITCH_TO_CHANNEL_SQL = """
+    SELECT seq FROM events
+     WHERE session_id = $1 AND account_id = $2 AND tool_name = 'switch_channel'
+       AND CASE WHEN role = 'tool'
+                THEN data->'metadata'->'switch_channel'
+                     @> jsonb_build_object('target', $3::text, 'success', true)
+                ELSE false END
+     ORDER BY seq DESC LIMIT 1
+"""
+_LAST_READ_IN_FOCUS_SQL = """
+    SELECT seq FROM events
+     WHERE session_id = $1 AND account_id = $2 AND channel = $3 AND seq > $4
+       AND CASE WHEN orig_channel = $3 THEN focal_channel_at_arrival = $3 ELSE false END
+     ORDER BY seq DESC LIMIT 1
+"""
+_FIRST_FROM_PEER_SQL = """
+    SELECT seq FROM events
+     WHERE session_id = $1 AND account_id = $2 AND channel = $3 AND seq > $4
+       AND CASE WHEN orig_channel = $3 THEN true ELSE false END
+     ORDER BY seq LIMIT 1
+"""
+_CHANNEL_EVENTS_SQL = """
+    SELECT * FROM (
+        SELECT * FROM events
+         WHERE session_id = $1 AND account_id = $2 AND channel = $3
+           AND seq > $4 AND seq < $5
+           AND (role <> 'tool' OR tool_name IS DISTINCT FROM 'switch_channel')
+         ORDER BY seq DESC LIMIT $6) e
+     ORDER BY seq
+"""
+
+
+async def last_seen_on_channel(
+    conn: asyncpg.Connection[Any], session_id: str, channel: str, *, account_id: str
+) -> int:
+    """The seq up to which the agent has seen what others sent on ``channel``.
+
+    That is the newer of two events, or 0 if there was neither:
+
+    * a message that arrived on it while it was in focus, and so was shown in
+      full. One that arrives while the focus is elsewhere shows only as a
+      notification marker — heads-up, not body — and does not count;
+    * a successful ``switch_channel`` to it, whose recap quotes what was unread.
+
+    What the agent itself emits there says nothing about what it has read.
+    """
+    switched = await conn.fetchval(_LAST_SWITCH_TO_CHANNEL_SQL, session_id, account_id, channel)
+    read = await conn.fetchval(
+        _LAST_READ_IN_FOCUS_SQL, session_id, account_id, channel, switched or 0
+    )
+    return int(read or switched or 0)
+
+
+async def first_from_peer_on_channel(
+    conn: asyncpg.Connection[Any],
+    session_id: str,
+    channel: str,
+    *,
+    account_id: str,
+    after_seq: int,
+) -> int | None:
+    """The seq of the first message others sent on ``channel`` after ``after_seq``."""
+    seq: int | None = await conn.fetchval(
+        _FIRST_FROM_PEER_SQL, session_id, account_id, channel, after_seq
+    )
+    return seq
+
+
+async def read_channel_events(
+    conn: asyncpg.Connection[Any],
+    session_id: str,
+    channel: str,
+    *,
+    account_id: str,
+    after_seq: int = 0,
+    before_seq: int | None = None,
+    newest: int | None = None,
+) -> list[Event]:
+    """The messages on ``channel`` between two seqs (exclusive), oldest first.
+
+    ``newest`` keeps only that many of the newest. The results of
+    ``switch_channel`` are left out: each is itself a recap of a channel.
     """
     rows = await conn.fetch(
-        """
-        SELECT DISTINCT channel
-          FROM events
-         WHERE session_id = $1
-           AND account_id = $2
-           AND kind = 'message'
-           AND channel IS NOT NULL
-         ORDER BY channel
-        """,
+        _CHANNEL_EVENTS_SQL,
         session_id,
         account_id,
+        channel,
+        after_seq,
+        before_seq if before_seq is not None else 2**62,
+        newest,
     )
-    return [str(r["channel"]) for r in rows]
+    return [_row_to_event(r) for r in rows]
 
 
 async def read_windowed_context_events(
@@ -2748,9 +2842,7 @@ async def read_windowed_context_events(
     request rebuild (#2471) can re-read the slate from the recorded bound (the
     bound is exclusive).
 
-    ``read_message_events`` stays message-only (its other callers — e.g.
-    ``confirm_tool_deny`` — must not see lifecycle rows); this is the
-    windowing-specific read that feeds :func:`build_messages`.
+    This is the windowing-specific read that feeds :func:`build_messages`.
 
     ``through_seq`` caps the slate from above (inclusive). The step reads the
     open-ended slate; a request rebuild passes the captured slate's last seq so
@@ -2938,9 +3030,9 @@ async def read_windowed_events(
     new sample.  Early calibrations are coarse by design and converge as
     the sample count grows.
 
-    Falls back to :func:`read_message_events` (loading all events) when
-    cumulative data is not available (pre-backfill sessions or rolling
-    deploys) or when the entire session fits within ``window_max``.
+    Falls back to loading all events when cumulative data is not available
+    (pre-backfill sessions or rolling deploys) or when the entire session fits
+    within ``window_max``.
 
     When the boundary excludes message events, the result carries a
     :class:`~aios.harness.window.WindowOmission` (issue #738), computed

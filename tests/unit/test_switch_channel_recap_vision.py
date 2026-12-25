@@ -27,8 +27,8 @@ from aios.config import get_settings
 from aios.harness import vision
 from aios.models.events import Event
 from aios.sandbox.volumes import session_attachments_dir
-from aios.tools.switch_channel import render_reorient_block
 from tests.helpers.images import valid_jpeg_bytes
+from tests.helpers.switch_channel import recap_from_log
 
 CHAN_A = "signal/acct/chat-a"
 CHAN_B = "signal/acct/chat-b"
@@ -143,7 +143,7 @@ class TestRecapVision:
                 size=len(payload),
             )
         ]
-        out = render_reorient_block(events, CHAN_A, model="model/vision", session_id=SESSION_ID)
+        out = recap_from_log(events, CHAN_A, model="model/vision", session_id=SESSION_ID)
         assert isinstance(out, list), (
             f"recap with inlinable image must return content-parts list, got {type(out).__name__}"
         )
@@ -173,7 +173,7 @@ class TestRecapVision:
                 size=len(_VALID_JPEG),
             )
         ]
-        out = render_reorient_block(events, CHAN_A, model="model/vision", session_id=SESSION_ID)
+        out = recap_from_log(events, CHAN_A, model="model/vision", session_id=SESSION_ID)
         assert isinstance(out, list)
         text_blob = "\n".join(p["text"] for p in out if p.get("type") == "text")
         assert f"Recap: recent messages on {CHAN_A}" in text_blob
@@ -195,7 +195,7 @@ class TestRecapVision:
                 size=3,
             )
         ]
-        out = render_reorient_block(events, CHAN_A, model="model/text", session_id=SESSION_ID)
+        out = recap_from_log(events, CHAN_A, model="model/text", session_id=SESSION_ID)
         assert isinstance(out, str)
         assert "[image: photo.jpg" in out
         assert sandbox_path in out
@@ -207,7 +207,7 @@ class TestRecapVision:
         output for sessions that never produce inlinable content.
         """
         events = [_user_text_only(1, channel=CHAN_A, content="hello")]
-        out = render_reorient_block(events, CHAN_A, model="model/vision", session_id=SESSION_ID)
+        out = recap_from_log(events, CHAN_A, model="model/vision", session_id=SESSION_ID)
         assert isinstance(out, str)
         assert "Recap: recent messages on" in out
         assert "hello" in out
@@ -228,6 +228,6 @@ class TestRecapVision:
                 size=3,
             )
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert isinstance(out, str)
         assert "[image: photo.jpg" in out

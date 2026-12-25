@@ -20,15 +20,13 @@ Errors do not mutate ``focal_channel``.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from aios.db import queries
 from aios.harness import runtime
-from aios.harness.channels import (
-    SWITCH_CHANNEL_METADATA_KEY,
-    derive_last_seen,
-)
+from aios.harness.channels import SWITCH_CHANNEL_METADATA_KEY
 from aios.harness.context import render_user_event
 from aios.harness.tokens import approx_tokens
 from aios.models.events import Event
@@ -43,6 +41,9 @@ from aios.tools.registry import ToolResult, registry
 # stale history.  The floor is a minimum only; if unread peer content
 # exceeds it, the recap emits all of it uncapped.
 RE_ORIENT_FLOOR_TOKENS = 2000
+# How many messages to read back at a time while the recap is still short. Any
+# number gives the same recap; one page is nearly always enough.
+_RECAP_PAGE = 100
 SWITCH_CHANNEL_TOOL_NAME = "switch_channel"
 
 
@@ -104,18 +105,7 @@ async def switch_channel_handler(session_id: str, arguments: dict[str, Any]) -> 
 
     pool = runtime.require_pool()
 
-    # Hold a single connection across read-current-focal, validate,
-    # update, and read-events-for-recap, wrapped in a transaction so
-    # the focal UPDATE and the recap's event-log read see a consistent
-    # snapshot.  A no-op switch short-circuits before any mutation; a
-    # real switch commits the UPDATE + reads the event log on the same
-    # transaction to render the recap.
-    #
-    # The no-op short-circuit (target already equals current focal) is
-    # what issue #52 needs — re-emitting a recap on redundant switches
-    # was misleading weak models into treating the quoted past as new
-    # stimulus.
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire() as conn:
         # Focal-locked sessions are bound to a single chat by construction
         # — focal is set at session-spawn time and switching it would
         # contradict the "one session per chat partner" invariant. Today
@@ -136,6 +126,9 @@ async def switch_channel_handler(session_id: str, arguments: dict[str, Any]) -> 
             conn, session_id, account_id=account_id
         )
 
+        # The no-op short-circuit is what issue #52 needs — re-emitting a
+        # recap on redundant switches was misleading weak models into treating
+        # the quoted past as new stimulus.
         if target == current_focal:
             return ToolResult(
                 content=f"Focal channel is already {target}.",
@@ -183,28 +176,78 @@ async def switch_channel_handler(session_id: str, arguments: dict[str, Any]) -> 
                 is_error=True,
             )
 
-        # Resolve the recap's timezone on the held conn, BEFORE the focal
-        # UPDATE: every DB input is gathered pre-mutation, so the post-commit
-        # window stays pure rendering (a post-commit failure would report the
-        # switch as failed when it already committed, and the no-op
-        # short-circuit makes the recap unrecoverable on retry). Same
-        # effective zone the live render uses (compose_step_context).
+        # Same effective zone the live render uses (compose_step_context).
         tz_name = await accounts_service.resolve_effective_timezone_on(conn, account_id)
-        await queries.set_session_focal_channel(conn, session_id, target, account_id=account_id)
-        all_events = await queries.read_message_events(conn, session_id, account_id=account_id)
         model = await queries.get_session_model(conn, session_id, account_id=account_id)
+        last_seen = await queries.last_seen_on_channel(
+            conn, session_id, target, account_id=account_id
+        )
+        events = await queries.read_channel_events(
+            conn, session_id, target, account_id=account_id, newest=_RECAP_PAGE
+        )
+        # Everything unread goes into the recap, however far back it starts.
+        unread_from = await queries.first_from_peer_on_channel(
+            conn, session_id, target, account_id=account_id, after_seq=last_seen
+        )
+        if unread_from is not None and events and unread_from < events[0].seq:
+            older = await queries.read_channel_events(
+                conn,
+                session_id,
+                target,
+                account_id=account_id,
+                after_seq=unread_from - 1,
+                before_seq=events[0].seq,
+            )
+            events = older + events
 
-    # Off the event loop (WP-25 P6, #1745 Part D precedent): with
+    # Rendering is off the event loop (WP-25 P6, #1745 Part D precedent): with
     # ``session_id`` threaded through, the recap can reach the synchronous
-    # cache-miss attachment read in ``context._apply_attachments``. The render
-    # is pure CPU + file I/O (no DB, no loop-bound objects, no ContextVar
-    # writes); ``all_events`` is a list freshly built by the query above and
-    # referenced by no other coroutine, and the remaining args are immutable,
-    # so no snapshot is needed.
+    # cache-miss attachment read in ``context._apply_attachments``. It is pure
+    # CPU + file I/O (no DB, no loop-bound objects, no ContextVar writes), and
+    # no other coroutine holds ``events``.
+    render = partial(
+        _render_recap_events,
+        target=target,
+        last_seen=last_seen,
+        model=model,
+        session_id=session_id,
+        tz_name=tz_name,
+    )
+    while events and not (await asyncio.to_thread(render, events))[1]:
+        async with pool.acquire() as conn:
+            older = await queries.read_channel_events(
+                conn,
+                session_id,
+                target,
+                account_id=account_id,
+                before_seq=events[0].seq,
+                newest=_RECAP_PAGE,
+            )
+        if not older:
+            break
+        events = older + events
+
+    # Only now switch, and pick up what arrived while the recap was read. The
+    # UPDATE takes the row lock every append takes, so a message is either
+    # committed by now, and read here, or arrives in focus. Nothing after the
+    # commit can fail for want of the database, which would report a switch that
+    # did happen as failed (and the no-op short-circuit would then make its recap
+    # unrecoverable).
+    async with pool.acquire() as conn, conn.transaction():
+        await queries.set_session_focal_channel(conn, session_id, target, account_id=account_id)
+        events += await queries.read_channel_events(
+            conn,
+            session_id,
+            target,
+            account_id=account_id,
+            after_seq=events[-1].seq if events else 0,
+        )
+
     content = await asyncio.to_thread(
         render_reorient_block,
-        all_events,
+        events,
         target,
+        last_seen=last_seen,
         model=model,
         session_id=session_id,
         tz_name=tz_name,
@@ -218,42 +261,39 @@ async def switch_channel_handler(session_id: str, arguments: dict[str, Any]) -> 
 
 
 def render_reorient_block(
-    all_events: list[Event],
+    events: list[Event],
     target: str,
     *,
+    last_seen: int,
     model: str | None = None,
     session_id: str | None = None,
     tz_name: str = "UTC",
 ) -> str | list[dict[str, Any]]:
-    """Render the recap block for ``target`` from the event log.
+    """Render the recap block for ``target`` from the messages on it.
 
-    Pure function over the session's message events — no database
-    access, easy to unit-test.  The handler reads events on its own
-    connection and passes them in.
+    Pure function — no database access, easy to unit-test. The handler reads
+    the events and passes them in, oldest first, as
+    :func:`~aios.db.queries.read_channel_events` returns them.
 
-    An event "belongs to" the target channel when its derived
-    ``event.channel`` equals ``target`` — for user events that's
-    ``orig_channel``, for assistant events that's
+    An event "belongs to" a channel when its derived ``event.channel`` equals
+    it — for user events that's ``orig_channel``, for assistant events that's
     ``focal_channel_at_arrival``, and for tool events it's the parent
-    assistant's ``focal_channel_at_arrival`` (stamped at append time).
-    A single ``e.channel == target`` predicate picks up both sides of
-    the conversation and sidesteps the cross-channel leakage the naive
-    "include all assistant events" fix produced.
+    assistant's ``focal_channel_at_arrival`` (stamped at append time). That one
+    column picks up both sides of the conversation and sidesteps the
+    cross-channel leakage the naive "include all assistant events" fix produced.
 
-    Tool results whose parent assistant's matching tool call is itself
-    ``switch_channel`` are excluded to prevent the recursive embedding
-    that made prior recaps quote their own predecessors.
+    The results of ``switch_channel`` itself are not among ``events``, to prevent
+    the recursive embedding that made prior recaps quote their own predecessors.
 
-    Sizing: walk ``target_events`` right-to-left, render each, skip
-    empties (mono-only assistants), accumulate rendered blocks.  Stop
-    when BOTH: every genuinely unread peer event on ``target`` has been
-    included, AND the running ``approx_tokens`` total is at least
-    :data:`RE_ORIENT_FLOOR_TOKENS`.  No upper cap — if unread backlog
-    is huge, the recap emits all of it and relies on the harness's
-    chunked-window snap (``cumulative_tokens``-driven) to manage
-    downstream context pressure.  This "render-then-budget" order
-    (rather than "slice-then-render-then-filter-empty") ensures that
-    slots spent on empty renders don't eat into the floor.
+    Sizing: walk ``events`` right-to-left, render each, skip empties (mono-only
+    assistants), accumulate rendered blocks.  Stop when BOTH: every genuinely
+    unread peer event (after ``last_seen``) has been included, AND the running
+    ``approx_tokens`` total is at least :data:`RE_ORIENT_FLOOR_TOKENS`.  No
+    upper cap — if unread backlog is huge, the recap emits all of it and relies
+    on the harness's chunked-window snap (``cumulative_tokens``-driven) to
+    manage downstream context pressure.  This "render-then-budget" order
+    (rather than "slice-then-render-then-filter-empty") ensures that slots
+    spent on empty renders don't eat into the floor.
 
     Output shape::
 
@@ -279,64 +319,51 @@ def render_reorient_block(
     those kwargs (legacy callers), the recap stays a single string
     and image attachments degrade to text path markers.
     """
-    switch_result_tcids = _switch_channel_tool_result_tcids(all_events)
-    target_events = [
-        e
-        for e in all_events
-        if e.channel == target
-        and not (e.data.get("role") == "tool" and e.data.get("tool_call_id") in switch_result_tcids)
-    ]
-    if not target_events:
+    rendered_msgs, _complete = _render_recap_events(
+        events,
+        target=target,
+        last_seen=last_seen,
+        model=model,
+        session_id=session_id,
+        tz_name=tz_name,
+    )
+    if not rendered_msgs:
         return f"Switched to {target}. (no prior messages on this channel)"
+    return _assemble_recap(rendered_msgs, target)
 
+
+def _render_recap_events(
+    events: list[Event],
+    *,
+    target: str,
+    last_seen: int,
+    model: str | None,
+    session_id: str | None,
+    tz_name: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Render ``events`` from the newest back, stopping once there is a recap.
+
+    Returns the rendered messages, oldest first, and whether they are a whole
+    recap (see :func:`render_reorient_block`). If not, it takes older events.
+    """
     # Events the agent hasn't yet consumed the body of on ``target`` —
     # either they arrived while focal was elsewhere (notification only)
     # or predate any consumption anchor.  These MUST appear in the
     # recap regardless of the token floor.
-    last_seen = derive_last_seen(all_events, target)
-    unread_peer_seqs = {
-        e.seq for e in target_events if e.orig_channel == target and e.seq > last_seen
-    }
-
+    unread = {e.seq for e in events if e.orig_channel == target and e.seq > last_seen}
     rendered_msgs: list[dict[str, Any]] = []
     token_total = 0
-    for e in reversed(target_events):
+    for e in reversed(events):
+        # Dealt with even if it renders to nothing: waiting for it would take
+        # the walk back through the channel's whole history.
+        unread.discard(e.seq)
         msg = _render_recap_event(e, model=model, session_id=session_id, tz_name=tz_name)
-        if msg is None:
-            continue
-        rendered_msgs.append(msg)
-        token_total += approx_tokens([msg])
-        unread_peer_seqs.discard(e.seq)
-        if not unread_peer_seqs and token_total >= RE_ORIENT_FLOOR_TOKENS:
-            break
-
-    if not rendered_msgs:
-        return f"Switched to {target}. (no prior messages on this channel)"
-
-    rendered_msgs.reverse()
-    return _assemble_recap(rendered_msgs, target)
-
-
-def _switch_channel_tool_result_tcids(all_events: list[Event]) -> set[str]:
-    """Collect tool_call_ids whose parent assistant requested ``switch_channel``.
-
-    A single O(N) walk builds the set once; the recap filter then does
-    O(1) membership checks per event.
-
-    Recap rendering excludes tool_result events whose id is in the
-    returned set to prevent recursive embedding (each prior recap's
-    tool_result content is itself a recap).
-    """
-    tcids: set[str] = set()
-    for e in all_events:
-        if e.kind != "message" or e.data.get("role") != "assistant":
-            continue
-        for tc in e.data.get("tool_calls") or []:
-            if (tc.get("function") or {}).get("name") == SWITCH_CHANNEL_TOOL_NAME:
-                tcid = tc.get("id")
-                if isinstance(tcid, str) and tcid:
-                    tcids.add(tcid)
-    return tcids
+        if msg is not None:
+            rendered_msgs.append(msg)
+            token_total += approx_tokens([msg])
+        if not unread and token_total >= RE_ORIENT_FLOOR_TOKENS:
+            return rendered_msgs[::-1], True
+    return rendered_msgs[::-1], False
 
 
 def _render_recap_event(
