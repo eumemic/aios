@@ -72,14 +72,14 @@ async def test_ghost_repair_failure_does_not_abort_batch(monkeypatch: Any) -> No
         {"session_id": "sess_a", "tools": [], "http_servers": [], "ssh_servers": []},
         {"session_id": "sess_b", "tools": [], "http_servers": [], "ssh_servers": []},
     ]
-    # find_and_repair_ghosts issues five ``conn.fetch`` calls in order:
+    # find_and_repair_ghosts issues six ``conn.fetch`` calls in order:
     # GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL, agents,
-    # GHOST_SPAN_START_SQL.  The empty span result means both ghosts hit
-    # the "never started" branch of the recovery synthesis (#685) — which
-    # is fine for this test, which only cares that per-ghost failures
-    # don't abort the batch.
+    # GHOST_SPAN_START_SQL, AWAITING_DISPATCH_SQL.  The empty last two mean
+    # both ghosts hit the "never started" branch of the recovery synthesis
+    # (#685) — which is fine for this test, which only cares that per-ghost
+    # failures don't abort the batch.
     conn = MagicMock()
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, []])
+    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, [], []])
     conn.execute = AsyncMock(return_value=None)
     pool = fake_pool_yielding_conn(conn)
 
@@ -188,10 +188,11 @@ async def test_ghost_repair_branch_did_not_run(monkeypatch: Any) -> None:
     ]
     # NO span for tc_a → routes the synthesis to the "did not run" branch.
     span_rows: list[dict[str, Any]] = []
-    # Five fetches: GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL,
-    # agents, GHOST_SPAN_START_SQL.
+    # Six fetches: GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL,
+    # agents, GHOST_SPAN_START_SQL, AWAITING_DISPATCH_SQL (empty: the approval
+    # is too old for the next step to act on, so the call really is lost).
     conn = MagicMock()
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, span_rows])
+    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, span_rows, []])
     conn.execute = AsyncMock(return_value=None)
     pool = fake_pool_yielding_conn(conn)
 

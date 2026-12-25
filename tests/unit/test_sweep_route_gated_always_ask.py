@@ -162,7 +162,7 @@ async def test_route_gated_always_ask_not_ghost_repaired(monkeypatch: Any) -> No
 
 
 async def test_route_gated_always_ask_confirmed_is_ghost_repaired(monkeypatch: Any) -> None:
-    """Once confirmed, a route-gated always_ask call with no result IS a ghost.
+    """Confirmed and started, a route-gated always_ask call with no result IS a ghost.
 
     The confirmation lifecycle event makes it dispatched → a missing result is a
     genuine ghost and the sweep repairs it. This pins the OTHER side of the
@@ -199,7 +199,8 @@ async def test_route_gated_always_ask_confirmed_is_ghost_repaired(monkeypatch: A
         }
     ]
     conn = MagicMock()
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, []])
+    started_rows = lifecycle_rows
+    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, started_rows])
     conn.execute = AsyncMock(return_value=None)
     pool = fake_pool_yielding_conn(conn)
 

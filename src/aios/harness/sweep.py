@@ -210,7 +210,7 @@ GHOST_ASST_SQL = f"""
 # single-image promote can serve this code before the post-deploy ``aios
 # migrate`` has added ``open_tool_call_floor_seq``. Rather than let
 # ``UndefinedColumnError`` abort the whole cross-session sweep (a fleet-wide
-# wake outage), ``find_and_repair_ghosts`` catches it and re-issues these three
+# wake outage), ``find_and_repair_ghosts`` catches it and re-issues these four
 # floor-free twins — byte-identical to the pre-#1746 unbounded queries — so
 # ghost repair degrades to "scan everything" (always correct, merely slower)
 # instead of going dark.
@@ -242,6 +242,15 @@ _GHOST_LIFECYCLE_SQL_UNBOUNDED_FALLBACK = """
        AND e.kind = 'lifecycle'
        AND e.data->>'event' = 'tool_confirmed'
        AND e.data->>'result' = 'allow'
+"""
+
+_GHOST_SPAN_START_SQL_UNBOUNDED_FALLBACK = """
+    SELECT DISTINCT e.session_id, e.data->>'tool_call_id' AS tool_call_id
+      FROM events e
+     WHERE e.session_id = ANY($1::text[])
+       AND e.kind = 'span'
+       AND e.data->>'event' = 'tool_execute_start'
+       AND e.data->>'tool_call_id' = ANY($2::text[])
 """
 
 # ``GHOST_RESULT_ROWS_SQL`` / ``GHOST_LIFECYCLE_SQL`` — the tool-result and
@@ -312,22 +321,29 @@ AGENT_SURFACE_SQL = """
      WHERE s.id = ANY($1::text[])
 """
 
-# Dispatch-marker spans: pre-invoke ``tool_execute_start`` events keyed by
-# tool_call_id.  Scope by both session set and tcid set so the seq-scan
-# stays bounded without a new index — the candidate counts are typically
-# single-digit per sweep.  Drives the two-branch recovery synthesis in
-# :func:`find_and_repair_ghosts` (#685).  If profiling under load shows
-# this as a hot spot, add a partial expression index following migration
-# 0024's pattern:
-#   CREATE INDEX events_tool_execute_start_idx ON events ((data->>'tool_call_id'))
-#       WHERE kind = 'span' AND data->>'event' = 'tool_execute_start';
+# Which open calls ever started: their ``tool_execute_start`` spans. Drives the
+# two-branch recovery synthesis in :func:`find_and_repair_ghosts` (#685).
+#
+# Bounded by the same floor as the reads above, for the same reason: a call
+# starts after the assistant message that asked for it, and every OPEN call's
+# message sits at or above the floor. Without the bound this read every span a
+# session ever wrote, and most of a session's events are spans: 20 s on the
+# largest one, each time a call looked lost.
 GHOST_SPAN_START_SQL = """
-    SELECT DISTINCT e.session_id, e.data->>'tool_call_id' AS tool_call_id
-      FROM events e
-     WHERE e.session_id = ANY($1::text[])
-       AND e.kind = 'span'
-       AND e.data->>'event' = 'tool_execute_start'
-       AND e.data->>'tool_call_id' = ANY($2::text[])
+    SELECT DISTINCT s.id AS session_id, e.tool_call_id
+      FROM sessions s
+     CROSS JOIN LATERAL (
+            SELECT ev.data->>'event' AS event,
+                   ev.data->>'tool_call_id' AS tool_call_id
+              FROM events ev
+             WHERE ev.session_id = s.id
+               AND ev.kind = 'span'
+               AND ev.seq >= s.open_tool_call_floor_seq
+            OFFSET 0
+           ) e
+     WHERE s.id = ANY($1::text[])
+       AND e.event = 'tool_execute_start'
+       AND e.tool_call_id = ANY($2::text[])
 """
 
 # Candidate filter — the wake predicate composed from the SINGLE source
@@ -392,6 +408,16 @@ CONFIRMED_ROWS_SQL = f"""
      WHERE s.archived_at IS NULL
        AND {confirmed_unresolved_predicate("lc", "{age_param}")}
        {{scope_clause}}
+"""
+
+# The calls behind ``CONFIRMED_ROWS_SQL``, for ghost repair: approved, no result,
+# and recent enough that the next step launches them. The same single-source
+# predicate, so repair leaves alone exactly what dispatch will pick up.
+AWAITING_DISPATCH_SQL = f"""
+    SELECT lc.session_id, lc.data->>'tool_call_id' AS tool_call_id
+      FROM events lc
+     WHERE lc.session_id = ANY($1::text[])
+       AND {confirmed_unresolved_predicate("lc", "$2")}
 """
 
 # Floored variant for the #253 preemption trigger. ``lc.seq > $3`` bounds the
@@ -668,6 +694,23 @@ async def _load_surfaces(
 
 # ─── ghost repair ────────────────────────────────────────────────────────────
 
+
+def _recorded_by_running_step(
+    session_id: str, seq: int | None, live_step_seqs: dict[str, int | None]
+) -> bool:
+    """True when the assistant message at ``seq`` may belong to the step the session
+    is running right now, which launches that message's calls after recording it.
+
+    An older message's calls were launched (or not) by a step that is over, so
+    those stay repairable however long the current step runs. Unknown seqs count
+    as the running step's: the next sweep decides once it has ended.
+    """
+    if session_id not in live_step_seqs:
+        return False
+    start_seq = live_step_seqs[session_id]
+    return seq is None or start_seq is None or seq > start_seq
+
+
 # The sweep-maintained floor advance (#1746). ``open_tool_call_floor_seq`` is
 # written in EXACTLY this one statement — nowhere else in the codebase sets
 # it (structurally guarded by
@@ -734,10 +777,13 @@ async def find_and_repair_ghosts(
     A ghost is a tool_call_id from an assistant message where:
 
     - No tool-role result event exists in the log.
-    - No asyncio task is in-flight (InflightToolRegistry).
+    - No asyncio task is in-flight (InflightToolRegistry), and the step that
+      asked for the call is over, so none is about to be.
     - The harness would have dispatched the tool (i.e. it's not a
       custom tool or an unconfirmed ``always_ask`` tool still waiting
       for client action).
+    - It is not a freshly approved call the next step will launch
+      (``AWAITING_DISPATCH_SQL``).
 
     A ghost whose tool is a registered ``resumable`` builtin
     (:meth:`registry.resumable_tool_names`) is a **pure-await** that crash-recovery
@@ -769,8 +815,6 @@ async def find_and_repair_ghosts(
     Returns a list of ``(session_id, tool_call_id)`` pairs that were
     repaired (both categories count as repairs).
     """
-    in_flight = inflight_tool_registry.all_in_flight_tool_call_ids()
-
     scope_clause = "AND s.id = $1" if session_id else ""
     scope_params: list[Any] = [session_id] if session_id else []
 
@@ -779,7 +823,7 @@ async def find_and_repair_ghosts(
     # single-image promote can serve this code before the post-deploy ``aios
     # migrate`` has added ``open_tool_call_floor_seq``. Rather than let the
     # whole cross-session sweep abort with ``UndefinedColumnError`` (a
-    # fleet-wide wake outage), degrade ALL THREE floor-bounded queries to
+    # fleet-wide wake outage), degrade ALL FOUR floor-bounded queries to
     # their pre-#1746 unbounded twins for this pass — never fail dark. The
     # floor is not advanced in this mode (``floor_column_present`` gates the
     # advance call below): with no reliable floor-bounded fetch, there is
@@ -802,6 +846,18 @@ async def find_and_repair_ghosts(
 
         if not asst_rows:
             return []
+
+        # What this worker is running. The order is what keeps a live call from
+        # looking lost: read AFTER the calls, so anything launched before that
+        # read is here, and BEFORE the results, so anything that finished by now
+        # has its result there (a task ends only once its result is committed).
+        # Taken first, as it once was, it missed every call launched while the
+        # query above was on its way: those were declared interrupted while they
+        # ran, and their real results refused as duplicates.
+        in_flight = inflight_tool_registry.all_in_flight_tool_call_ids()
+        # One gap is left: a step commits its assistant message, then launches
+        # the calls in it. Those belong to a step that is still running.
+        live_step_seqs = inflight_tool_registry.live_step_start_seqs()
 
         session_ids = list({r["session_id"] for r in asst_rows})
 
@@ -853,6 +909,7 @@ async def find_and_repair_ghosts(
         created_at = row["created_at"]
         existing_results = results_by_session.get(sid, set())
         session_in_flight = in_flight.get(sid, set())
+        may_still_launch = _recorded_by_running_step(sid, seq, live_step_seqs)
 
         batch_has_open_tcid = False
         for tc in tool_calls:
@@ -862,9 +919,10 @@ async def find_and_repair_ghosts(
             # No result row → genuinely open (regardless of in-flight status)
             # → this batch anchors the floor.
             batch_has_open_tcid = True
-            if tcid in session_in_flight:
-                # In-flight: genuinely open, but a live task is already
-                # servicing it — not a ghost-repair candidate.
+            if tcid in session_in_flight or may_still_launch:
+                # Genuinely open, but a live task is already servicing it or
+                # its own step is about to launch it — not a ghost-repair
+                # candidate.
                 continue
             function = tc.get("function") or {}
             name = function.get("name", "")
@@ -946,6 +1004,41 @@ async def find_and_repair_ghosts(
             # to wait on the user.
             abandoned.append(c)
 
+    # ``tool_execute_start`` span presence per (session, tcid) — drives the
+    # two-branch recovery message below (#685).  Tcids missing from this set
+    # never reached the lifecycle body, so the tool definitely did not run;
+    # tcids present may have executed and committed side effects.  Abandoned
+    # client calls are never dispatched by the harness, so they have no
+    # ``tool_execute_start`` span and don't need this lookup.
+    started: set[tuple[str, str]] = set()
+    if ghosts:
+        async with pool.acquire() as conn:
+            span_rows = await conn.fetch(
+                GHOST_SPAN_START_SQL
+                if floor_column_present
+                else _GHOST_SPAN_START_SQL_UNBOUNDED_FALLBACK,
+                list({c.session_id for c in ghosts}),
+                list({c.tool_call_id for c in ghosts}),
+            )
+            started = {(r["session_id"], r["tool_call_id"]) for r in span_rows}
+            # An approved call that has not started is not lost either: it is
+            # waiting for the next step, which launches it. An error here would
+            # cancel what the user just approved.
+            approved_sids = {
+                c.session_id
+                for c in ghosts
+                if (c.session_id, c.tool_call_id) not in started
+                and c.tool_call_id in confirmed_by_session.get(c.session_id, set())
+            }
+            if approved_sids:
+                waiting_rows = await conn.fetch(
+                    AWAITING_DISPATCH_SQL,
+                    list(approved_sids),
+                    get_settings().confirmed_dispatch_max_age_seconds,
+                )
+                waiting = {(r["session_id"], r["tool_call_id"]) for r in waiting_rows} - started
+                ghosts = [c for c in ghosts if (c.session_id, c.tool_call_id) not in waiting]
+
     # #1431: a parked ``call_*`` ghost is a PURE-AWAIT, not a side-effectful tool — its
     # servicer is still running and will answer exactly once. Re-derive the servicer from
     # the durable edge (the ``tool_call_id`` the handler stamped onto ``caller``) and
@@ -1006,22 +1099,6 @@ async def find_and_repair_ghosts(
             servicer_kind=servicer_kind,
             servicer_id=servicer_id,
         )
-
-    # ``tool_execute_start`` span presence per (session, tcid) — drives the
-    # two-branch recovery message below (#685).  Tcids missing from this set
-    # never reached the lifecycle body, so the tool definitely did not run;
-    # tcids present may have executed and committed side effects.  Scope to
-    # the post-``_was_dispatched`` ghost set (not the wider candidate set) so
-    # the seq-scan touches only the tcids the per-ghost loop will actually
-    # consult.  Abandoned client calls are never dispatched by the harness, so
-    # they have no ``tool_execute_start`` span and don't need this lookup.
-    started: set[tuple[str, str]] = set()
-    if ghosts:
-        ghost_sids = list({c.session_id for c in ghosts})
-        ghost_tcids = list({c.tool_call_id for c in ghosts})
-        async with pool.acquire() as conn:
-            span_rows = await conn.fetch(GHOST_SPAN_START_SQL, ghost_sids, ghost_tcids)
-        started = {(r["session_id"], r["tool_call_id"]) for r in span_rows}
 
     # Build the unified repair worklist: each item carries its candidate, an
     # operational ``branch`` tag (for the log), and the synthetic error text.
