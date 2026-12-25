@@ -1942,12 +1942,12 @@ async def append_event(
     # ``connector_calls_<type>`` per bound connection. The consumer's
     # backfill filters by ``connector.tools_schema``, so over-fanout
     # (when none of the tool_calls are custom) is harmless and avoids
-    # loading agent.tools on the append hot path.
-    if (
-        kind == "message"
-        and role == "assistant"
-        and isinstance(data, dict)
-        and data.get("tool_calls")
+    # loading agent.tools on the append hot path. So does the result of a
+    # call that can make a file: a send may have waited for it
+    # (:func:`_ready_to_send`).
+    if (kind == "message" and isinstance(data, dict)) and (
+        (role == "assistant" and data.get("tool_calls"))
+        or (role == "tool" and tool_name in FILE_CHANGING_TOOLS)
     ):
         for cid, connector in await _list_bound_connection_ids(
             conn, session_id, account_id=account_id
@@ -1958,6 +1958,36 @@ async def append_event(
                 f"{session_id}|{cid}",
             )
     return _row_to_event(row)
+
+
+# The tools that can change a file in the sandbox: those of its lane that are not
+# ``parallel_safe`` (:mod:`aios.tools.registry`).
+FILE_CHANGING_TOOLS: Final = frozenset({"bash", "write", "edit"})
+
+
+def _ready_to_send(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The unresolved ``calls`` of a session that a connector may start now.
+
+    Models write "make the file, then send it" as one turn. A connector starts a call as
+    soon as it sees it, and would find no file or, without any error, send the one from
+    before. So a call that names a file in the workspace waits for the calls before it in
+    its turn that can change files. Their results announce it again (:func:`append_event`).
+    """
+    ready = []
+    turns_making_files = set()
+    for call in calls:  # in the order the model wrote them
+        function = call.get("function") or {}
+        turn = call["_turn_seq"]
+        if function.get("name") in FILE_CHANGING_TOOLS:
+            turns_making_files.add(turn)
+        elif turn not in turns_making_files or not _names_a_workspace_file(function):
+            ready.append(call)
+    return ready
+
+
+def _names_a_workspace_file(function: dict[str, Any]) -> bool:
+    arguments = str(function.get("arguments") or "")
+    return '"/workspace/' in arguments.replace("\\/", "/")
 
 
 async def list_pending_calls_for_connector(
@@ -2062,7 +2092,7 @@ async def list_pending_calls_for_connector(
     for sid, calls in raw_by_sid.items():
         workspace_path = workspace_path_by_session[sid]
         for conn_id, focal in by_session[sid]:
-            for tc in calls:
+            for tc in _ready_to_send(calls):
                 fn = tc.get("function") or {}
                 name = fn.get("name")
                 if name not in name_set:
@@ -2146,7 +2176,7 @@ async def list_pending_calls_for_session_and_connection(
     focal = conn_row["focal_channel"]
     workspace_path = conn_row["workspace_path"]
     out: list[dict[str, Any]] = []
-    for tc in raw_by_sid.get(session_id, []):
+    for tc in _ready_to_send(raw_by_sid.get(session_id, [])):
         fn = tc.get("function") or {}
         name = fn.get("name")
         if name not in name_set:
@@ -2184,7 +2214,8 @@ async def list_pending_calls_for_session_and_connection(
 UNRESOLVED_TOOL_CALLS_SQL: Final[str] = """
         SELECT oc.session_id,
                oc.tool_call,
-               oc.created_at
+               oc.created_at,
+               oc.seq
           FROM (
                 SELECT a.session_id,
                        tc.item AS tool_call,
@@ -2304,12 +2335,12 @@ async def _unresolved_tool_calls(
     out: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         # Shallow copy so the read-model carries the parent assistant turn's
-        # created_at without mutating the parsed source dict (the jsonb codec
-        # may return a shared reference).  Connector-SSE consumers build their
-        # own explicit output dicts, so this extra key never leaks into their
-        # payloads.
+        # created_at and seq without mutating the parsed source dict (the jsonb
+        # codec may return a shared reference).  Connector-SSE consumers build
+        # their own explicit output dicts, so these extra keys never leak into
+        # their payloads.
         out.setdefault(row["session_id"], []).append(
-            {**row["tool_call"], "_pending_since": row["created_at"]}
+            {**row["tool_call"], "_pending_since": row["created_at"], "_turn_seq": row["seq"]}
         )
     return out
 
