@@ -1977,7 +1977,7 @@ def _ready_to_send(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     turns_making_files = set()
     for call in calls:  # in the order the model wrote them
         function = call.get("function") or {}
-        turn = call["_pending_since"]
+        turn = call["_turn_seq"]
         if function.get("name") in FILE_CHANGING_TOOLS:
             turns_making_files.add(turn)
         elif turn not in turns_making_files or not _names_a_workspace_file(function):
@@ -2214,7 +2214,8 @@ async def list_pending_calls_for_session_and_connection(
 UNRESOLVED_TOOL_CALLS_SQL: Final[str] = """
         SELECT oc.session_id,
                oc.tool_call,
-               oc.created_at
+               oc.created_at,
+               oc.seq
           FROM (
                 SELECT a.session_id,
                        tc.item AS tool_call,
@@ -2334,12 +2335,12 @@ async def _unresolved_tool_calls(
     out: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         # Shallow copy so the read-model carries the parent assistant turn's
-        # created_at without mutating the parsed source dict (the jsonb codec
-        # may return a shared reference).  Connector-SSE consumers build their
-        # own explicit output dicts, so this extra key never leaks into their
-        # payloads.
+        # created_at and seq without mutating the parsed source dict (the jsonb
+        # codec may return a shared reference).  Connector-SSE consumers build
+        # their own explicit output dicts, so these extra keys never leak into
+        # their payloads.
         out.setdefault(row["session_id"], []).append(
-            {**row["tool_call"], "_pending_since": row["created_at"]}
+            {**row["tool_call"], "_pending_since": row["created_at"], "_turn_seq": row["seq"]}
         )
     return out
 
