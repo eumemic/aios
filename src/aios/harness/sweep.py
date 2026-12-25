@@ -1052,13 +1052,22 @@ async def find_and_repair_ghosts(
                 if c.tool_call_id in confirmed_by_session.get(c.session_id, set())
             }
             to_launch = await _still_to_launch(conn, inflight_tool_registry, approved - started)
-        # Look at the running calls once more. A later step can launch an approved
-        # call at any point of this scan, and by now that call may have started.
+            # All of this took time, and a later step can launch an approved call
+            # at any point of it. Look again before writing anything, in the same
+            # order as above: what is running, then what has been answered.
+            in_flight = inflight_tool_registry.all_in_flight_tool_call_ids()
+            result_rows = await conn.fetch(
+                GHOST_RESULT_ROWS_SQL
+                if floor_column_present
+                else _GHOST_RESULT_ROWS_SQL_UNBOUNDED_FALLBACK,
+                list({c.session_id for c in ghosts}),
+            )
+        answered = {(r["session_id"], r["tool_call_id"]) for r in result_rows}
         ghosts = [
             c
             for c in ghosts
-            if (c.session_id, c.tool_call_id) not in to_launch
-            and c.tool_call_id not in inflight_tool_registry.in_flight_tool_call_ids(c.session_id)
+            if (c.session_id, c.tool_call_id) not in to_launch | answered
+            and c.tool_call_id not in in_flight.get(c.session_id, set())
         ]
 
     # #1431: a parked ``call_*`` ghost is a PURE-AWAIT, not a side-effectful tool — its

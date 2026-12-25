@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -51,7 +52,9 @@ class _Scan:
         self.approved: list[str] = []
         self.started: list[str] = []
         self.awaiting_dispatch: list[str] = []
-        self.after: dict[str, Hook] = {}
+        # What happens right after a query, by query or by (query, how manieth time).
+        self.after: dict[str | tuple[str, int], Hook] = {}
+        self._asked: Counter[str] = Counter()
         self.tasks: list[asyncio.Task[None]] = []
         self.append = AsyncMock(return_value=None)
         monkeypatch.setattr("aios.harness.sweep.sessions_service.append_tool_result", self.append)
@@ -107,7 +110,9 @@ class _Scan:
             GHOST_SPAN_START_SQL: ids(self.started),
             AWAITING_DISPATCH_SQL: ids(self.awaiting_dispatch),
         }[sql]
-        if hook := self.after.get(sql):
+        self._asked[sql] += 1
+        nth = self._asked[sql]
+        if hook := self.after.get((sql, nth)) or (self.after.get(sql) if nth == 1 else None):
             hook()
         return rows
 
@@ -218,6 +223,7 @@ async def test_approval_that_expires_after_a_step_picked_it_up(scan: _Scan) -> N
 
 
 @pytest.mark.parametrize("approval", ["fresh", "expired since"])
+@pytest.mark.parametrize("gets_to", ["running", "finished"])
 @pytest.mark.parametrize(
     "point",
     [
@@ -231,17 +237,28 @@ async def test_approval_that_expires_after_a_step_picked_it_up(scan: _Scan) -> N
     ids=["calls", "results", "approvals", "surface", "starts", "awaiting"],
 )
 async def test_approved_call_launched_after_each_read(
-    scan: _Scan, point: str, approval: str
+    scan: _Scan, point: str, gets_to: str, approval: str
 ) -> None:
-    """Its message is old, so no running step vouches for it, and it can start
-    while repair is anywhere in its scan."""
+    """Its message is old, so no running step vouches for it, and it can start,
+    and even finish, while repair is anywhere in its scan."""
     scan.approved = [_TCID]
     scan.awaiting_dispatch = [_TCID] if approval == "fresh" else []
 
-    def launch_and_start() -> None:
+    def launch() -> None:
         scan.launch()
         scan.started.append(_TCID)
+        if gets_to == "finished":
+            scan.finish()
 
-    scan.after[point] = launch_and_start
+    scan.after[point] = launch
+    assert await scan.repair() == []
+    scan.append.assert_not_awaited()
+
+
+async def test_approved_call_that_finishes_during_the_last_look(scan: _Scan) -> None:
+    """The second look has the same order as the first, for the same reason."""
+    scan.approved = [_TCID]
+    scan.after[(GHOST_RESULT_ROWS_SQL, 1)] = scan.launch
+    scan.after[(GHOST_RESULT_ROWS_SQL, 2)] = scan.finish
     assert await scan.repair() == []
     scan.append.assert_not_awaited()

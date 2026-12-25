@@ -200,7 +200,9 @@ async def test_route_gated_always_ask_confirmed_is_ghost_repaired(monkeypatch: A
     ]
     conn = MagicMock()
     started_rows = lifecycle_rows
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, started_rows])
+    conn.fetch = AsyncMock(
+        side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, started_rows, []]
+    )
     conn.execute = AsyncMock(return_value=None)
     pool = fake_pool_yielding_conn(conn)
 

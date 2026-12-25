@@ -72,14 +72,14 @@ async def test_ghost_repair_failure_does_not_abort_batch(monkeypatch: Any) -> No
         {"session_id": "sess_a", "tools": [], "http_servers": [], "ssh_servers": []},
         {"session_id": "sess_b", "tools": [], "http_servers": [], "ssh_servers": []},
     ]
-    # find_and_repair_ghosts issues six ``conn.fetch`` calls in order:
+    # find_and_repair_ghosts issues seven ``conn.fetch`` calls in order:
     # GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL, agents,
-    # GHOST_SPAN_START_SQL, AWAITING_DISPATCH_SQL.  The empty last two mean
-    # both ghosts hit the "never started" branch of the recovery synthesis
-    # (#685) — which is fine for this test, which only cares that per-ghost
-    # failures don't abort the batch.
+    # GHOST_SPAN_START_SQL, AWAITING_DISPATCH_SQL, GHOST_RESULT_ROWS_SQL.
+    # The empty last three mean both ghosts hit the "never started" branch of
+    # the recovery synthesis (#685) — which is fine for this test, which only
+    # cares that per-ghost failures don't abort the batch.
     conn = MagicMock()
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, [], []])
+    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, [], [], []])
     conn.execute = AsyncMock(return_value=None)
     pool = fake_pool_yielding_conn(conn)
 
@@ -137,11 +137,11 @@ async def test_ghost_repair_branch_may_have_completed(monkeypatch: Any) -> None:
     span_rows = [
         {"session_id": "sess_a", "tool_call_id": "tc_a"},
     ]
-    # find_and_repair_ghosts now issues five ``conn.fetch`` calls in order:
+    # find_and_repair_ghosts issues six ``conn.fetch`` calls in order:
     # GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL, agents,
-    # GHOST_SPAN_START_SQL.
+    # GHOST_SPAN_START_SQL, GHOST_RESULT_ROWS_SQL again before writing.
     conn = MagicMock()
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, span_rows])
+    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, span_rows, []])
     conn.execute = AsyncMock(return_value=None)
     pool = fake_pool_yielding_conn(conn)
 
@@ -188,11 +188,14 @@ async def test_ghost_repair_branch_did_not_run(monkeypatch: Any) -> None:
     ]
     # NO span for tc_a → routes the synthesis to the "did not run" branch.
     span_rows: list[dict[str, Any]] = []
-    # Six fetches: GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL,
+    # Seven fetches: GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL,
     # agents, GHOST_SPAN_START_SQL, AWAITING_DISPATCH_SQL (empty: the approval
-    # is too old for the next step to act on, so the call really is lost).
+    # is too old for the next step to act on, so the call really is lost), and
+    # GHOST_RESULT_ROWS_SQL again before writing.
     conn = MagicMock()
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, span_rows, []])
+    conn.fetch = AsyncMock(
+        side_effect=[ghost_rows, [], lifecycle_rows, agent_rows, span_rows, [], []]
+    )
     conn.execute = AsyncMock(return_value=None)
     pool = fake_pool_yielding_conn(conn)
 
@@ -216,10 +219,8 @@ async def test_ghost_repair_does_not_refetch_errored_set(monkeypatch: Any) -> No
     """``find_and_repair_ghosts`` skips errored sessions solely via the
     ``GHOST_ASST_SQL`` pushed-down predicate (#897/#1539): the redundant
     ``_errored_session_ids`` post-filter is gone, so the function issues
-    exactly FIVE ``conn.fetch`` calls and never re-fetches
-    ``ERRORED_SESSIONS_SQL``.  On master this fails — the function issued six
-    fetches with ``ERRORED_SESSIONS_SQL`` among them, exhausting a 5-element
-    ``side_effect`` and raising ``StopAsyncIteration``."""
+    exactly SIX ``conn.fetch`` calls and never re-fetches
+    ``ERRORED_SESSIONS_SQL``."""
     # one candidate ghost so the function runs to completion
     ghost_rows = [
         {
@@ -237,9 +238,9 @@ async def test_ghost_repair_does_not_refetch_errored_set(monkeypatch: Any) -> No
     ]
     agent_rows = [{"session_id": "sess_a", "tools": [], "http_servers": [], "ssh_servers": []}]
     conn = MagicMock()
-    # 5, not 6: GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL,
-    # agents, GHOST_SPAN_START_SQL — no ERRORED_SESSIONS_SQL slot.
-    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], [], agent_rows, []])
+    # GHOST_ASST_SQL, GHOST_RESULT_ROWS_SQL, GHOST_LIFECYCLE_SQL, agents,
+    # GHOST_SPAN_START_SQL, GHOST_RESULT_ROWS_SQL — no ERRORED_SESSIONS_SQL slot.
+    conn.fetch = AsyncMock(side_effect=[ghost_rows, [], [], agent_rows, [], []])
     conn.execute = AsyncMock(return_value=None)
 
     monkeypatch.setattr(
@@ -255,4 +256,4 @@ async def test_ghost_repair_does_not_refetch_errored_set(monkeypatch: Any) -> No
 
     fetched_sql = [c.args[0] for c in conn.fetch.await_args_list]
     assert sweep.ERRORED_SESSIONS_SQL not in fetched_sql
-    assert conn.fetch.await_count == 5
+    assert conn.fetch.await_count == 6
