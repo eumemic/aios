@@ -52,10 +52,10 @@ class _LocalSandbox:
         assert process.returncode is not None
         return CommandResult(
             exit_code=process.returncode,
-            stdout=stdout.decode(),
+            stdout=stdout.decode()[:max_output_bytes],
             stderr=stderr.decode(),
             timed_out=False,
-            truncated=False,
+            truncated=len(stdout) > max_output_bytes,
         )
 
 
@@ -156,6 +156,13 @@ class TestFile:
         assert len(diff) < 500
         lines[70_000] = "changed\n"
         assert file.read_text() == "".join(lines)
+
+    async def test_diff_too_long_to_show(self, sandbox: _LocalSandbox, tmp_path: Path) -> None:
+        file = tmp_path / "large.txt"
+        file.write_text("old\n" * 50_000)
+        result = await _edit(file, "old", "new", replace_all=True)
+        assert (result["replaced"], result["truncated"]) == (50_000, True)
+        assert file.read_text() == "new\n" * 50_000
 
     async def test_file_that_cannot_be_opened(self, sandbox: _LocalSandbox, tmp_path: Path) -> None:
         for path, reason in ((tmp_path / "none", "No such file"), (tmp_path, "Is a directory")):

@@ -19,7 +19,9 @@ silent wrong-region edits.
 
 Return shape on success::
 
-    {"path": "/workspace/foo.py", "diff": "--- ...\\n+++ ...\\n..."}
+    {"path": "/workspace/foo.py", "diff": "--- ...\\n+++ ...\\n...", "replaced": 1}
+
+with ``"truncated": True`` if the diff was too long to show whole.
 
 On an expected failure, raises :class:`~aios.tools.invoke.ToolBail`
 (one typed failure channel — #1680) whose ``detail`` carries the
@@ -141,20 +143,18 @@ async def edit_handler(session_id: str, arguments: dict[str, Any]) -> dict[str, 
         session_id, pool=runtime.require_pool()
     )
     if target is None:
-        matches, diff = await _edit_file(
+        return await _edit_file(
             session_id, handle, path, old_string, new_string, replace_all=replace_all
         )
-    else:
-        matches, diff = await _edit_memory(
-            session_id,
-            target,
-            path,
-            old_string,
-            new_string,
-            replace_all=replace_all,
-            account_id=account_id,
-        )
-    return {"path": path, "diff": diff, "replaced": matches}
+    return await _edit_memory(
+        session_id,
+        target,
+        path,
+        old_string,
+        new_string,
+        replace_all=replace_all,
+        account_id=account_id,
+    )
 
 
 def _check_matches(path: str, matches: int, *, replace_all: bool) -> None:
@@ -207,7 +207,7 @@ async def _edit_file(
     new_string: str,
     *,
     replace_all: bool,
-) -> tuple[int, str]:
+) -> dict[str, Any]:
     call = {"path": path, "old": old_string, "new": new_string, "replace_all": replace_all}
     argument = base64.b64encode(json.dumps(call).encode()).decode("ascii")
     result = await runtime.require_sandbox_registry().exec(
@@ -216,7 +216,6 @@ async def _edit_file(
         f"python3 -I -X utf8 -c {shlex.quote(_EDIT_SCRIPT)} {argument}",
         # Honor the session's per-environment bash-timeout ceiling (#725).
         timeout_seconds=await resolve_bash_timeout_ceiling(session_id),
-        # Only the diff can reach it, and the result says so when it is cut.
         max_output_bytes=get_settings().bash_max_output_bytes,
     )
     if result.exit_code != 0:
@@ -226,7 +225,10 @@ async def _edit_file(
         )
     matches, _, diff = result.stdout.partition("\n")
     _check_matches(path, int(matches), replace_all=replace_all)
-    return int(matches), diff
+    edited: dict[str, Any] = {"path": path, "diff": diff, "replaced": int(matches)}
+    if result.truncated:
+        edited["truncated"] = True  # the diff, not the file
+    return edited
 
 
 async def _edit_memory(
@@ -238,7 +240,7 @@ async def _edit_memory(
     *,
     replace_all: bool,
     account_id: str,
-) -> tuple[int, str]:
+) -> dict[str, Any]:
     """Edit the durable copy; ``update_memory`` renews the one that sandboxes see."""
     pool = runtime.require_pool()
     existing = await memory_service.get_memory_by_path(
@@ -291,7 +293,7 @@ async def _edit_memory(
         fromfile=f"a{path}",
         tofile=f"b{path}",
     )
-    return matches, "".join(diff)
+    return {"path": path, "diff": "".join(diff), "replaced": matches}
 
 
 def _register() -> None:
