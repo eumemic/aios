@@ -363,33 +363,37 @@ async def test_sweep_spares_a_result_saved_again_during_the_walk(
     assert left_behind.read_text() == "the second attempt"
 
 
+@pytest.mark.parametrize("attempts", [["the second"], ["the second", "the third"]])
 async def test_sweep_spares_a_result_saved_again_at_the_last_moment(
-    workspace_root: Path, fake_pool: MagicMock, monkeypatch: pytest.MonkeyPatch
+    workspace_root: Path,
+    fake_pool: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: list[str],
 ) -> None:
-    """After the sweep looked at the file for the last time, as it removes it."""
+    """The call is run again just before the sweep moves or deletes the file, and once
+    more just before it does anything else."""
     left_behind = await _spill("sess_1", "the first attempt")
     _age(left_behind)
-    saved_again: list[Path] = []
+    to_save = list(attempts)
 
-    def first_save_again(name: str) -> None:
+    def save_again_before(name: str) -> None:
         real = getattr(Path, name)
 
         def call(self: Path, *args: Any, **kwargs: Any) -> Any:
-            if self == left_behind and not saved_again:
-                saved_again.append(self)
-                _write_spill("sess_1", left_behind.name, "the second attempt")
+            if to_save:
+                _write_spill("sess_1", left_behind.name, to_save.pop(0))
             return real(self, *args, **kwargs)
 
         monkeypatch.setattr(Path, name, call)
 
-    first_save_again("rename")
-    first_save_again("unlink")
+    for name in ("rename", "hardlink_to", "unlink"):
+        save_again_before(name)
 
     async def nothing() -> None: ...
 
     assert await _sweep_while(fake_pool, nothing) == 0
-    assert saved_again
-    assert left_behind.read_text() == "the second attempt"
+    assert not to_save
+    assert left_behind.read_text() == attempts[-1]
     assert [p.name for p in left_behind.parent.iterdir()] == [left_behind.name]
 
 

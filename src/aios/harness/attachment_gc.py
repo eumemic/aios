@@ -77,7 +77,8 @@ def _delete_unless_in_use(path: Path, staged_before: float) -> bool:
     first delivery left. Both make the file young before their event refers to it,
     and both can do so at any moment, so a look at the age before the delete is not
     enough: the file could be replaced right after it. It is therefore moved aside
-    first, out of everybody's reach, and moved back if it is young.
+    first, out of everybody's reach, and put back if it is young, unless its name has
+    been taken by an even younger one.
     """
     try:
         if path.stat().st_mtime > staged_before:
@@ -86,11 +87,13 @@ def _delete_unless_in_use(path: Path, staged_before: float) -> bool:
         path.rename(aside)
     except FileNotFoundError:
         return False
-    if aside.stat().st_mtime > staged_before:
-        aside.rename(path)
-        return False
+    in_use = aside.stat().st_mtime > staged_before
+    if in_use:
+        # A link, because a rename would replace whatever is there by now.
+        with contextlib.suppress(FileExistsError):
+            path.hardlink_to(aside)
     aside.unlink()
-    return True
+    return not in_use
 
 
 async def sweep_orphan_attachments(pool: asyncpg.Pool[Any]) -> int:
