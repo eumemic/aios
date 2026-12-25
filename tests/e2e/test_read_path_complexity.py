@@ -1616,11 +1616,12 @@ class TestAdvisoryScalingBackstop:
     async def test_retained_window_read_scales_sublinearly(
         self, two_scale_pool: asyncpg.Pool[Any]
     ) -> None:
-        # The windowed retained-slate read against a fixed-fraction drop: an
-        # O(W) read whose window grows with N here (drop == half), so this is
-        # the most demanding advisory case. It must still stay well under 2.5x.
-        small_args = (_SESSION_ID_SMALL, _ACCOUNT_ID, _N_SMALL // 2)
-        large_args = (_SESSION_ID, _ACCOUNT_ID, _N_LARGE // 2)
+        # The same window at the end of a 10x longer session: an O(W) read must
+        # not notice the history before it. (Dropping half of each session made
+        # the window 10x larger too, and the ratio was that of the row counts.)
+        window = _N_SMALL // 2
+        small_args = (_SESSION_ID_SMALL, _ACCOUNT_ID, _N_SMALL - window)
+        large_args = (_SESSION_ID, _ACCOUNT_ID, _N_LARGE - window)
         t1 = await _time_read(two_scale_pool, _SQL_RETAINED_WINDOW, small_args, repeats=_M_REPEATS)
         t2 = await _time_read(two_scale_pool, _SQL_RETAINED_WINDOW, large_args, repeats=_M_REPEATS)
         ratio = t2 / t1 if t1 > 0 else float("inf")

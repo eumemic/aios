@@ -3,19 +3,24 @@ parent-side pipe FDs.
 
 When a child is killed but its transport isn't closed — the
 double-timeout give-up path, or an outer ``CancelledError`` that skips
-the timeout branch — the cancelled ``communicate()`` strands the
-parent-side stdout/stderr pipe FDs. Every container provision, host
+the timeout branch — the cancelled reads strand the parent-side
+stdout/stderr pipe FDs. Every container provision, host
 git-clone, and snapshot flatten funnels through this module; pre-fix,
 repeated wedges/cancellations exhaust the worker's FD ceiling and starve
 both connection pools (and, for the ``docker export | docker import``
 flatten pipeline, orphan multi-GB subprocesses). The mechanism is
 documented at each fix site in ``_subprocess.py``.
+
+And a command's output must not fill the worker's memory.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
+import tracemalloc
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,9 +31,14 @@ from aios.sandbox._subprocess import run_docker_pipeline, run_subprocess_with_ti
 from aios.sandbox.backends.base import SandboxBackendError
 
 
+async def _never(*_args: Any) -> bytes:
+    await asyncio.sleep(3600)  # outlives every timeout here
+    raise AssertionError("unreachable: must be cancelled")
+
+
 class _WedgedProc:
-    """A child stuck in D-state: ``communicate()`` never completes and
-    the pending SIGKILL from ``kill()`` never takes effect."""
+    """A child stuck in D-state: its pipes never close and the pending
+    SIGKILL from ``kill()`` never takes effect."""
 
     def __init__(self) -> None:
         self.returncode: int | None = None
@@ -38,15 +48,11 @@ class _WedgedProc:
         # can't drift from Process's real kill/_transport coupling.
         self._transport = MagicMock(name="transport")
         self.stdin: Any = None
-        self.stdout: Any = None
-        self.stderr: Any = None
+        self.stdout: Any = MagicMock(read=_never)
+        self.stderr: Any = MagicMock(read=_never)
 
     def kill(self) -> None:
         self._transport.kill()
-
-    async def communicate(self) -> tuple[bytes, bytes]:
-        await asyncio.sleep(3600)  # outlives both (tiny) timeouts
-        raise AssertionError("unreachable: communicate must be cancelled")
 
 
 async def test_give_up_path_closes_transport(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,7 +97,7 @@ async def test_outer_cancellation_kills_and_closes_transport(
     # Generous timeout so the wait_for itself never fires — outer
     # cancellation is what we're testing.
     task = asyncio.create_task(run_subprocess_with_timeout(["docker", "ps"], timeout_s=60.0))
-    # Let the task reach `await asyncio.wait_for(proc.communicate(), ...)`.
+    # Let the task reach its reads.
     await asyncio.sleep(0.05)
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
@@ -99,6 +105,51 @@ async def test_outer_cancellation_kills_and_closes_transport(
 
     assert proc._transport.kill.called
     proc._transport.close.assert_called_once()
+
+
+def _python(script: str) -> list[str]:
+    return [sys.executable, "-c", script]
+
+
+async def test_keeps_the_beginning_of_a_flood_and_lets_it_end(tmp_path: Path) -> None:
+    """What an agent's command prints is up to the agent: one ``cat`` of the wrong file
+    would fill the worker's memory. The command itself still runs to its end."""
+    done = tmp_path / "done"
+    megabytes = 64
+    flood = _python(
+        "import pathlib, sys\n"
+        f"for _ in range({megabytes}): sys.stdout.write('x' * 2**20)\n"
+        "sys.stderr.write('e' * 2000)\n"
+        f"pathlib.Path({str(done)!r}).touch()\n"
+        "sys.exit(7)"
+    )
+    tracemalloc.start()
+    try:
+        rc, out, err, timed_out = await run_subprocess_with_timeout(
+            flood, timeout_s=60.0, max_output_bytes=1000
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # One byte over the limit tells the caller that there was more.
+    assert (rc, out, err, timed_out) == (7, b"x" * 1001, b"e" * 1001, False)
+    assert done.exists()
+    assert peak < 4 * 2**20
+
+
+async def test_all_of_it_without_a_limit() -> None:
+    rc, out, err, timed_out = await run_subprocess_with_timeout(
+        _python("print('y' * 3_000_000, end='')"), timeout_s=60.0
+    )
+    assert (rc, out, err, timed_out) == (0, b"y" * 3_000_000, b"", False)
+
+
+async def test_a_timeout_returns_the_output_so_far() -> None:
+    rc, out, err, timed_out = await run_subprocess_with_timeout(
+        _python("import time; print('so far', flush=True); time.sleep(60)"), timeout_s=2.0
+    )
+    assert (rc, out, err, timed_out) == (-1, b"so far\n", b"", True)
 
 
 async def test_pipeline_outer_cancel_kills_and_closes_both(

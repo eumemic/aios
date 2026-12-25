@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from aios.harness import memory_reconcile_audit as audit
+from aios.sandbox.volumes import read_regular_file
 
 STORE_A = "memstore_01AUDITSTOREA00000000000001"
 ACCOUNT_A = "acct_01AUDITACCOUNT0000000000001"
@@ -223,15 +224,15 @@ class TestDivergenceDetection:
             disk_files={"/locked.md": "content\n"},
             db_files={"/locked.md": "content\n"},
         )
-        real_read_bytes = Path.read_bytes
+        real_read = read_regular_file
         target = host_dir / "locked.md"
 
-        def _fake_read_bytes(self: Path) -> bytes:
-            if self == target:
+        def _fake_read(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+            if path == target:
                 raise OSError("permission denied")
-            return real_read_bytes(self)
+            return real_read(root, path, max_bytes=max_bytes)
 
-        monkeypatch.setattr(Path, "read_bytes", _fake_read_bytes)
+        monkeypatch.setattr(audit, "read_regular_file", _fake_read)
 
         conn = _fake_conn(store_rows=[(STORE_A, ACCOUNT_A)], db_content={})
         pool = _fake_pool(conn)
