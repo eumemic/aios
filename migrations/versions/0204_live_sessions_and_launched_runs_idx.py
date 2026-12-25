@@ -8,8 +8,9 @@ every row ever made:
 * "which runs did this session launch" is asked whenever a session is archived and
   for every trace that passes through one. It read all 210,000 runs.
 
-Built like 0195: ``CREATE INDEX CONCURRENTLY`` with a bounded lock wait, and an
-invalid remnant of an interrupted build dropped first.
+Built like 0201: ``CREATE INDEX CONCURRENTLY`` with a bounded lock wait, an invalid
+remnant of an interrupted build dropped first, and an index that is there and valid
+kept.
 
 Revision ID: 0204
 Revises: 0203
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0204"
@@ -36,6 +38,9 @@ INDEXES = {
 }
 
 
+_IS_VALID = sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)")
+
+
 def upgrade() -> None:
     with op.get_context().autocommit_block():
         # Session scope, not LOCAL: each autocommit statement is its own
@@ -43,6 +48,8 @@ def upgrade() -> None:
         op.execute(f"SET lock_timeout = '{LOCK_TIMEOUT}'")
         try:
             for name, rows in INDEXES.items():
+                if op.get_bind().scalar(_IS_VALID, {"name": name}):
+                    continue
                 op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
                 op.execute(f"CREATE INDEX CONCURRENTLY {name} ON {rows}")
         finally:
