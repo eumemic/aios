@@ -671,6 +671,13 @@ class SandboxRegistry:
         await self._reconcile_pointer_from_local(session_id)
 
         plan = await build_spec_from_session(session_id)
+        # Teardown forgets these and the next step reads them again, but a trigger's
+        # command can be the first thing to use the new sandbox. Without them, what it
+        # writes to memory is not recorded. Set before the slow part, so that a step
+        # which reads them again meanwhile has the last word.
+        from aios.harness import runtime
+
+        runtime.set_session_memory_mounts(session_id, plan.memory_echoes)
         # Record the proxies before anything else fallible runs: once
         # build_spec_from_session returns, its proxies are RUNNING and the
         # broker secret is REGISTERED, so a raise from _resolve_snapshot (below)
@@ -736,12 +743,6 @@ class SandboxRegistry:
             # operator-caused wipes). §5.9.
             resumed_from_snapshot=handle.snapshot_image is not None,
         )
-        # Teardown forgets these and the next step reads them again, but a trigger's
-        # command can be the first thing to use the new sandbox. Without them, what it
-        # writes to memory is not recorded.
-        from aios.harness import runtime
-
-        runtime.default_session_memory_mounts(session_id, plan.memory_echoes)
         return handle
 
     # ── workflow-run sandboxes (#988) ────────────────────────────────────────

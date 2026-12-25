@@ -90,15 +90,6 @@ def set_session_memory_mounts(session_id: str, echoes: list[MemoryStoreResourceE
     _session_memory_mounts[session_id] = list(echoes)
 
 
-def default_session_memory_mounts(session_id: str, echoes: list[MemoryStoreResourceEcho]) -> None:
-    """Record the attached memory stores for ``session_id`` unless they are known.
-
-    For a sandbox's plan, which a step may have overtaken with a newer reading while
-    the sandbox was being built.
-    """
-    _session_memory_mounts.setdefault(session_id, list(echoes))
-
-
 def get_session_memory_mounts(session_id: str) -> list[MemoryStoreResourceEcho]:
     """Return the attached memory stores for ``session_id``, or an empty list.
 

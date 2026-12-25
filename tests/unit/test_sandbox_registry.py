@@ -1093,7 +1093,7 @@ class TestStaleHandleDetection:
         its post-exec reconcile. If the mounts cache were empty by then, the
         reconcile's before/after diff would see no mounts and silently drop
         every memory-store write the command made. Provisioning fills that
-        cache only if it has no entry, and nothing refills the read shas. So a recycle
+        cache from its plan, but nothing refills the read shas. So a recycle
         inside get_or_provision must leave the session caches intact (the
         fresh sandbox re-mounts the same host dirs).
         """
@@ -1115,7 +1115,11 @@ class TestStaleHandleDetection:
                 patch("aios.harness.runtime.require_tool_broker", lambda: broker),
                 patch(
                     "aios.sandbox.registry.build_spec_from_session",
-                    AsyncMock(return_value=_provisioning_plan("sess_X")),
+                    AsyncMock(
+                        return_value=dataclasses.replace(
+                            _provisioning_plan("sess_X"), memory_echoes=[echo]
+                        )
+                    ),
                 ),
                 patch("aios.sandbox.registry.install_egress_ca", AsyncMock()),
                 patch("aios.sandbox.registry.install_packages", AsyncMock()),
@@ -1133,6 +1137,34 @@ class TestStaleHandleDetection:
         finally:
             runtime._session_memory_mounts.clear()
             runtime._session_read_shas.clear()
+
+    @pytest.mark.parametrize("step_meanwhile", [False, True])
+    async def test_the_newest_reading_of_the_memory_mounts_wins(self, step_meanwhile: bool) -> None:
+        """A store attached since the last step is known once the sandbox that has it
+        is built. A step that starts while it is being built knows better still."""
+        before, planned, latest = (_echo(f"memstore_{n}", n) for n in ("a", "b", "c"))
+
+        async def install(*_args: Any) -> None:
+            if step_meanwhile:
+                runtime.set_session_memory_mounts("sess_X", [latest])
+
+        plan = dataclasses.replace(_provisioning_plan("sess_X"), memory_echoes=[planned])
+        runtime.set_session_memory_mounts("sess_X", [before])
+        try:
+            with (
+                patch(
+                    "aios.sandbox.registry.build_spec_from_session", AsyncMock(return_value=plan)
+                ),
+                patch("aios.sandbox.registry.install_egress_ca", AsyncMock()),
+                patch("aios.sandbox.registry.install_packages", install),
+                patch("aios.sandbox.registry.apply_network_lockdown", AsyncMock()),
+            ):
+                await SandboxRegistry(backend=FakeBackend()).get_or_provision("sess_X")
+            assert runtime.get_session_memory_mounts("sess_X") == [
+                latest if step_meanwhile else planned
+            ]
+        finally:
+            runtime.clear_session_memory_mounts("sess_X")
 
     async def test_concurrent_stale_handle_reprovisions_once(self) -> None:
         """Two concurrent ``get_or_provision`` calls both seeing the same
