@@ -380,6 +380,14 @@ async def test_save_on_top_of_a_flattened_image(
     finally:
         await backend.destroy(handle)
 
+    # Over its budget with everything in use, it is still one small layer per save.
+    assert await cycle("echo three > /root/third", resume=True, budget=1) == "committed"
+    # What the session deletes is found, and reclaimed, at the save after.
+    assert await cycle("rm /root/bulk", resume=True, budget=1) == "committed"
+    assert await cycle("echo four > /root/fourth", resume=True, budget=1) == "flattened"
+    shrunk = await backend.image_disk_cost(tag)
+    assert shrunk.chain is not None and shrunk.chain < flat.chain - 390_000_000
+
 
 async def test_lockdown_survives_poisoned_iptables_on_resume(
     daemon: tuple[DockerBackend, str, str, Path],

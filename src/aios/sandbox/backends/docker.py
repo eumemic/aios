@@ -113,6 +113,11 @@ _FLATTEN_DEPTH_CEILING = 100
 # restart: 11.5 GB rewritten to drop nothing, 20 minutes without a sandbox.
 _CHAIN_DEAD_HISTORY_RATIO = 2.0
 
+# The same ratio for a flattened image that is over its budget, where less is worth
+# reclaiming. It cannot be 1.0: a rewrite takes minutes for a large image, and one
+# whose live content is at or over the budget would pay for it at every save.
+_OVER_BUDGET_DEAD_HISTORY_RATIO = 1.25
+
 # Byte backstop for an INDETERMINATE base (#2538 N1). While the shared base
 # cannot be inspected the budget sees only the writable layer, so flatten once
 # the parent's whole chain exceeds this multiple of the per-session budget: no
@@ -1303,6 +1308,14 @@ class DockerBackend:
             live = parent_cost.first_layer if parent_cost is not None else None
             # An unmeasured (or 0-byte) figure is never grounds to rewrite the image.
             dead_history = bool(chain and live and chain > _CHAIN_DEAD_HISTORY_RATIO * live)
+            if over_budget and not dead_history:
+                # Layer sizes do not show what was deleted from the flattened layer, so
+                # measure what is left. This sees the parent only: what this container
+                # deleted is found at the next save.
+                live = await self._live_bytes(parent_image)
+                over_budget = bool(
+                    chain and live and chain > _OVER_BUDGET_DEAD_HISTORY_RATIO * live
+                )
         retry_attempt = self._snapshot_timeout_attempts.get(sandbox_id, 0)
         snapshot_timeout_s = _snapshot_timeout_s(
             size_rw, retry_attempt=retry_attempt, size_walk_seconds=size_walk_seconds
@@ -1322,10 +1335,11 @@ class DockerBackend:
             # whole view (#2579), so also budget the bytes it moves. That
             # includes the ephemeral bytes: the export reads them and the tar
             # filter drops them afterwards, so they are subtracted only from
-            # the disk estimate.
+            # the disk estimate. The export is uncompressed, so it is the chain that
+            # bounds it: ``.Size`` can be half of that, and so can its time budget.
             snapshot_timeout_s = max(
                 snapshot_timeout_s,
-                _snapshot_timeout_s(parent_size + rw, retry_attempt=retry_attempt),
+                _snapshot_timeout_s(parent_full + rw, retry_attempt=retry_attempt),
             )
         else:
             # A commit writes one new layer, roughly the writable layer's size.
@@ -2196,6 +2210,35 @@ class DockerBackend:
             # A transient error, or the base vanished between the two probes:
             # indeterminate either way — never read as verified absence.
             return None, False
+
+    async def _live_bytes(self, image: str) -> int | None:
+        """The bytes ``image``'s files occupy, or ``None`` if that cannot be measured.
+
+        In the unit of ``docker history``, so the chain minus this is what a flatten
+        would free. It walks the image, which takes seconds for a large one. The walk
+        runs from the operator image: nothing in the tenant's own is executed.
+        """
+        settings = get_settings()
+        timeout_s = settings.sandbox_inspect_size_timeout_seconds
+        argv = ["docker", "run", "--rm", "--pull=never", "--network=none"]
+        argv += ["--mount", f"type=image,src={image},dst=/image", "--entrypoint=/usr/bin/timeout"]
+        # Timed inside the container too: killing the CLI would leave the walk running.
+        argv += [settings.docker_image, "--signal=KILL", str(timeout_s)]
+        argv += ["/usr/bin/du", "--summarize", "--block-size=1", "/image"]
+        try:
+            rc, stdout_bytes, stderr_bytes = await run_docker_cli(
+                argv, timeout_s=timeout_s + _HOST_BACKSTOP_MARGIN_S
+            )
+        except SandboxBackendError as err:
+            rc, stdout_bytes, stderr_bytes = -1, b"", str(err).encode()
+        if rc != 0:
+            log.warning(
+                "sandbox.live_bytes_unavailable",
+                image_id=image[:19],
+                error=stderr_bytes.decode("utf-8", errors="replace").strip(),
+            )
+            return None
+        return int(stdout_bytes.split()[0])
 
     async def _image_disk_cost_or_none(self, ref: str | None) -> ImageDiskCost | None:
         """Disk cost for accounting; ``None`` when the ref is unknown/absent."""

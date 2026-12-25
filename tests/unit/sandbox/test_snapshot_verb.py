@@ -94,6 +94,8 @@ class _FakeDocker:
         # size-scaled timeout.
         self.pipeline_timeouts: list[tuple[float, float]] = []
         self.diff_output = ""
+        # Image id -> the bytes its files occupy. Absent: the walk fails.
+        self.live_bytes: dict[str, int] = {}
         # Where the container's mounts land, as ``docker inspect`` lists them.
         self.mount_points: list[str] = []
 
@@ -141,6 +143,12 @@ class _FakeDocker:
             config = json.dumps({"Labels": img.get("labels", {})})
             out = f"{img['id']}\t{img['size']}\t{img['depth']}\t{config}"
             return 0, out.encode(), b""
+        if sub == "run":
+            mount = argv[argv.index("--mount") + 1]
+            image = mount.removeprefix("type=image,src=").removesuffix(",dst=/image")
+            if image not in self.live_bytes:
+                return 125, b"", b"docker: Error response from daemon: invalid mount config"
+            return 0, f"{self.live_bytes[image]}\t/image\n".encode(), b""
         if sub == "exec" and "du" in argv[-1]:
             # The pre-flatten ephemeral-bytes probe (#2280): a shell pass that
             # emits one ``<bytes>\t<path>`` line per prefix living on the
@@ -1170,16 +1178,87 @@ class TestAlreadyFlattenedParent:
         assert await self._snapshot(budget=None) == "committed"
 
     @pytest.mark.asyncio
-    async def test_budget_still_flattens(self, fake_docker: _FakeDocker) -> None:
-        self._parent(fake_docker, layers=["3GB", "11.5GB"], compressed=6_000 * 1000**2)
-        assert await self._snapshot() == "flattened"
+    @pytest.mark.parametrize(
+        ("layers", "live", "kind"),
+        [
+            # Everything in it is in use. A rewrite would take minutes and free nothing,
+            # and the next save would find it over budget again.
+            (["82MB", "13.2GB"], 13_282 * 1000**2, "committed"),
+            # 5 GB of the flattened layer was deleted, which adds next to nothing on top.
+            (["1MB", "13.2GB"], 8_200 * 1000**2, "flattened"),
+            # Replaced rather than deleted.
+            (["4GB", "11.5GB"], 11_500 * 1000**2, "flattened"),
+            # Exactly a fifth dead, then a little more.
+            (["3GB", "12GB"], 12_000 * 1000**2, "committed"),
+            (["3GB", "12GB"], 11_999 * 1000**2, "flattened"),
+        ],
+    )
+    async def test_over_budget_is_rewritten_only_to_free_something(
+        self, fake_docker: _FakeDocker, layers: list[str], live: int, kind: str
+    ) -> None:
+        self._parent(fake_docker, layers=layers, compressed=6_000 * 1000**2)
+        fake_docker.live_bytes["img_S1"] = live
+        assert await self._snapshot() == kind
 
     @pytest.mark.asyncio
     async def test_budget_charges_what_accounting_charges(self, fake_docker: _FakeDocker) -> None:
         """13.2 GB is over a 12 GiB budget, and the session is told so. Less the
         547 MB base it no longer shares, it would read as under."""
         self._parent(fake_docker, layers=["13.2GB"], compressed=6_000 * 1000**2)
+        fake_docker.live_bytes["img_S1"] = 8_000 * 1000**2
         assert await self._snapshot() == "flattened"
+
+    @pytest.mark.asyncio
+    async def test_unmeasured_contents_never_buy_a_rewrite(self, fake_docker: _FakeDocker) -> None:
+        self._parent(fake_docker, layers=["3GB", "11.5GB"], compressed=6_000 * 1000**2)
+        with capture_logs() as logs:
+            assert await self._snapshot() == "committed"
+        assert "sandbox.live_bytes_unavailable" in [entry["event"] for entry in logs]
+
+    @pytest.mark.asyncio
+    async def test_the_walk_executes_nothing_from_the_tenants_image(
+        self, fake_docker: _FakeDocker
+    ) -> None:
+        """The image to run is the first argument that is not an option."""
+        self._parent(fake_docker, layers=["13.2GB"], compressed=6_000 * 1000**2)
+        await self._snapshot()
+        (walk,) = [call for call in fake_docker.calls if call[1] == "run"]
+        after_mount = walk[walk.index("--mount") + 2 :]
+        assert next(arg for arg in after_mount if arg[0] != "-") == get_settings().docker_image
+        assert "--network=none" in walk and "--pull=never" in walk
+
+    @pytest.mark.asyncio
+    async def test_the_walk_cannot_outlive_its_caller(self, fake_docker: _FakeDocker) -> None:
+        """Killing ``docker run`` leaves its container running, so the container has a
+        time limit of its own, and the caller waits that out."""
+        self._parent(fake_docker, layers=["13.2GB"], compressed=6_000 * 1000**2)
+        await self._snapshot()
+        ((walk, waited),) = [call for call in fake_docker.cli_timeouts if call[0][1] == "run"]
+        command = walk[walk.index(get_settings().docker_image) + 1 :]
+        assert "--entrypoint=/usr/bin/timeout" in walk
+        assert command[0] == "--signal=KILL" and float(command[1]) < waited
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("budget", [None, 12 * GIB])
+    async def test_an_image_within_its_budget_is_not_walked(
+        self, fake_docker: _FakeDocker, budget: int | None
+    ) -> None:
+        self._parent(fake_docker, layers=["82MB", "11.5GB"], compressed=5_405 * 1000**2)
+        assert await self._snapshot(budget=budget) == "committed"
+        assert not [call for call in fake_docker.calls if call[1] == "run"]
+
+    @pytest.mark.asyncio
+    async def test_a_rewrite_is_timed_for_the_uncompressed_export(
+        self, fake_docker: _FakeDocker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """11.5 GB that compresses to 5.4 GB got 216 s, half of what it needed. The
+        rewrite was cut off, and so was the retry at 432 s."""
+        monkeypatch.setattr("aios.sandbox.backends.docker._FLATTEN_DEPTH_CEILING", 2)
+        self._parent(fake_docker, layers=["11.5GB"], compressed=5_405 * 1000**2)
+        fake_docker.size_rw = 82 * 1000**2
+        assert await self._snapshot() == "flattened"
+        # 11.582 GB at the default 20 ns/B, times the 2x margin.
+        assert fake_docker.pipeline_timeouts[0][1] == pytest.approx(463.28)
 
     @pytest.mark.asyncio
     async def test_unreadable_history_never_buys_a_rewrite(self, fake_docker: _FakeDocker) -> None:
