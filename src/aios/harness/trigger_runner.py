@@ -654,8 +654,9 @@ async def _run_sandbox_command(
         else:
             status = "ok"
         if unsaved:
-            # The command did what it did, so this does not change the status.
-            error_summary = "; ".join([*filter(None, [error_summary]), *unsaved])
+            # The command did what it did, so this does not change the status. One
+            # warning per file, so there is no telling how many.
+            error_summary = "; ".join([*filter(None, [error_summary]), *unsaved])[:1000]
         log.info(
             "trigger.fired",
             trigger_id=trigger.id,

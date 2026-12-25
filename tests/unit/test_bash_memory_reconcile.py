@@ -942,12 +942,12 @@ class TestRecordedMemoryWrites:
         """Someone else writes the file, and records it, between our scan and our save."""
         from aios.tools.bash_memory_reconcile import recorded_memory_writes
 
-        mocks = self._service(existing="newer")
+        mocks = self._service(existing="a newer text")
         prefix = "aios.tools.bash_memory_reconcile.memory_service."
         recorded = mocks[prefix + "get_memory_by_path"].return_value
 
         def they_write(*_args: Any, **_kwargs: Any) -> Any:
-            (store / "new.md").write_text("newer")
+            (store / "new.md").write_text("a newer text")
             return recorded
 
         mocks[prefix + "get_memory_by_path"].side_effect = they_write
@@ -958,6 +958,13 @@ class TestRecordedMemoryWrites:
         mocks[prefix + "update_memory"].assert_not_awaited()
         assert "changed again" in warnings[0]
         assert runtime.get_read_sha(SESSION_ID, STORE_A, "/new.md") is None
+
+    def test_a_scan_that_could_not_tell_does_not_block_the_save(self, store: Path) -> None:
+        """On a filesystem without change times no two readings ever compare equal."""
+        from aios.tools.bash_memory_reconcile import _SENTINEL_SIG, _changed_since
+
+        (store / "new.md").write_text("fresh")
+        assert not _changed_since(_SENTINEL_SIG, STORE_A, "/new.md")
 
     async def test_what_was_written_before_a_failure_is_recorded(self, store: Path) -> None:
         from aios.tools.bash_memory_reconcile import recorded_memory_writes

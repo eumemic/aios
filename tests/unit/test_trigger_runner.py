@@ -64,7 +64,8 @@ async def test_what_a_scheduled_command_writes_to_memory_is_recorded(
     class Backend(FakeBackend):
         async def exec(self, *_args: object, **_kwargs: object) -> CommandResult:
             (tmp_path / "digest.md").write_text("three new tickets")
-            (tmp_path / "chart.png").write_bytes(b"\x89PNG")
+            for n in range(100):
+                (tmp_path / f"chart-{n}.png").write_bytes(b"\x89PNG")
             return CommandResult(0, "", "", timed_out=False, truncated=False)
 
     plan = ProvisioningPlan(
@@ -116,9 +117,9 @@ async def test_what_a_scheduled_command_writes_to_memory_is_recorded(
     )
 
     assert status == "ok"
-    assert (
-        note == "skipped '/chart.png' in store memstore_1: binary file cannot be stored as memory"
-    )
+    assert note is not None
+    assert "in store memstore_1: binary file cannot be stored as memory" in note
+    assert len(note) <= 1000
     create.assert_awaited_once()
     assert create.await_args is not None
     assert create.await_args.kwargs["path"] == "/digest.md"

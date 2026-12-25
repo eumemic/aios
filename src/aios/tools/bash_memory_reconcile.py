@@ -680,13 +680,30 @@ async def reconcile_memory_mounts(
 
         with telemetry.timed_phase("db_phase"):
             warnings = await _reconcile_db_phase(
-                session_id, candidate_bytes, real_deletes, warnings, seen_by_model=seen_by_model
+                session_id,
+                after_sigs,
+                candidate_bytes,
+                real_deletes,
+                warnings,
+                seen_by_model=seen_by_model,
             )
         return warnings
 
 
+def _changed_since(scanned: _Sig, store_id: str, store_path: str) -> bool:
+    """Whether a file is no longer the one the scan saw. False if the scan could not tell.
+
+    ``lstat`` only. Reopening the file by path here would follow a symlink planted since
+    the scan (see :func:`_read_candidate`).
+    """
+    if scanned is _SENTINEL_SIG:
+        return False
+    return _stat_sig(memory_store_host_dir(store_id) / store_path.removeprefix("/")) != scanned
+
+
 async def _reconcile_db_phase(
     session_id: str,
+    scanned: dict[tuple[str, str], _Sig],
     candidate_bytes: _BytesMap,
     real_deletes: list[tuple[str, str]],
     warnings: list[str],
@@ -751,9 +768,7 @@ async def _reconcile_db_phase(
             # as unread.
             record_read(store_id, store_path, existing.content_sha256)
             continue
-        elif raw != await asyncio.to_thread(
-            _read_candidate, memory_store_host_dir(store_id) / store_path.removeprefix("/")
-        ):
+        elif _changed_since(scanned[(store_id, store_path)], store_id, store_path):
             # Someone has written it again since the scan. ``content`` is out of date, and
             # they record theirs.
             warnings.append(

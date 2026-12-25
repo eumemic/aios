@@ -1093,7 +1093,7 @@ class TestStaleHandleDetection:
         its post-exec reconcile. If the mounts cache were empty by then, the
         reconcile's before/after diff would see no mounts and silently drop
         every memory-store write the command made. Provisioning fills that
-        cache from its plan, but nothing refills the read shas. So a recycle
+        cache only if it has no entry, and nothing refills the read shas. So a recycle
         inside get_or_provision must leave the session caches intact (the
         fresh sandbox re-mounts the same host dirs).
         """
@@ -1115,11 +1115,7 @@ class TestStaleHandleDetection:
                 patch("aios.harness.runtime.require_tool_broker", lambda: broker),
                 patch(
                     "aios.sandbox.registry.build_spec_from_session",
-                    AsyncMock(
-                        return_value=dataclasses.replace(
-                            _provisioning_plan("sess_X"), memory_echoes=[echo]
-                        )
-                    ),
+                    AsyncMock(return_value=_provisioning_plan("sess_X")),
                 ),
                 patch("aios.sandbox.registry.install_egress_ca", AsyncMock()),
                 patch("aios.sandbox.registry.install_packages", AsyncMock()),

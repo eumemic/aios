@@ -741,7 +741,7 @@ class SandboxRegistry:
         # writes to memory is not recorded.
         from aios.harness import runtime
 
-        runtime.set_session_memory_mounts(session_id, plan.memory_echoes)
+        runtime.default_session_memory_mounts(session_id, plan.memory_echoes)
         return handle
 
     # ── workflow-run sandboxes (#988) ────────────────────────────────────────
