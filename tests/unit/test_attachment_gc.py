@@ -19,14 +19,24 @@ created files entirely.
 
 from __future__ import annotations
 
+import io
+import os
+import random
 import threading
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from PIL import Image
 
+from aios.config import get_settings
 from aios.harness.attachment_gc import sweep_orphan_attachments
+from aios.sandbox.tool_result_spill import _write_spill, cap_tool_result
+from aios.sandbox.volumes import session_attachments_dir
+from aios.services.attachment_staging import InboundAttachment, stage_inbound_attachments
 
 
 @pytest.fixture
@@ -109,9 +119,6 @@ async def test_sweep_still_unlinks_genuinely_old_orphans(
     table now references it) or rolled back (and it should be reaped)
     must still be unlinked when no event references it. Set mtime
     well in the past to simulate a long-completed-rolled-back txn."""
-    import os
-    import time
-
     session_id = "sess_01STAGING0000000000000002"
     file_path = _seed_attachment(attachments_root, session_id, "echo", "evt_old-img.png")
     # Mtime 1 hour ago — far past any sane staging-txn latency.
@@ -144,9 +151,6 @@ async def test_sweep_retains_inline_sibling_when_query_returns_it(
     the inline sibling would have been reaped on every restart,
     erasing the downsampled bytes the renderer relies on.
     """
-    import os
-    import time
-
     session_id = "sess_01STAGING0000000000000003"
     original = _seed_attachment(attachments_root, session_id, "echo", "evt-1-big.jpg")
     inline = _seed_attachment(attachments_root, session_id, "echo", "evt-1-big.jpg.inline.jpg")
@@ -182,9 +186,6 @@ async def test_sweep_reaps_inline_sibling_when_event_predates_feature(
     treats every on-disk file as a candidate; the inline retention
     above hinges entirely on the query returning the path.
     """
-    import os
-    import time
-
     session_id = "sess_01STAGING0000000000000004"
     original = _seed_attachment(attachments_root, session_id, "echo", "evt-1-big.jpg")
     inline = _seed_attachment(attachments_root, session_id, "echo", "evt-1-big.jpg.inline.jpg")
@@ -238,9 +239,6 @@ async def test_sweep_retains_spill_file_recorded_in_metadata_attachments(
     every staged inbound uses, the EXISTING query returns its sandbox path
     and the sweep keeps it.
     """
-    import os
-    import time
-
     session_id = "sess_01SPILL00000000000000001"
     spill = _seed_spill(attachments_root, session_id, "tc_spill_1.txt")
     # Older than the in-flight window so the recent-file protection isn't
@@ -280,9 +278,6 @@ async def test_sweep_reaps_orphaned_spill_file_with_no_reference(
     sweep treats the ``tool_results`` subdir like any connector dir; only
     membership in the referenced-set keeps a file alive.
     """
-    import os
-    import time
-
     session_id = "sess_01SPILL00000000000000002"
     spill = _seed_spill(attachments_root, session_id, "tc_orphan.txt")
     old = time.time() - 3600
@@ -312,3 +307,133 @@ async def test_the_walk_leaves_the_event_loop_free(
     with patch("aios.harness.attachment_gc._staged_files", walk):
         assert await sweep_orphan_attachments(fake_pool) == 0
     assert threads and threads[0] is not threading.current_thread()
+
+
+# ─── a file name that is used again while the sweep runs ─────────────────────
+#
+# A call run again after a crash saves its result under the name its first attempt
+# used, and a message delivered again finds the file its first delivery left. The
+# sweep runs beside both, and has read which files events refer to before either
+# could commit its event.
+
+
+@pytest.fixture
+def workspace_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The real writers and the sweep, both on a tmpdir."""
+    monkeypatch.setattr(get_settings(), "workspace_root", tmp_path)
+    return tmp_path
+
+
+def _age(path: Path) -> None:
+    an_hour_ago = time.time() - 3600
+    os.utime(path, (an_hour_ago, an_hour_ago))
+
+
+async def _sweep_while(pool: MagicMock, meanwhile: Callable[[], Awaitable[None]]) -> int:
+    """Sweep, with ``meanwhile`` happening between the walk and the deletions."""
+
+    async def nothing_referenced(*_args: Any) -> dict[str, set[str]]:
+        await meanwhile()
+        return {}
+
+    with patch(
+        "aios.harness.attachment_gc.queries.list_attachment_paths_for_sessions",
+        nothing_referenced,
+    ):
+        return await sweep_orphan_attachments(pool)
+
+
+async def _spill(session_id: str, content: str) -> Path:
+    capped = await cap_tool_result(session_id, "call_1", content, max_chars=10)
+    assert capped.attachment is not None
+    filename: str = capped.attachment["filename"]
+    return session_attachments_dir(session_id) / "tool_results" / filename
+
+
+async def test_sweep_spares_a_result_saved_again_during_the_walk(
+    workspace_root: Path, fake_pool: MagicMock
+) -> None:
+    left_behind = await _spill("sess_1", "the first attempt")
+    _age(left_behind)
+
+    async def run_the_call_again() -> None:
+        assert await _spill("sess_1", "the second attempt") == left_behind
+
+    assert await _sweep_while(fake_pool, run_the_call_again) == 0
+    assert left_behind.read_text() == "the second attempt"
+
+
+@pytest.mark.parametrize("attempts", [["the second"], ["the second", "the third"]])
+async def test_sweep_spares_a_result_saved_again_at_the_last_moment(
+    workspace_root: Path,
+    fake_pool: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: list[str],
+) -> None:
+    """The call is run again just before the sweep moves or deletes the file, and once
+    more just before it does anything else."""
+    left_behind = await _spill("sess_1", "the first attempt")
+    _age(left_behind)
+    to_save = list(attempts)
+
+    def save_again_before(name: str) -> None:
+        real = getattr(Path, name)
+
+        def call(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if to_save:
+                _write_spill("sess_1", left_behind.name, to_save.pop(0))
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, name, call)
+
+    for name in ("rename", "hardlink_to", "unlink"):
+        save_again_before(name)
+
+    async def nothing() -> None: ...
+
+    assert await _sweep_while(fake_pool, nothing) == 0
+    assert not to_save
+    assert left_behind.read_text() == attempts[-1]
+    assert [p.name for p in left_behind.parent.iterdir()] == [left_behind.name]
+
+
+async def test_sweep_spares_files_a_message_delivered_again_uses(
+    workspace_root: Path, fake_pool: MagicMock
+) -> None:
+    """Such a delivery does not write the files again, it takes those that are there."""
+    noise = random.Random(0).randbytes(2200 * 2200 * 3)
+    photo = io.BytesIO()
+    Image.frombytes("RGB", (2200, 2200), noise).save(photo, format="JPEG")
+
+    async def deliver() -> list[Path]:
+        stream = MagicMock(read=AsyncMock(side_effect=[photo.getvalue(), b""]))
+        await stage_inbound_attachments(
+            session_id="sess_1",
+            connector_name="echo",
+            event_id="evt_1",
+            attachments=[InboundAttachment(stream, "photo.jpg", "image/jpeg")],
+        )
+        return sorted((session_attachments_dir("sess_1") / "echo").iterdir())
+
+    left_behind = await deliver()
+    assert len(left_behind) == 2, "the photo and its smaller copy"
+    for path in left_behind:
+        _age(path)
+
+    async def deliver_again() -> None:
+        assert await deliver() == left_behind
+
+    assert await _sweep_while(fake_pool, deliver_again) == 0
+    assert all(path.exists() for path in left_behind)
+
+
+async def test_sweep_takes_no_offence_at_a_file_that_is_gone(
+    workspace_root: Path, fake_pool: MagicMock
+) -> None:
+    left_behind = await _spill("sess_1", "the first attempt")
+    _age(left_behind)
+
+    async def remove() -> None:
+        left_behind.unlink()
+
+    assert await _sweep_while(fake_pool, remove) == 0
