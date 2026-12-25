@@ -6,8 +6,9 @@ model would be. It is the **sole writer** of ``wf_run_events``.
 
 One wake:
 
-1. Load the run + its journal + its signals; rebuild ``memo`` (resolved results)
-   and ``inflight`` (opened-but-unresolved capabilities) from the log.
+1. Load the run + what is new in its journal (:mod:`aios.workflows.journal`) + the
+   signals of its open calls; ``memo`` is the resolved results and ``inflight`` the
+   opened-but-unresolved capabilities.
 2. On the first wake, append ``run_started`` and flip to ``running``.
 3. **Pre-replay harvest**: for any inflight capability now done — a gate with a
    delivered resume signal, or an agent child with a ``request_response`` for the
@@ -27,6 +28,7 @@ One wake:
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import math
 import secrets
@@ -57,7 +59,6 @@ from aios.models.workflows import (
     RequestRef,
     RunAuthority,
     WfRun,
-    WfRunEvent,
     WfRunStatus,
 )
 from aios.services import attenuation as attenuation_service
@@ -75,10 +76,12 @@ from aios.services.sessions import (
 from aios.tools.registry import tool_executes_class
 from aios.tools.schema_errors import normalize_and_format_schema_violation
 from aios.workflows import run_llm, run_replay, run_sandbox, run_tools
+from aios.workflows._protocol import encode_init
 from aios.workflows.child_id import child_session_id
 from aios.workflows.child_run_id import child_run_id
 from aios.workflows.determinism import HOST_SEMANTICS_EPOCH
-from aios.workflows.host_launcher import EmittedCapability, run_script_host
+from aios.workflows.host_launcher import EmittedCapability, drive_script_host
+from aios.workflows.journal import forget_journal, load_journal, memo_outcome
 from aios.workflows.service import WorkflowRunDepthExceededError, create_run
 
 log = get_logger("aios.workflows.step")
@@ -270,18 +273,6 @@ def _escalate(cur: StepDisposition, to: StepDisposition) -> StepDisposition:
     return to if _RANK[to] > _RANK[cur] else cur
 
 
-def _memo_outcome(outcome: Outcome) -> dict[str, Any]:
-    """Map an ``Outcome`` to the host memo's tagged shape: a value the driver
-    fast-forwards into the await (``{"ok": value}``), or an error it throws there as
-    ``AgentError`` (``{"error": {...}}``). The discriminated union lets the host tell
-    "the agent answered" from "the agent failed" even when the answer is itself a
-    dict — the real value always nests one level under ``"ok"``. The kind is the
-    discriminator; no ``is_error`` re-derivation."""
-    if outcome.kind == "ok":
-        return {"ok": outcome.result}
-    return {"error": outcome.error}
-
-
 async def _resolve_agent_call(
     conn: asyncpg.Connection[Any],
     *,
@@ -464,6 +455,7 @@ async def run_workflow_step(run_id: str) -> None:
     async with pool.acquire() as conn:
         run = await wf_queries.get_run_for_step(conn, run_id)
         if run is None or run.status in TERMINAL_RUN_STATUSES:
+            forget_journal(run_id)
             return  # vanished or already terminal — a stray/duplicate wake is a no-op
         account_id = run.account_id
     # Bind run/tenant onto structlog contextvars so every line this step emits is
@@ -500,7 +492,9 @@ async def _run_workflow_step_body(
         async with pool.acquire() as conn:
             cancelling = any(
                 s.call_key == wf_queries.CANCEL_SIGNAL_CALL_KEY
-                for s in await wf_queries.list_run_signals(conn, run_id)
+                for s in await wf_queries.list_run_signals(
+                    conn, run_id, call_keys=[wf_queries.CANCEL_SIGNAL_CALL_KEY]
+                )
             )
         if not cancelling:
             materialized = await _materialize_request(pool, run, run.request_ref)
@@ -516,8 +510,16 @@ async def _run_workflow_step_body(
         if run.status != "running":
             await wf_queries.set_run_status(conn, run_id, "running", account_id=account_id)
 
-        events = await wf_queries.list_run_events(conn, run_id)
-        signals = {s.call_key: s for s in await wf_queries.list_run_signals(conn, run_id)}
+        journal = await load_journal(conn, run_id)
+        # This step's own copies: it adds what it harvests below.
+        memo = dict(journal.memo)
+        inflight = dict(journal.inflight)
+        signals = {
+            s.call_key: s
+            for s in await wf_queries.list_run_signals(
+                conn, run_id, call_keys=[wf_queries.CANCEL_SIGNAL_CALL_KEY, *inflight]
+            )
+        }
 
         # User-requested cancel (signal-driven): the cancel API records a ``cancel``
         # side-marker + wakes the run, and we finalize it here — under the
@@ -545,26 +547,11 @@ async def _run_workflow_step_body(
             )
             return
 
-        memo: dict[str, Any] = {
-            e.call_key: _memo_outcome(db_queries.outcome_from_jsonb(e.payload))
-            for e in events
-            if e.type == "call_result" and e.call_key is not None
-        }
-        # call_key -> the call_started event, so the harvest can read a gate's signal
-        # or an agent child's response, and measure an agent call's age against its
-        # wall-clock deadline (off the event's created_at).
-        inflight: dict[str, WfRunEvent] = {
-            e.call_key: e
-            for e in events
-            if e.type == "call_started" and e.call_key is not None and e.call_key not in memo
-        }
-
         # The script's input is what ``run_started`` recorded, never the row: a run
         # created with a request ref and no input (#2474) has none on its row, and its
         # request is rebuilt once, here, rather than on every wake.
-        if events:
-            assert events[0].type == "run_started", events[0].type
-            script_input = events[0].payload["input"]
+        if journal.seq:
+            script_input = journal.script_input
         else:
             if materialized is not None:
                 if isinstance(materialized, str):
@@ -576,20 +563,19 @@ async def _run_workflow_step_body(
                         error_kind="request_unavailable",
                     )
                     return
-                script_input = materialized
+                run_input: Any = materialized
             else:
-                script_input = run.input
+                run_input = run.input
             started = await wf_queries.append_run_event(
                 conn,
                 account_id=account_id,
                 run_id=run_id,
                 type="run_started",
-                payload={"input": script_input},
+                payload={"input": run_input},
             )
             # Start from the stored copy, so this wake sees the same input (key order
             # included, after the jsonb round trip) as every later wake.
-            if started is not None:
-                script_input = started.payload["input"]
+            script_input = json.dumps(run_input if started is None else started.payload["input"])
 
         # Pre-replay harvest: resolve any inflight capability that is now done — a
         # gate with a delivered resume signal, or an agent child with a response (or a
@@ -704,12 +690,14 @@ async def _run_workflow_step_body(
                                     call_key=call_key,
                                     resolved_timeout_seconds=resolved,
                                 )
+                                # The one edit a journal row ever gets.
+                                cap_payload["resolved_timeout_seconds"] = resolved
                             run_sandbox.launch_sandbox_task(
                                 pool,
                                 run,
                                 call_key=call_key,
                                 tool_name=cap_payload["tool_name"],
-                                tool_input=cap_payload.get("input"),
+                                tool_input=copy.deepcopy(cap_payload.get("input")),
                                 resolved_timeout_seconds=resolved,
                             )
                         else:
@@ -718,7 +706,7 @@ async def _run_workflow_step_body(
                                 run,
                                 call_key=call_key,
                                 tool_name=cap_payload["tool_name"],
-                                tool_input=cap_payload.get("input"),
+                                tool_input=copy.deepcopy(cap_payload.get("input")),
                             )
                         continue
                 if sig is None:
@@ -737,7 +725,7 @@ async def _run_workflow_step_body(
                             pool,
                             run,
                             call_key=call_key,
-                            spec=cap_payload.get("spec") or {},
+                            spec=copy.deepcopy(cap_payload.get("spec") or {}),
                         )
                         continue
                 if sig is None:
@@ -758,7 +746,7 @@ async def _run_workflow_step_body(
             )
             # memo carries the host's tagged outcome (R3): an `{ok}` value to
             # fast-forward into the await, or an `{error}` to throw as AgentError.
-            memo[call_key] = _memo_outcome(db_queries.outcome_from_jsonb(result_payload))
+            memo[call_key] = memo_outcome(db_queries.outcome_from_jsonb(result_payload))
             del inflight[call_key]
             harvested = True
 
@@ -777,7 +765,9 @@ async def _run_workflow_step_body(
             return
 
     # Drive one wake in the credential-free subprocess (no DB conn held).
-    outcome = await run_script_host(source=run.script, input=script_input, memo=memo)
+    outcome = await drive_script_host(
+        encode_init(source=run.script, input_json=script_input, memo_json=memo)
+    )
 
     # Post-replay step disposition (#1548). A same-wake call_result journaled this wake
     # (budget read or catchable agent error) owes one more drive so the replay throws the
@@ -849,15 +839,8 @@ async def _run_workflow_step_body(
         # without a `call_result`) or resolved (`memo`: has a `call_result` — either
         # a completed call, or a spawn REJECTION journaled directly as a catchable
         # error result with no `call_started` at all). Both sets together are exactly
-        # the not-pending keys — no separate scan of `events` needed.
-        started_keys = set(inflight) | set(memo)
-        deferred_pending = {
-            e.call_key
-            for e in events
-            if e.type == "frontier_deferred"
-            and e.call_key is not None
-            and e.call_key not in started_keys
-        }
+        # the not-pending keys.
+        deferred_pending = journal.deferred - inflight.keys() - memo.keys()
         diverged = sorted(
             {k for k in inflight if k not in emitted_keys}
             | {k for k in deferred_pending if k not in emitted_keys}
@@ -890,12 +873,9 @@ async def _run_workflow_step_body(
         # thus naturally never errors — H1 gates NEW real spawns only, so lowering the cap
         # mid-flight can't retroactively kill a run whose children are already all inflight.
         # (parallel()'s width is bounded separately in the host.)
-        prior_agent_calls = sum(
-            1 for e in events if e.type == "call_started" and e.payload.get("capability") == "agent"
-        )
         max_agent_calls = get_settings().workflow_max_agent_calls
         # The running tally of real agent children: prior journaled spawns + this step's.
-        agent_spawns = prior_agent_calls
+        agent_spawns = journal.agent_calls
 
         # Per-run wave admission (#784): bound the number of concurrently in-flight
         # agent() children. Count this run's currently in-flight agents (harvested
@@ -965,7 +945,7 @@ async def _run_workflow_step_body(
                 # (the call_key is derivable); the pre-replay harvest only sees
                 # gates already inflight, so a self-wake harvests this freshly
                 # opened gate promptly instead of waiting for the periodic sweep.
-                if cap.call_key in signals:
+                if await wf_queries.read_run_signal(conn, run_id, cap.call_key) is not None:
                     disposition = _escalate(disposition, "harvest_now")
             elif cap.capability_id == "agent":
                 if over_budget:
@@ -1904,6 +1884,7 @@ async def _commit_terminal_and_dispatch(
         )
         else None
     )
+    forget_journal(run.id)
     async with conn.transaction():
         inserted = await wf_queries.append_run_event(
             conn, account_id=run.account_id, run_id=run.id, type="run_completed", payload=payload

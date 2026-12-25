@@ -43,6 +43,7 @@ from aios.services.sessions import AskNewSession, TellNewSession
 from aios.workflows import run_tools, service
 from aios.workflows.child_id import child_session_id
 from aios.workflows.step import run_workflow_step
+from tests.helpers.runs import run_signals
 
 pytestmark = pytest.mark.integration
 
@@ -245,8 +246,8 @@ async def test_fk_only_children_get_no_cancel_signal(
 
     async with pool.acquire() as conn:
         # no cancel signal on the FK-only run child; it is untouched (still pending)
-        signals = await wf_queries.list_run_signals(conn, fk_run_id)
-        assert not any(s.kind == "cancel" for s in signals)
+        signals = await run_signals(conn, fk_run_id)
+        assert not any(s["kind"] == "cancel" for s in signals)
         assert (
             await conn.fetchval("SELECT status FROM wf_runs WHERE id = $1", fk_run_id) == "pending"
         )

@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
@@ -37,18 +38,26 @@ from aios.models.agents import HttpRouteSpec, HttpServerSpec, ToolSpec
 from aios.models.attenuation import Surface
 from aios.models.sessions import Err, Ok, Session
 from aios.models.vaults import VaultCredentialCreate
-from aios.models.workflows import OperatorAuthority, SessionAuthority, WfRunStatus
+from aios.models.workflows import (
+    OperatorAuthority,
+    SessionAuthority,
+    WfRunEvent,
+    WfRunSignal,
+    WfRunStatus,
+)
 from aios.services import agents as agents_service
 from aios.services import sessions as sessions_service
 from aios.services import tasks as tasks_service
 from aios.services import vaults as vaults_service
 from aios.services import workflows as wf_service
 from aios.services.sessions import AskNewSession, TellNewSession
-from aios.workflows import run_tools, service
+from aios.workflows import journal, run_tools, service
 from aios.workflows.child_id import child_session_id
 from aios.workflows.determinism import HOST_SEMANTICS_EPOCH, CallKeyer
-from aios.workflows.host_launcher import HostOutcome
+from aios.workflows.host_launcher import HostOutcome, drive_script_host
+from aios.workflows.journal import forget_journal
 from aios.workflows.step import run_workflow_step
+from tests.helpers.runs import age_open_calls, run_signals
 
 pytestmark = pytest.mark.integration
 
@@ -728,8 +737,8 @@ async def test_cancel_is_noop_on_an_already_terminal_run(wf_runtime: asyncpg.Poo
     run = await wf_service.cancel_run(pool, run_id=run_id, account_id="acc_wf")
     assert run.status == "completed"  # returned unchanged
     async with pool.acquire() as conn:
-        signals = await wf_queries.list_run_signals(conn, run_id)
-    assert all(s.kind != "cancel" for s in signals)  # no cancel marker written
+        signals = await run_signals(conn, run_id)
+    assert all(s["kind"] != "cancel" for s in signals)  # no cancel marker written
     await run_workflow_step(run_id)
     assert await _events(pool, run_id) == before  # journal unchanged
 
@@ -1564,12 +1573,12 @@ async def test_return_writes_response_and_wakes_caller_without_archiving(
         response = await db_queries.read_request_response(
             conn, cid, account_id="acc_wf", request_id="sha:d2#0"
         )
-        signals = await wf_queries.list_run_signals(conn, run_id)
+        signals = await run_signals(conn, run_id)
     assert response is not None
     assert isinstance(response, Ok) and response.result == {"answer": 42}
     # The child_done side-marker committed with the response (#780): a lost caller
     # wake stays SQL-visible to the needs-step sweep.
-    assert [(s.call_key, s.kind) for s in signals] == [("sha:d2#0", "child_done")]
+    assert [(s["call_key"], s["kind"]) for s in signals] == [("sha:d2#0", "child_done")]
     child = await sessions_service.get_session_basic(pool, cid, account_id="acc_wf")
     # NOT archived by the handler — archive-on-quiescence reclaims at the next idle step.
     assert child.archived_at is None
@@ -2200,13 +2209,13 @@ async def test_open_request_is_auto_errored_after_nudge_budget(
         )
         open_ids = await db_queries.get_open_request_ids(conn, cid, account_id="acc_wf")
         status = await db_queries.derive_session_status(conn, cid, account_id="acc_wf")
-        signals = await wf_queries.list_run_signals(conn, run_id)
+        signals = await run_signals(conn, run_id)
     assert isinstance(resp, Err) and resp.error == {"kind": "no_return"}
     assert open_ids == []  # answered (by the backstop) → no longer open
     assert status == "idle"  # nothing owed → free to rest
     # The backstop is the SECOND response writer — it too leaves the child_done
     # marker, so a lost post-commit caller wake stays sweep-visible (#780).
-    assert [(s.call_key, s.kind) for s in signals] == [("sha:nr#0", "child_done")]
+    assert [(s["call_key"], s["kind"]) for s in signals] == [("sha:nr#0", "child_done")]
 
 
 async def test_activity_turn_resets_consecutive_nudge_count(
@@ -3464,11 +3473,7 @@ async def test_agent_call_times_out_when_child_never_responds(
 
     # Age the call_started past the (default 1h) deadline — deterministic, no sleep.
     async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE wf_run_events SET created_at = created_at - interval '2 hours' "
-            "WHERE run_id = $1 AND type = 'call_started'",
-            run_id,
-        )
+        await age_open_calls(conn, run_id, by="2 hours")
 
     await run_workflow_step(run_id)  # harvest: past deadline → timeout response → resolve
 
@@ -3753,11 +3758,7 @@ async def test_past_deadline_child_that_already_responded_keeps_its_real_respons
     with mock.patch("aios.tools.workflow_completion.defer_run_wake", new=AsyncMock()):
         await workflow_completion.return_handler(child_id, {"request_id": rid, "value": "real"})
     async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE wf_run_events SET created_at = created_at - interval '2 hours' "
-            "WHERE run_id = $1 AND type = 'call_started'",
-            run_id,
-        )
+        await age_open_calls(conn, run_id, by="2 hours")
 
     await run_workflow_step(run_id)  # derive_response already non-None → no timeout written
     async with pool.acquire() as conn:
@@ -3792,11 +3793,7 @@ async def test_past_deadline_gone_child_resolves_as_child_gone_not_timeout(
     # Archive the child (it never answered) AND age the call past the deadline.
     async with pool.acquire() as conn:
         await db_queries.archive_session(conn, child_id, account_id="acc_wf")
-        await conn.execute(
-            "UPDATE wf_run_events SET created_at = created_at - interval '2 hours' "
-            "WHERE run_id = $1 AND type = 'call_started'",
-            run_id,
-        )
+        await age_open_calls(conn, run_id, by="2 hours")
 
     await run_workflow_step(run_id)  # gone wins over the deadline — no timeout, no crash
     async with pool.acquire() as conn:
@@ -3823,11 +3820,7 @@ async def test_child_archived_in_timeout_write_window_resolves_as_child_gone(
     run_id = await _make_run(pool, script)
     await run_workflow_step(run_id)  # spawn the child
     async with pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE wf_run_events SET created_at = created_at - interval '2 hours' "
-            "WHERE run_id = $1 AND type = 'call_started'",
-            run_id,
-        )
+        await age_open_calls(conn, run_id, by="2 hours")
 
     # Inject the race: the first derive observes the child live (returns None) but
     # archives it in the same breath, so the subsequent timeout write hits a gone row.
@@ -3990,11 +3983,11 @@ async def test_epoch_mismatch_fails_child_open_requests(
         response = await db_queries.read_request_response(
             conn, child_id, account_id="acc_wf", request_id=request_id
         )
-        signals = await wf_queries.list_run_signals(conn, run_id)
+        signals = await run_signals(conn, run_id)
     assert response is not None
     assert isinstance(response, Err)
     assert response.error == {"kind": "engine_semantics_changed"}
-    assert any(s.call_key == request_id and s.kind == "child_done" for s in signals)
+    assert any(s["call_key"] == request_id and s["kind"] == "child_done" for s in signals)
 
 
 async def test_nondeterministic_replay_fails_child_open_requests(
@@ -4078,7 +4071,7 @@ async def test_host_crash_on_suspended_gate_is_not_divergence(
     timeout = HostOutcome(
         kind="raised", error_kind="script_host_timeout", error_repr="deadline", emitted=[]
     )
-    with mock.patch("aios.workflows.step.run_script_host", new=AsyncMock(return_value=timeout)):
+    with mock.patch("aios.workflows.step.drive_script_host", new=AsyncMock(return_value=timeout)):
         await run_workflow_step(run_id)  # wake 2: host killed before re-emitting the open gate
 
     async with pool.acquire() as conn:
@@ -4099,7 +4092,9 @@ async def test_spawn_failure_is_transient_not_terminal(wf_runtime: asyncpg.Pool[
         kind="raised", error_kind="script_host_spawn_failed", error_repr="EAGAIN", emitted=[]
     )
     with (
-        mock.patch("aios.workflows.step.run_script_host", new=AsyncMock(return_value=spawn_failed)),
+        mock.patch(
+            "aios.workflows.step.drive_script_host", new=AsyncMock(return_value=spawn_failed)
+        ),
         pytest.raises(RuntimeError),
     ):
         await run_workflow_step(run_id)
@@ -4132,7 +4127,7 @@ async def test_post_harvest_crash_leaves_lease_for_the_sweep(
 
     with (
         mock.patch(
-            "aios.workflows.step.run_script_host",
+            "aios.workflows.step.drive_script_host",
             new=AsyncMock(side_effect=RuntimeError("worker died mid-step")),
         ),
         pytest.raises(RuntimeError),
@@ -4184,8 +4179,8 @@ async def test_child_done_signal_is_atomic_with_the_response(
         res = await workflow_completion.return_handler(cid, {"request_id": "sha:at#0", "value": 1})
     assert res == {"status": "returned"}
     async with pool.acquire() as conn:
-        signals = await wf_queries.list_run_signals(conn, run_id)
-    assert [(s.call_key, s.kind) for s in signals] == [("sha:at#0", "child_done")]
+        signals = await run_signals(conn, run_id)
+    assert [(s["call_key"], s["kind"]) for s in signals] == [("sha:at#0", "child_done")]
 
 
 async def test_lease_flips_before_the_harvest(wf_runtime: asyncpg.Pool[Any]) -> None:
@@ -4230,7 +4225,7 @@ async def test_quiet_wake_of_a_parked_run_skips_the_replay(
     run_id = await _make_run(pool, _GATE_SCRIPT)
     await run_workflow_step(run_id)  # parks on the gate
     with mock.patch(
-        "aios.workflows.step.run_script_host",
+        "aios.workflows.step.drive_script_host",
         new=AsyncMock(side_effect=AssertionError("quiet wake must not drive the host")),
     ) as host:
         await run_workflow_step(run_id)  # a sweep-style wake with nothing to do
@@ -6814,3 +6809,167 @@ async def test_sweep_budget_rollup_failure_is_isolated_per_account(
     assert rollups == ["acc_a", "acc_b"]
     assert run_b in ids
     assert run_a not in ids
+
+
+# ─── what a wake reads ────────────────────────────────────────────────────────
+
+_THREE_GATES = (
+    "async def main(input):\n"
+    "    log(input['title'])\n"
+    "    return [await gate({'i': i}) for i in range(3)]\n"
+)
+_ANSWERS = [{"é": [1, None]}, 'a "quoted"\nline', False]
+
+
+async def _drive_gates(
+    pool: asyncpg.Pool[Any], run_id: str, *, before_wake: Callable[[], None] = lambda: None
+) -> list[bytes]:
+    """Answer a run's gates in turn until it ends. Returns what each wake sent the script."""
+    sent: list[bytes] = []
+
+    async def recording(init_bytes: bytes) -> HostOutcome:
+        sent.append(init_bytes)
+        return await drive_script_host(init_bytes)
+
+    with mock.patch("aios.workflows.step.drive_script_host", new=recording):
+        for answer in [*_ANSWERS, None]:
+            before_wake()
+            await run_workflow_step(run_id)
+            if answer is not None:
+                await _answer_open_gate(pool, run_id, answer)
+    async with pool.acquire() as conn:
+        run = await wf_queries.get_run_for_step(conn, run_id)
+    assert run is not None and (run.status, run.output) == ("completed", _ANSWERS)
+    return sent
+
+
+async def _answer_open_gate(pool: asyncpg.Pool[Any], run_id: str, answer: Any) -> None:
+    async with pool.acquire() as conn:
+        gate = await conn.fetchval(
+            "SELECT call_key FROM wf_run_events WHERE run_id = $1 AND type = 'call_started' "
+            "ORDER BY seq DESC LIMIT 1",
+            run_id,
+        )
+    await service.resume_gate(pool, run_id=run_id, call_key=gate, result=answer)
+
+
+async def test_a_run_reads_each_event_and_signal_once(wf_runtime: asyncpg.Pool[Any]) -> None:
+    run_id = await _make_run(wf_runtime, _THREE_GATES, input={"title": "t"})
+    events: list[int] = []
+    signals: list[str] = []
+    real_events, real_signals = wf_queries.list_run_events, wf_queries.list_run_signals
+
+    async def list_events(*args: Any, **kwargs: Any) -> list[WfRunEvent]:
+        rows = await real_events(*args, **kwargs)
+        events.extend(e.seq for e in rows)
+        return rows
+
+    async def list_signals(*args: Any, **kwargs: Any) -> list[WfRunSignal]:
+        rows = await real_signals(*args, **kwargs)
+        signals.extend(s.call_key for s in rows)
+        return rows
+
+    with (
+        mock.patch.object(wf_queries, "list_run_events", new=list_events),
+        mock.patch.object(wf_queries, "list_run_signals", new=list_signals),
+    ):
+        await _drive_gates(wf_runtime, run_id)
+    # started, one log line and three gates; the last wake writes what no wake is left to read.
+    assert events == list(range(1, 8))
+    assert len(signals) == len(set(signals)) == 3
+
+
+async def test_a_wake_sends_the_script_the_same_with_and_without_a_held_copy(
+    wf_runtime: asyncpg.Pool[Any],
+) -> None:
+    held = await _make_run(wf_runtime, _THREE_GATES, input={"title": "é", "b": 1, "a": 2})
+    lost = await _make_run(wf_runtime, _THREE_GATES, input={"title": "é", "b": 1, "a": 2}, name="x")
+    sent = await _drive_gates(wf_runtime, held)
+    assert len(sent) == 4
+    assert sent == await _drive_gates(wf_runtime, lost, before_wake=lambda: forget_journal(lost))
+
+
+async def test_a_held_copy_catches_up_with_what_another_worker_appended(
+    wf_runtime: asyncpg.Pool[Any],
+) -> None:
+    run_id = await _make_run(wf_runtime, _THREE_GATES, input={"title": "t"})
+    await run_workflow_step(run_id)
+    ours = journal._held.pop(run_id)
+    await _answer_open_gate(wf_runtime, run_id, _ANSWERS[0])
+    await run_workflow_step(run_id)  # the other worker reads the journal from the start
+    theirs = journal._held.pop(run_id)
+    assert ours.seq < theirs.seq
+    journal._held[run_id] = ours
+    for answer in _ANSWERS[1:]:
+        await _answer_open_gate(wf_runtime, run_id, answer)
+        await run_workflow_step(run_id)
+    async with wf_runtime.acquire() as conn:
+        run = await wf_queries.get_run_for_step(conn, run_id)
+    assert run is not None and (run.status, run.output) == ("completed", _ANSWERS)
+    assert run_id not in journal._held  # nothing will wake it again
+
+
+async def test_a_finished_call_no_longer_counts_what_it_was_sent(
+    wf_runtime: asyncpg.Pool[Any],
+) -> None:
+    run_id = await _make_run(
+        wf_runtime,
+        "async def main(input):\n"
+        "    for i in range(3):\n"
+        "        await gate({'i': i, 'question': 'q' * 50_000})\n"
+        "    await gate('last')\n",
+    )
+    for _ in range(3):
+        await run_workflow_step(run_id)
+        await _answer_open_gate(wf_runtime, run_id, "yes")
+    await run_workflow_step(run_id)
+    assert journal._held[run_id].chars > 50_000  # the third is only now answered
+    await run_workflow_step(run_id)
+    assert journal._held[run_id].chars < 10_000
+
+
+@pytest.mark.parametrize(
+    ("call", "launcher", "sent"),
+    [
+        ("tool('http_request', {'a': {'b': 1}})", "run_tools.launch_tool_task", "tool_input"),
+        (
+            "call_llm({'model': 'm', 'messages': [], 'params': {'seed': 1}})",
+            "run_llm.launch_call_llm_task",
+            "spec",
+        ),
+    ],
+)
+async def test_a_task_cannot_edit_the_held_copy(
+    wf_runtime: asyncpg.Pool[Any], call: str, launcher: str, sent: str
+) -> None:
+    """A call whose task died is launched again from the journal, each time as journaled."""
+    run_id = await _make_run(wf_runtime, f"async def main(input):\n    return await {call}\n")
+    launched: list[str] = []
+
+    def launch(*_args: Any, **kwargs: Any) -> None:
+        launched.append(json.dumps(kwargs[sent], sort_keys=True))
+        nested = next(v for v in kwargs[sent].values() if isinstance(v, dict))
+        nested["edited"] = kwargs[sent]["edited"] = True
+
+    with mock.patch(f"aios.workflows.step.{launcher}", new=launch):
+        for _ in range(3):
+            await run_workflow_step(run_id)
+    assert len(launched) == 3 and "edited" not in launched[2]
+    assert len(set(launched)) == 1
+
+
+async def test_the_longest_unread_copies_make_room(
+    wf_runtime: asyncpg.Pool[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(journal, "MAX_HELD_CHARS", 15_000)
+    big = {"title": "t" * 10_000}
+    first, second = [
+        await _make_run(wf_runtime, _THREE_GATES, input=big, name=name) for name in "ab"
+    ]
+    for run_id in (first, second):
+        await run_workflow_step(run_id)
+        await run_workflow_step(run_id)  # reads what the first wake wrote
+        assert list(journal._held)[-1] == run_id
+    assert first not in journal._held
+    await _drive_gates(wf_runtime, first)
+    await _drive_gates(wf_runtime, second)
