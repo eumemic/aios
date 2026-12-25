@@ -19,8 +19,6 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from typing import Any
-from unittest import mock
-from unittest.mock import AsyncMock
 
 import asyncpg
 import pytest
@@ -177,22 +175,14 @@ class TestDispatchConfirmedToolsInterruptGuard:
         dispatches normally."""
         pool, account_id, session_id = session_with_confirm_then_interrupt
 
-        # resolve_confirmed_call_as_cancelled's tail sweep
-        # (tool_dispatch._trigger_sweep) is production behaviour for an
-        # in-flight task's finally block, not for this synchronous
-        # dispatch-resolution call — the normal caller (the harness step)
-        # marks a returned call in-flight (and then launches it) before any
-        # other sweep can observe it as "confirmed, unresolved, not
-        # in-flight" and misclassify it as lost (sweep.py case (c)). Stub the
-        # tail sweep out here so this test asserts the dispatch guard's own
-        # partitioning in isolation, without racing that unrelated sweep path.
-        with mock.patch("aios.harness.tool_dispatch._trigger_sweep", new=AsyncMock()):
-            pending = await _dispatch_confirmed_tools(
-                pool,
-                session_id,
-                account_id=account_id,
-                inflight_tool_registry=InflightToolRegistry(),
-            )
+        # Cancelling tc_stale ends in a real sweep, which sees tc_fresh approved,
+        # unanswered and not running. It must leave it for the launch below.
+        pending = await _dispatch_confirmed_tools(
+            pool,
+            session_id,
+            account_id=account_id,
+            inflight_tool_registry=InflightToolRegistry(),
+        )
 
         assert [tc["id"] for tc in pending] == ["tc_fresh"], (
             "expected only the post-interrupt fresh confirmation to be "

@@ -2619,12 +2619,13 @@ async def _dispatch_confirmed_tools(
     re-wake semantics and the #746 "fresh confirm of an old proposal is
     fresh intent" rule.
     """
+    # Read before the log: a task leaves the registry only once its result is
+    # committed, so a call that finishes in between is in one of the two. The
+    # other way round it can be in neither, and an approved call would run twice.
+    in_flight = inflight_tool_registry.in_flight_tool_call_ids(session_id)
     dispatchable = await sessions_service.list_confirmed_unresolved_tool_calls(
         pool, session_id, account_id=account_id
     )
-    if not dispatchable:
-        return []
-    in_flight = inflight_tool_registry.in_flight_tool_call_ids(session_id)
     live = [tc for tc in dispatchable if tc.get("id") not in in_flight]
     if not live:
         return []

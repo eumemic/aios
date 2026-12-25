@@ -482,6 +482,7 @@ _DB_HELPER_SYMBOLS = frozenset(
         "_rekey_column",
         "_resolve_agent_call",
         "_session_owned",
+        "_still_to_launch",
         "_walk",
         "accounts_service.resolve_effective_timezone_on",
         "agents_service.load_for_session",

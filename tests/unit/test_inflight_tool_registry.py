@@ -129,6 +129,20 @@ class TestStepTracking:
         task.cancel()  # cleanup
         await asyncio.sleep(0)
 
+    async def test_live_step_start_seqs(self) -> None:
+        """Running steps only: a finished one no longer vouches for its calls."""
+        reg = InflightToolRegistry()
+        running = asyncio.create_task(asyncio.sleep(60))
+        done = asyncio.create_task(asyncio.sleep(0))
+        await done
+        reg.register_step("sess_1", running, start_seq=7)
+        reg.register_step("sess_2", done, start_seq=8)
+        reg.register_step("sess_3", running)
+        assert reg.live_step_start_seqs() == {"sess_1": 7, "sess_3": None}
+        reg.unregister_step("sess_1")
+        assert reg.live_step_start_seqs() == {"sess_3": None}
+        running.cancel()
+
     async def test_register_step_replaces_prior(self) -> None:
         reg = InflightToolRegistry()
         old = asyncio.create_task(_sleeper())
