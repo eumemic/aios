@@ -20,7 +20,8 @@ Postgres at ``alembic upgrade head`` with seeded event data:
 * **EXPLAIN / index-plan** — the view predicates are served by the intended
   partial indexes (``events_assistant_tool_calls_idx`` /
   ``events_tool_result_idx`` / ``events_session_span_seq_idx`` /
-  ``events_session_lifecycle_seq_idx``). Determinism: inside a rolled-back
+  ``events_session_lifecycle_seq_idx`` / 0199's
+  ``events_session_seq_sender_idx``). Determinism: inside a rolled-back
   transaction every OTHER index on ``events`` is dropped and seqscans are
   disabled, so the plan can only use the asserted index if — and only if —
   its partial predicate actually matches the view's WHERE clause.
@@ -1057,6 +1058,17 @@ def test_explain_view_predicates_use_intended_partial_indexes(db_url: str) -> No
         (
             "SELECT * FROM lifecycle_search ORDER BY seq DESC LIMIT 10",
             "events_session_lifecycle_seq_idx",
+        ),
+        # events_search by person: the 0199 partial index. Both ways of asking
+        # must imply its ``sender_name IS NOT NULL``, with or without a role.
+        (
+            "SELECT * FROM events_search WHERE sender_name = 'Matt' ORDER BY seq DESC LIMIT 5",
+            "events_session_seq_sender_idx",
+        ),
+        (
+            "SELECT * FROM events_search WHERE role = 'user' AND sender_name IS NOT NULL"
+            " ORDER BY seq DESC LIMIT 5",
+            "events_session_seq_sender_idx",
         ),
     ]
     for sql, index in cases:

@@ -193,7 +193,7 @@ async def create_goal_handler(
     # The goal is a reflexive call, so its edge carries the launching ``tool_call_id``
     # exactly as ``invoke_session._caller`` stamps a ``call_*`` edge: that is the key
     # ``list_calls`` (origin=self) and ``cancel_call`` locate it by
-    # (``list_caller_tasks`` / ``find_parked_servicer``). Omitted, not ``null``, when no
+    # (``list_open_caller_tasks`` / ``find_parked_servicer``). Omitted, not ``null``, when no
     # tool context is set (a non-dispatch caller), keeping the edge clean.
     caller: dict[str, Any] = {"kind": "session", "id": session_id}
     tool_call_id = current_tool_call_id()

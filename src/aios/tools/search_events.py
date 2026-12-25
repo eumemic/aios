@@ -7,7 +7,7 @@ using ``SET LOCAL app.session_id``, so the agent can only see its own events.
 Safety:
 - Only SELECT queries are accepted (validated before execution).
 - Queries run inside a READ ONLY transaction.
-- A 10-second statement_timeout prevents runaway queries.
+- A statement_timeout (``QUERY_TIMEOUT_MS``) prevents runaway queries.
 - Results are capped at 200 rows.
 
 Return shape: :class:`~aios.tools.registry.ToolResult` whose ``content`` is the
@@ -35,7 +35,9 @@ from aios.tools.registry import ToolResult, registry
 log = get_logger(__name__)
 
 MAX_ROWS = 200
-QUERY_TIMEOUT_MS = 10_000
+# Long enough for a text search over the longest history in production (240,000
+# messages: about 12 s of processor time plus 10 s of reading from a cold disk).
+QUERY_TIMEOUT_MS = 30_000
 UNKNOWN_COLUMN_HINT = (
     "Query search_views_help for the available columns: "
     "SELECT relation_name, column_name, data_type, semantics FROM search_views_help"
@@ -222,7 +224,7 @@ SEARCH_EVENTS_DESCRIPTION = (
     "(one row/message), tool_calls_search (one row/emitted call with result), "
     "spans_search (one row/cost-redacted span), lifecycle_search (one row/allowlisted "
     "lifecycle event), and search_views_help (schema and executable examples). All are "
-    "session-scoped; results are capped at 200 rows with a 10s timeout. Catalog "
+    f"session-scoped; results are capped at 200 rows with a {QUERY_TIMEOUT_MS // 1000}s timeout. Catalog "
     "introspection is blocked — search_views_help is your information_schema. "
     "Use cursor (seq,call_ordinal) for calls; join spans directly (not through a CTE) "
     "in a seq window; channels may drift, so use channel LIKE '%/<chat_id>'; only cast "
@@ -288,7 +290,7 @@ SEARCH_EVENTS_DESCRIPTION = (
     "available. Rendered channel headers also are not stored in these views.\n\n"
     "Role semantics: role='tool' rows are tool RESULTS. Tool CALLS\n"
     "live on assistant rows and are discoverable via tool_name.\n\n"
-    "Dialect: PostgreSQL 16. ILIKE, CTEs, window functions, JSON operators\n"
+    "Dialect: PostgreSQL. ILIKE, CTEs, window functions, JSON operators\n"
     "(->, ->>, @>) all work. Results capped at 200 rows. SELECT only.\n\n"
     "Examples:\n\n"
     "Messages on a specific channel, most recent first:\n"
@@ -321,11 +323,15 @@ SEARCH_EVENTS_DESCRIPTION = (
     "  WHERE is_error\n"
     "  GROUP BY tool_name\n"
     "  ORDER BY errors DESC\n\n"
-    "Keyword search on body text (slow on large sessions — prefer the\n"
-    "promoted columns above when they apply):\n"
+    "Keyword search on body text. This reads the text of every message the\n"
+    "other conditions leave, so on a long session add role, sender_name or a\n"
+    "created_at range. Look for several words with ONE regular expression, not\n"
+    "one ILIKE per word (every ILIKE reads all the text again):\n"
     "  SELECT seq, role, created_at, substr(content_text, 1, 200) AS preview\n"
     "  FROM events_search\n"
-    "  WHERE content_text ILIKE '%docker%'\n"
+    "  WHERE role IN ('user', 'assistant')\n"
+    "    AND created_at > now() - interval '30 days'\n"
+    "    AND content_text ~* 'docker|podman'\n"
     "  ORDER BY seq DESC LIMIT 20\n\n"
     "Tips:\n"
     "- ORDER BY seq (or seq DESC) for chronological output — seq is the\n"
@@ -388,7 +394,11 @@ async def search_events_handler(session_id: str, arguments: dict[str, Any]) -> T
     except asyncpg.exceptions.QueryCanceledError as exc:
         # Expected refusals (#1680): raise ToolBail so the single writer stamps
         # ``is_error`` — never let the raw asyncpg error escape and evict the sandbox.
-        raise ToolBail(f"Query timed out after {QUERY_TIMEOUT_MS}ms") from exc
+        raise ToolBail(
+            f"Query timed out after {QUERY_TIMEOUT_MS // 1000}s. A text search reads every message "
+            "the other conditions leave: add role, sender_name or a created_at range, and look for "
+            "several words with one regular expression (content_text ~* 'a|b') instead of one ILIKE each."
+        ) from exc
     except asyncpg.exceptions.UndefinedColumnError as exc:
         # #1943: a guessed column name is a dead end unless the error names the
         # self-service recovery. No alias for guessed names — point at the help

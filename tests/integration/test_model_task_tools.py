@@ -209,6 +209,95 @@ async def test_list_open_tasks_only_open_and_own(
     assert (by_tcid["tc_run"].kind, by_tcid["tc_run"].target) == ("run", run_id)
 
 
+async def test_list_open_tasks_agrees_with_the_resolvers(
+    env: tuple[asyncpg.Pool[Any], str],
+) -> None:
+    """The roster decides "open" in SQL; it must call the same edges pending as the resolvers
+    every awaiter uses, across each way a call can end."""
+    pool, account_id = env
+    caller = await _seed_session(pool, "agree-caller")
+
+    async def ask(name: str, servicer_id: str) -> None:
+        await _write_session_edge(
+            pool,
+            servicer_id=servicer_id,
+            caller_session_id=caller,
+            tool_call_id=f"tc_{name}",
+            request_id=f"req_{name}",
+        )
+
+    # One servicer, two questions: answering one leaves the other open.
+    twice = await _seed_session(pool, "agree-twice")
+    await ask("twice_open", twice)
+    await ask("twice_answered", twice)
+    await workflow_completion.respond_to_request(
+        pool, twice, request_id="req_twice_answered", outcome=Ok(result={"v": 1})
+    )
+    failed = await _seed_session(pool, "agree-failed")
+    await ask("failed", failed)
+    await workflow_completion.respond_to_request(
+        pool, failed, request_id="req_failed", outcome=Err(error={"kind": "boom"})
+    )
+    # Archived before answering: it never will.
+    gone = await _seed_session(pool, "agree-gone")
+    await ask("gone", gone)
+    # A goal the session set itself.
+    await ask("goal", caller)
+    # Launched without waiting: no handle, so nothing to list or cancel.
+    detached = await _seed_session(pool, "agree-detached")
+    async with pool.acquire() as conn, conn.transaction():
+        await queries.append_request_opened(
+            conn,
+            session_id=detached,
+            account_id=account_id,
+            request_id="req_detached",
+            caller={"kind": "session", "id": caller},
+            depth=1,
+            environment_id="env_x",
+            frozen_surface=_FROZEN,
+            vault_ids=[],
+            output_schema=None,
+            awaited=False,
+        )
+    servicers = {
+        "twice_open": twice,
+        "twice_answered": twice,
+        "failed": failed,
+        "gone": gone,
+        "goal": caller,
+    }
+
+    statuses = ("pending", "running", "suspended", "completed", "errored", "cancelled")
+    runs = {
+        status: await _seed_run(
+            pool, caller_session_id=caller, tool_call_id=f"tc_{status}", request_id=f"rq_{status}"
+        )
+        for status in statuses
+    }
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE sessions SET archived_at = now() WHERE id = $1", gone)
+        for status, run_id in runs.items():
+            await conn.execute("UPDATE wf_runs SET status = $2 WHERE id = $1", run_id, status)
+
+        pending = {
+            f"tc_{name}"
+            for name, servicer_id in servicers.items()
+            if await queries.derive_response(
+                conn, servicer_id, account_id=account_id, request_id=f"req_{name}"
+            )
+            is None
+        } | {
+            f"tc_{status}"
+            for status, run_id in runs.items()
+            if await wf_queries.derive_run_response(conn, run_id, account_id=account_id) is None
+        }
+
+    listed = await tasks_service.list_open_tasks(pool, session_id=caller, account_id=account_id)
+    assert {t.tool_call_id for t in listed} == pending
+    assert pending == {"tc_twice_open", "tc_goal", "tc_pending", "tc_running", "tc_suspended"}
+    assert [t.opened_at for t in listed] == sorted(t.opened_at for t in listed)
+
+
 async def test_list_calls_handler_shape(env: tuple[asyncpg.Pool[Any], str]) -> None:
     """The list_calls tool returns the open roster as a JSON ``{calls: [...]}`` envelope."""
     pool, _account_id = env

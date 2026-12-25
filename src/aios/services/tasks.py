@@ -247,41 +247,11 @@ async def list_open_tasks(
 ) -> list[OpenTask]:
     """A session's still-open outbound ``call_*`` tasks — backs the ``list_calls`` tool (#1428).
 
-    Reads the caller's whole edge roster (:func:`aios.db.queries.trace.list_caller_tasks`)
-    under one ``REPEATABLE READ`` readonly snapshot, then resolves each edge's liveness with the
-    same #1126 resolvers the trace/await paths use — ``derive_response`` for a session servicer,
-    ``derive_run_response`` for a run — and keeps only the **open** ones (``resp is None``, i.e.
-    still pending). One snapshot so the roster and the per-edge liveness can't tear (the
-    ``services.trace.get_trace`` pattern). Returns the open tasks keyed by ``tool_call_id``
-    (the handle ``cancel_call`` takes), oldest-first. A point-in-time snapshot, independent of the
-    in-context ``_PENDING`` placeholders ``build_messages`` synthesizes — both converge next step.
+    Keyed by ``tool_call_id`` (the handle ``cancel_call`` takes), oldest-first. A point-in-time
+    snapshot, independent of the in-context ``_PENDING`` placeholders ``build_messages``
+    synthesizes — both converge next step.
     """
-    async with (
-        pool.acquire() as conn,
-        conn.transaction(isolation="repeatable_read", readonly=True),
-    ):
-        edges = await trace_q.list_caller_tasks(
+    async with pool.acquire() as conn:
+        return await trace_q.list_open_caller_tasks(
             conn, caller_session_id=session_id, account_id=account_id
         )
-        open_tasks: list[OpenTask] = []
-        for edge in edges:
-            if edge.servicer_kind == "session":
-                # A session servicer always carries a request_id (the request edge it answers).
-                assert edge.request_id is not None
-                resp = await queries.derive_response(
-                    conn, edge.servicer_id, account_id=account_id, request_id=edge.request_id
-                )
-            else:
-                resp = await wf_queries.derive_run_response(
-                    conn, edge.servicer_id, account_id=account_id
-                )
-            if resp is None:  # alive and unanswered → an open task
-                open_tasks.append(
-                    OpenTask(
-                        tool_call_id=edge.tool_call_id,
-                        kind=edge.servicer_kind,
-                        target=edge.servicer_id,
-                        opened_at=edge.opened_at,
-                    )
-                )
-    return open_tasks
