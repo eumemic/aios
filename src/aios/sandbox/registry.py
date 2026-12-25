@@ -1749,24 +1749,29 @@ class SandboxRegistry:
 
         Closes the window where a commit succeeded but its pointer write
         crashed (and the container was already removed), leaving a tag with a
-        NULL pointer that resolution would otherwise miss. Idempotent — a
-        no-op when the pointer already matches. ``snapshot_bytes`` is set to
-        the full image size here (reporting-only; the next real commit writes
-        the accurate unique figure).
+        NULL pointer that resolution would otherwise miss. A no-op when the
+        pointer already matches: this runs at every provision, after the save
+        that recorded ``snapshot_bytes``, and must not replace that figure.
         """
         if not isinstance(self._store, LocalDaemonStore):
             return
         tag = snapshot_tag(get_settings().instance_id, session_id)
         try:
-            if not await self._store.exists(tag):
+            labels = await self._backend.image_labels(tag)
+            if labels is None:
                 return
-            size = await self._store.size(tag)
+            pointer = await self._read_snapshot_pointer(session_id)
+            if pointer is not None and pointer[0] == tag:
+                return
+            view = await self._store.size(tag)
+            image = ManagedImage(tag, (tag,), parent_id=None, size_bytes=view, labels=labels)
+            unique_bytes = await self._unique_bytes_for_image(image, {})
         except SandboxBackendError as err:
             log.warning(
                 "sandbox.pointer_reconcile_probe_failed", session_id=session_id, error=str(err)
             )
             return
-        await self._write_snapshot_pointer(session_id, tag, size)
+        await self._write_snapshot_pointer(session_id, tag, unique_bytes)
 
     async def _migrate_legacy_snapshot(self, session_id: str, legacy_ref: str) -> str:
         """Backfill a Docker-only pointer without ever making Docker disposable early."""
@@ -2900,6 +2905,13 @@ class SandboxRegistry:
                 ):
                     keep_fs = True
                 if keep_fs:
+                    # ``containers`` was listed before this lock was taken, and the
+                    # session's own provision may have saved and removed this one since.
+                    present = await self._backend.list_managed(
+                        instance_id=instance_id, session_id=sid
+                    )
+                    if ref.sandbox_id not in {other.sandbox_id for other in present}:
+                        continue
                     removable = await self._snapshot_and_record(
                         sid, ref.sandbox_id, disk_limit_bytes=settings.sandbox_snapshot_budget_bytes
                     )

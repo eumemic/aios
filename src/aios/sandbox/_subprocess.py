@@ -141,6 +141,7 @@ async def run_docker_pipeline(
     producer: asyncio.subprocess.Process | None = None
     consumer: asyncio.subprocess.Process | None = None
     started = asyncio.get_running_loop().time()
+    moved = 0  # out here so that a relay cut short can still say how far it got
 
     async def _kill_all(*, close_transports: bool = False) -> None:
         for proc in (producer, consumer):
@@ -178,7 +179,7 @@ async def run_docker_pipeline(
 
         async def _pump(
             producer_stdout: asyncio.StreamReader, consumer_stdin: asyncio.StreamWriter
-        ) -> int:
+        ) -> None:
             # Every await that can block on a peer — the producer withholding
             # bytes (read) OR the consumer refusing to accept them (write /
             # drain / final flush) — is bounded by the SAME stall+absolute
@@ -189,7 +190,7 @@ async def run_docker_pipeline(
             # ``docker import``) fills the OS pipe, the writer's buffer grows
             # past its high-water mark, and ``drain()`` blocks forever with
             # neither deadline able to fire.
-            moved = 0
+            nonlocal moved
             while True:
                 read_timeout = _stall_deadline()
                 try:
@@ -221,7 +222,7 @@ async def run_docker_pipeline(
                         pass
                     except TimeoutError as err:
                         raise TimeoutError("close stalled") from err
-                    return moved
+                    return
                 moved += len(chunk)
                 payload = chunk if stream_filter is None else stream_filter.feed(chunk)
                 if not payload:
@@ -239,7 +240,7 @@ async def run_docker_pipeline(
         cons_out_task = asyncio.create_task(consumer.stdout.read())  # type: ignore[union-attr]
         cons_err_task = asyncio.create_task(consumer.stderr.read())  # type: ignore[union-attr]
         try:
-            moved = await _pump(producer.stdout, consumer.stdin)
+            await _pump(producer.stdout, consumer.stdin)
             remaining = max_timeout_s - (asyncio.get_running_loop().time() - started)
             if remaining <= 0:
                 raise TimeoutError("absolute ceiling")
@@ -250,7 +251,7 @@ async def run_docker_pipeline(
         except TimeoutError as timeout_err:
             await _kill_all()
             raise SandboxBackendError(
-                f"docker pipeline timed out ({timeout_err}; {moved if 'moved' in locals() else 0} bytes moved): "
+                f"docker pipeline timed out ({timeout_err}; {moved} bytes moved): "
                 f"{' '.join(producer_argv)} | {' '.join(consumer_argv)}"
             ) from timeout_err
         if producer.returncode != 0:
