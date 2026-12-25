@@ -23,6 +23,9 @@ from aios.actors import Actor
 from aios.models._paths import ABSOLUTE_PATH_PATTERN, check_no_traversal_segments
 
 MAX_CONTENT_BYTES = 102400
+# How much the worker reads of a file that a command left in a store. Far more than is
+# kept, so that a refusal can still say how large the file is.
+MAX_READ_BYTES = 16 * 1024 * 1024
 MAX_STORES_PER_SESSION = 8
 MAX_INSTRUCTIONS_CHARS = 4096
 

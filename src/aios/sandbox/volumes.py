@@ -297,6 +297,22 @@ def ensure_browser_plane_dir(account_id: str) -> Path:
 # process — memory/CPU exhaustion. 64 MiB is far above any legitimate frame
 # (JPEG q70, <1 MiB) or screenshot yet caps the amplification. A fixed
 # constant, never operator-tunable to an unsafe value.
+def read_regular_file(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+    """The beginning of a file in a place agents write to, and the size of the file.
+
+    An agent can put anything there. Opening a named pipe waits until somebody writes
+    into it, so the file is opened without waiting and refused if it is not a regular
+    one, or a link. And a file can be larger than the worker's memory, so at most
+    ``max_bytes`` of it are read. Raises :class:`OSError` like any other read.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        return file.read(max_bytes), status.st_size
+
+
 _PLANE_READ_MAX_BYTES = 64 * 1024 * 1024
 
 

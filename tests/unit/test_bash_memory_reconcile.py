@@ -20,7 +20,9 @@ import pytest
 
 from aios.harness import runtime
 from aios.models.memory_stores import MemoryStoreResourceEcho
+from aios.sandbox.volumes import read_regular_file
 from aios.tools import bash_memory_telemetry as telemetry
+from aios.tools.bash_memory_reconcile import UNREADABLE, _read_candidate
 
 SESSION_ID = "sesn_01RECONCILETEST00000000001"
 STORE_A = "memstore_01STOREA000000000000000001"
@@ -146,7 +148,7 @@ class TestSnapshot:
         assert sig.ino == st.st_ino
 
     async def test_snapshot_does_not_read_bytes(self, tmp_path: Path) -> None:
-        """The stat-only snapshot must never call Path.read_bytes."""
+        """The stat-only snapshot must never read a file."""
         from aios.tools.bash_memory_reconcile import snapshot_memory_mounts
 
         host_dir = tmp_path / STORE_A
@@ -156,17 +158,17 @@ class TestSnapshot:
 
         runtime.set_session_memory_mounts(SESSION_ID, [_echo()])
 
-        real_read_bytes = Path.read_bytes
+        real_read = read_regular_file
 
-        def _spy_read_bytes(self: Path) -> bytes:
-            raise AssertionError(f"snapshot_memory_mounts must not read bytes of {self}")
+        def _spy_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+            raise AssertionError(f"snapshot_memory_mounts must not read bytes of {path}")
 
         with (
             patch("aios.tools.bash_memory_reconcile.memory_store_host_dir", return_value=host_dir),
-            patch.object(Path, "read_bytes", _spy_read_bytes),
+            patch("aios.tools.bash_memory_reconcile.read_regular_file", _spy_read),
         ):
             snapshot_memory_mounts(SESSION_ID)
-        assert real_read_bytes is not None  # sanity: original still bound elsewhere
+        assert real_read is not None  # sanity: original still bound elsewhere
 
     async def test_nested_path(self, tmp_path: Path) -> None:
         """File at a/b/c.md resolves to store path /a/b/c.md."""
@@ -442,21 +444,21 @@ class TestReconcile:
         from aios.tools.bash_memory_reconcile import reconcile_memory_mounts
 
         mocks = self._mocks()
-        real_read_bytes = Path.read_bytes
+        real_read = read_regular_file
 
-        def _spy_read_bytes(self: Path) -> bytes:
-            raise AssertionError(f"unchanged file must not be read: {self}")
+        def _spy_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+            raise AssertionError(f"unchanged file must not be read: {path}")
 
         with (
             patch("aios.tools.bash_memory_reconcile.memory_store_host_dir", return_value=host_dir),
-            patch.object(Path, "read_bytes", _spy_read_bytes),
+            patch("aios.tools.bash_memory_reconcile.read_regular_file", _spy_read),
             _patch_all(mocks),
         ):
             warnings = await reconcile_memory_mounts(
                 SESSION_ID, before=before, snapshot_ns=cold_snapshot_ns
             )
 
-        assert real_read_bytes is not None
+        assert real_read is not None
         assert warnings == []
         mocks["aios.tools.bash_memory_reconcile.memory_service.create_memory"].assert_not_awaited()
         mocks["aios.tools.bash_memory_reconcile.memory_service.update_memory"].assert_not_awaited()
@@ -534,17 +536,17 @@ class TestReconcile:
             before, _ = snapshot_memory_mounts(SESSION_ID)
         assert (STORE_A, "/notes.md") in before
 
-        # Make the file unreadable at after-time by patching Path.read_bytes to
+        # Make the file unreadable at after-time by patching the read to
         # raise OSError for this specific path (deterministic across platforms).
         # Also mutate its mtime/content so it becomes a candidate even though
         # read fails.
         os.utime(notes, ns=(time.time_ns(), time.time_ns()))
-        real_read_bytes = Path.read_bytes
+        real_read = read_regular_file
 
-        def _fake_read_bytes(self: Path) -> bytes:
-            if self == notes:
+        def _fake_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+            if path == notes:
                 raise OSError("permission denied")
-            return real_read_bytes(self)
+            return real_read(path, max_bytes=max_bytes)
 
         fake_memory = MagicMock()
         fake_memory.id = "mem_01FAKE0000000000000000003"
@@ -559,7 +561,7 @@ class TestReconcile:
 
         with (
             patch("aios.tools.bash_memory_reconcile.memory_store_host_dir", return_value=host_dir),
-            patch.object(Path, "read_bytes", _fake_read_bytes),
+            patch("aios.tools.bash_memory_reconcile.read_regular_file", _fake_read),
             _patch_all(mocks),
         ):
             warnings = await reconcile_memory_mounts(
@@ -665,12 +667,12 @@ class TestReconcile:
 
         runtime.set_session_memory_mounts(SESSION_ID, [_echo()])
 
-        real_read_bytes = Path.read_bytes
+        real_read = read_regular_file
 
-        def _fake_read_bytes(self: Path) -> bytes:
-            if self == notes:
+        def _fake_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+            if path == notes:
                 raise OSError("permission denied")
-            return real_read_bytes(self)
+            return real_read(path, max_bytes=max_bytes)
 
         # Sentinel sig doesn't come from read failure anymore (stat-only), so
         # simulate a stat failure at before-time via a patched os.stat.
@@ -693,7 +695,7 @@ class TestReconcile:
         with (
             patch("aios.tools.bash_memory_reconcile.memory_store_host_dir", return_value=host_dir),
             patch("aios.tools.bash_memory_reconcile.os.lstat", _fake_stat),
-            patch.object(Path, "read_bytes", _fake_read_bytes),
+            patch("aios.tools.bash_memory_reconcile.read_regular_file", _fake_read),
             _patch_all(mocks),
         ):
             warnings = await reconcile_memory_mounts(
@@ -1524,8 +1526,8 @@ class TestUnreadableUnchanged:
         # but since sig doesn't change and isn't hot, read is never attempted.
         cold_snapshot_ns = _far_past_ns()
 
-        def _spy_read_bytes(self: Path) -> bytes:
-            raise AssertionError(f"unchanged-sig file must not be read: {self}")
+        def _spy_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+            raise AssertionError(f"unchanged-sig file must not be read: {path}")
 
         pool = MagicMock()
         prev_pool = runtime.pool
@@ -1536,7 +1538,7 @@ class TestUnreadableUnchanged:
                     "aios.tools.bash_memory_reconcile.memory_store_host_dir",
                     return_value=host_dir,
                 ),
-                patch.object(Path, "read_bytes", _spy_read_bytes),
+                patch("aios.tools.bash_memory_reconcile.read_regular_file", _spy_read),
                 patch(
                     "aios.tools.bash_memory_reconcile.sessions_service.load_session_account_id",
                     new_callable=AsyncMock,
@@ -1609,3 +1611,10 @@ class TestScanTimeout:
 
         assert any("scan timed out" in w for w in warnings)
         create.assert_not_awaited()
+
+
+def test_a_named_pipe_in_a_store_does_not_hold_up_the_scan(tmp_path: Path) -> None:
+    """Opening one waits until somebody writes into it, and a thread of the worker with it."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    assert _read_candidate(pipe) is UNREADABLE

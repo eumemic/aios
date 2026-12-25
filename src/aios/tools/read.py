@@ -12,12 +12,15 @@ an explanatory ``ToolResult``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from aios.config import get_settings
@@ -34,7 +37,7 @@ from aios.harness.vision import (
 )
 from aios.sandbox.backends.base import SandboxHandle
 from aios.sandbox.spec import resolve_bash_timeout_ceiling
-from aios.sandbox.volumes import resolve_to_host_path
+from aios.sandbox.volumes import read_regular_file, resolve_to_host_path
 from aios.services import sessions as sessions_service
 from aios.tools.invoke import ToolBail
 from aios.tools.memory_intercept import resolve_memory_target
@@ -299,6 +302,16 @@ async def _detect_image_mime(
     return sniff_image_mime(head)
 
 
+def _host_path(session_id: str, path: str, handle: SandboxHandle) -> Path | None:
+    """Where the worker can read ``path`` without going through the sandbox, or ``None``.
+
+    A relative path starts at ``/workspace``, as in every command.
+    """
+    return resolve_to_host_path(
+        session_id, posixpath.join("/workspace", path), workspace_path=handle.workspace_path
+    )
+
+
 async def _read_image(
     *,
     session_id: str,
@@ -323,30 +336,23 @@ async def _read_image(
 
     model = await _resolve_capability_model(pool, model, account_id=account_id)
 
-    host_path = resolve_to_host_path(session_id, path, workspace_path=handle.workspace_path)
+    # Either way, no more than the inline cap is fetched: a larger image is only
+    # described, below.
+    host_path = _host_path(session_id, path, handle)
     if host_path is not None:
         try:
-            data = host_path.read_bytes()
+            data, size = await asyncio.to_thread(
+                read_regular_file, host_path, max_bytes=INLINE_SIZE_CAP_BYTES
+            )
         except FileNotFoundError:
             return ToolResult(content=f"file not found: {path}", is_error=True)
         except OSError as err:
-            return ToolResult(content=f"read failed: {err}", is_error=True)
-        size = len(data)
+            return ToolResult(content=f"read failed: {err.strerror or err}", is_error=True)
     else:
         exec_result = await _stat_and_read_via_exec(handle, path, exec_timeout=exec_timeout)
         match exec_result:
             case _ExecImageOk(data=d, size=s):
                 data, size = d, s
-            case _ExecImageTruncated():
-                cap = get_settings().bash_max_output_bytes
-                return ToolResult(
-                    content=(
-                        f"Image at {path} is too large to read through the sandbox: "
-                        f"its base64 transfer exceeded the {cap}-byte exec output cap. "
-                        f"Stage it under /workspace, or process it in place with another tool."
-                    ),
-                    is_error=True,
-                )
             case _ExecImageFailed(detail=detail):
                 return ToolResult(
                     content=f"read failed inside sandbox: {path}: {detail}",
@@ -442,18 +448,18 @@ class _ExecImageOk:
 
 
 @dataclass(frozen=True, slots=True)
-class _ExecImageTruncated:
-    """base64 stream exceeded the exec output cap (exit 0, truncated host-side)."""
-
-
-@dataclass(frozen=True, slots=True)
 class _ExecImageFailed:
     """stat/base64 failed or its output was unparseable; carries the real stderr."""
 
     detail: str
 
 
-type _ExecImageResult = _ExecImageOk | _ExecImageTruncated | _ExecImageFailed
+type _ExecImageResult = _ExecImageOk | _ExecImageFailed
+
+# Room for the largest image that is inlined, as base64, and the line with its size.
+# Not ``bash_max_output_bytes``: that is what a model may be shown of a command's output,
+# and at 100 KB it turned away nearly every real image.
+_EXEC_IMAGE_MAX_BYTES = 4 * ((INLINE_SIZE_CAP_BYTES + 2) // 3) + 32
 
 
 async def _stat_and_read_via_exec(
@@ -464,32 +470,28 @@ async def _stat_and_read_via_exec(
     Returns a kind-tagged :data:`_ExecImageResult` so the caller can render
     each failure mode truthfully:
 
-    * :class:`_ExecImageOk` — bytes + size read successfully.
-    * :class:`_ExecImageTruncated` — the base64 stream exceeded the exec
-      output cap (host-side truncation, exit 0); the file is readable but
-      too large to ship through the cap.
+    * :class:`_ExecImageOk` — bytes + size read successfully. An image over
+      the inline cap comes with its size only.
     * :class:`_ExecImageFailed` — stat/base64 failed or produced
       unparseable output; carries the real stderr.
 
     Combines stat + base64 into a single shell so we don't pay two
     docker-exec round-trips.
     """
-    settings = get_settings()
     sandbox = runtime.require_sandbox_registry()
     quoted = shlex.quote(path)
-    cmd = f"stat -c %s -- {quoted} && base64 -w0 -- {quoted}"
+    cmd = (
+        f'size=$(stat -L -c %s -- {quoted}) && echo "$size" && '
+        f'if [ "$size" -le {INLINE_SIZE_CAP_BYTES} ]; then base64 -w0 -- {quoted}; fi'
+    )
     result = await sandbox.exec(
         handle,
         cmd,
         timeout_seconds=exec_timeout,
-        max_output_bytes=settings.bash_max_output_bytes,
+        max_output_bytes=_EXEC_IMAGE_MAX_BYTES,
     )
-    # Ordering is load-bearing: a truncated base64 stream both has
-    # ``exit_code == 0`` and fails ``b64decode`` (the host appends an
-    # ``[output truncated]`` trailer).  Checking ``truncated`` first makes
-    # mis-routing it into the parse-failure arm unrepresentable.
     if result.truncated:
-        return _ExecImageTruncated()
+        return _ExecImageFailed("the file grew while it was read")
     if result.exit_code != 0:
         return _ExecImageFailed(result.stderr.strip() or f"exit code {result.exit_code}")
     size_line, _, b64 = result.stdout.partition("\n")
@@ -516,13 +518,13 @@ async def _read_probe_bytes(
     caller treats that as "not an image" and the text path surfaces the real
     error.
     """
-    host_path = resolve_to_host_path(session_id, path, workspace_path=handle.workspace_path)
+    host_path = _host_path(session_id, path, handle)
     if host_path is not None:
         try:
-            with host_path.open("rb") as fh:
-                return fh.read(n)
+            head, _ = await asyncio.to_thread(read_regular_file, host_path, max_bytes=n)
         except OSError:
             return None
+        return head
     return await _read_head_bytes(handle, path, n=n, exec_timeout=exec_timeout)
 
 

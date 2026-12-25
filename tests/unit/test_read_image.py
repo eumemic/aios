@@ -6,7 +6,9 @@ touch Docker or the DB.  Same pattern as :mod:`test_read_handler`.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -592,44 +594,85 @@ class TestImageBranch:
         assert isinstance(run_command, AsyncMock)
         assert run_command.call_count == 1
         cmd_arg = run_command.call_args.args[1]
-        assert "stat -c %s" in cmd_arg
+        assert "stat -L -c %s" in cmd_arg
         assert "base64 -w0" in cmd_arg
 
-    async def test_non_bind_mount_truncated_output_reports_too_large(
+    async def test_non_bind_mount_fetches_any_image_that_can_be_inlined(
         self,
         temp_workspace_root: Path,
         stub_handle: SandboxHandle,
         stub_runtime: Any,
         stub_get_session_model: Any,
     ) -> None:
-        """A large out-of-mount image whose base64 exec stdout is truncated
-        host-side (exit 0, ``truncated=True``) must report a 'too large' /
-        output-cap error — never the fabricated 'not readable' string."""
+        """What a model may be shown of a command's output (100 KB) is no measure for an
+        image: it turned away nearly every real one."""
         stub_get_session_model.value = "model/vision"
-        # Truncated base64 stream: exit 0 but ends in the host trailer, so a
-        # naive b64decode would raise. The helper must short-circuit on
-        # ``truncated`` before attempting decode.
-        truncated_stdout = (
-            f"99999999\n{base64.b64encode(b'x' * 4096).decode()}\n\n[output truncated]"
+
+        await read_handler("sess_01TEST", {"path": "/tmp/scan.png"})
+
+        largest = base64.b64encode(b"x" * vision.INLINE_SIZE_CAP_BYTES)
+        assert stub_runtime.exec.call_args.kwargs["max_output_bytes"] >= len(largest) + len(
+            f"{vision.INLINE_SIZE_CAP_BYTES}\n"
         )
+
+    async def test_non_bind_mount_describes_an_image_that_is_too_large(
+        self,
+        temp_workspace_root: Path,
+        stub_handle: SandboxHandle,
+        stub_runtime: Any,
+        stub_get_session_model: Any,
+    ) -> None:
+        """The sandbox sends the size alone, and the answer is the same as for a file
+        under ``/workspace``."""
+        stub_get_session_model.value = "model/vision"
         stub_runtime.exec = AsyncMock(
             return_value=CommandResult(
-                exit_code=0,
-                stdout=truncated_stdout,
-                stderr="",
-                timed_out=False,
-                truncated=True,
+                exit_code=0, stdout="99999999\n", stderr="", timed_out=False, truncated=False
             )
         )
 
         result = await read_handler("sess_01TEST", {"path": "/etc/big.png"})
 
         assert isinstance(result, ToolResult)
-        assert result.is_error is True
+        assert result.is_error is False
         assert isinstance(result.content, str)
-        assert "too large" in result.content
-        assert "exec output cap" in result.content
-        assert "not readable" not in result.content
+        assert "exists (95.4MB, image/png) but cannot be inlined" in result.content
+
+    async def test_relative_path_is_read_from_the_workspace(
+        self,
+        temp_workspace_root: Path,
+        stub_handle: SandboxHandle,
+        stub_runtime: Any,
+        stub_get_session_model: Any,
+    ) -> None:
+        stub_get_session_model.value = "model/vision"
+        _stage_workspace_image("sess_01TEST", "page.png", valid_png_bytes())
+
+        result = await read_handler("sess_01TEST", {"path": "page.png"})
+
+        assert isinstance(result, ToolResult) and isinstance(result.content, list)
+        assert result.content[1]["type"] == "image_url"
+        stub_runtime.exec.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["pipe.png", "pipe"])
+    async def test_a_named_pipe_does_not_hold_up_the_worker(
+        self,
+        temp_workspace_root: Path,
+        stub_handle: SandboxHandle,
+        stub_runtime: Any,
+        stub_get_session_model: Any,
+        name: str,
+    ) -> None:
+        """Opening one waits until somebody writes into it."""
+        stub_get_session_model.value = "model/vision"
+        os.mkfifo(_stage_workspace_image("sess_01TEST", "x", b"").with_name(name))
+
+        async with asyncio.timeout(5):
+            result = await read_handler("sess_01TEST", {"path": f"/workspace/{name}"})
+
+        if name == "pipe.png":
+            assert isinstance(result, ToolResult) and result.is_error
+            assert result.content == "read failed: not a regular file"
 
     async def test_non_bind_mount_failure_surfaces_real_stderr(
         self,

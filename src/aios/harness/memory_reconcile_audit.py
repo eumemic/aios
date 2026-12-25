@@ -44,8 +44,9 @@ import asyncpg
 from aios.config import get_settings
 from aios.db import queries as queries
 from aios.logging import get_logger
+from aios.models.memory_stores import MAX_READ_BYTES
 from aios.sandbox.memory_mounts import MATERIALIZED_MARKER
-from aios.sandbox.volumes import memory_store_host_dir, memory_stores_root
+from aios.sandbox.volumes import memory_store_host_dir, memory_stores_root, read_regular_file
 
 log = get_logger("aios.harness.memory_reconcile_audit")
 
@@ -80,7 +81,7 @@ def _hash_file_unconditionally(fpath: Path) -> str | None:
     Every file this audit walks gets its bytes read and hashed, unconditionally.
     """
     try:
-        raw = fpath.read_bytes()
+        raw, _ = read_regular_file(fpath, max_bytes=MAX_READ_BYTES)
     except OSError:
         return None
     try:

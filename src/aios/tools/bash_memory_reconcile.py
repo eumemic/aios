@@ -85,9 +85,9 @@ from pathlib import Path
 
 from aios.harness import runtime
 from aios.logging import get_logger
-from aios.models.memory_stores import MAX_CONTENT_BYTES
+from aios.models.memory_stores import MAX_CONTENT_BYTES, MAX_READ_BYTES
 from aios.sandbox.memory_mounts import MATERIALIZED_MARKER
-from aios.sandbox.volumes import memory_store_host_dir
+from aios.sandbox.volumes import memory_store_host_dir, read_regular_file
 from aios.services import memory_stores as memory_service
 from aios.services import sessions as sessions_service
 from aios.services.memory_stores import SessionActor
@@ -356,9 +356,10 @@ def _read_candidate(fpath: Path) -> bytes | _Unreadable:
     session between the walk and a deferred read).
     """
     try:
-        return fpath.read_bytes()
+        content, _ = read_regular_file(fpath, max_bytes=MAX_READ_BYTES)
     except OSError:
         return UNREADABLE
+    return content
 
 
 @dataclass(frozen=True, slots=True)

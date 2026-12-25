@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from aios.sandbox.volumes import (
     attachments_root,
     ensure_session_attachments_dir,
     ensure_session_uploads_dir,
+    read_regular_file,
     resolve_to_host_path,
     session_attachments_dir,
     session_uploads_dir,
@@ -327,3 +329,20 @@ class TestResolveToHostPathTraversal:
 
         result = resolve_to_host_path("sess-1", "/workspace/alias.jpg", workspace_path=ws)
         assert result == target.resolve()
+
+
+class TestReadRegularFile:
+    """What an agent puts into its folders can be anything (see the function)."""
+
+    def test_reads_no_more_than_asked_and_tells_the_size(self, tmp_path: Path) -> None:
+        file = tmp_path / "large"
+        file.write_bytes(b"0123456789")
+        assert read_regular_file(file, max_bytes=4) == (b"0123", 10)
+        assert read_regular_file(file, max_bytes=100) == (b"0123456789", 10)
+
+    def test_refuses_what_is_not_a_file(self, tmp_path: Path) -> None:
+        os.mkfifo(tmp_path / "pipe")
+        (tmp_path / "link").symlink_to("/etc/hosts")
+        for name in ("pipe", "link", "", "missing"):
+            with pytest.raises(OSError):
+                read_regular_file(tmp_path / name, max_bytes=100)
