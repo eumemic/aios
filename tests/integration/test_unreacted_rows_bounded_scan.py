@@ -103,7 +103,11 @@ def _tail(sid: str, start: int) -> list[tuple[int, dict[str, Any], str]]:
     """A tiny unreacted tail exercising every filter branch."""
     return [
         (start, {"role": "user", "content": "hi"}, "message"),
-        (start + 1, {"role": "assistant", "content": "", "tool_calls": [{"id": f"{sid}_t1"}]}, "message"),
+        (
+            start + 1,
+            {"role": "assistant", "content": "", "tool_calls": [{"id": f"{sid}_t1"}]},
+            "message",
+        ),
         (start + 2, {"role": "tool", "tool_call_id": f"{sid}_t1", "content": "ok"}, "message"),
         (
             start + 3,
@@ -117,12 +121,20 @@ def _tail(sid: str, start: int) -> list[tuple[int, dict[str, Any], str]]:
         ),
         (
             start + 4,
-            {"role": "user", "content": "reminder", "metadata": {REMINDER_METADATA_KEY: {"section": "x"}}},
+            {
+                "role": "user",
+                "content": "reminder",
+                "metadata": {REMINDER_METADATA_KEY: {"section": "x"}},
+            },
             "message",
         ),
         (start + 5, {"role": "user", "content": "m", "metadata": {"other": 1}}, "message"),
         (start + 6, {"event": "noise"}, "lifecycle"),
-        (start + 7, {"role": "tool", "tool_call_id": f"{sid}_t2", "content": "ok2", "metadata": "str"}, "message"),
+        (
+            start + 7,
+            {"role": "tool", "tool_call_id": f"{sid}_t2", "content": "ok2", "metadata": "str"},
+            "message",
+        ),
     ]
 
 
@@ -224,7 +236,11 @@ class TestUnreactedRowsSemantics:
         expected = sorted(
             _expected_tail(_BIG)
             + [("sess_unr_edge", "user", None)]
-            + [row for i in range(_N_SMALL_SESSIONS) for row in _expected_tail(f"sess_unr_s{i:03d}")]
+            + [
+                row
+                for i in range(_N_SMALL_SESSIONS)
+                for row in _expected_tail(f"sess_unr_s{i:03d}")
+            ]
         )
         # Duplicate requested ids (big, edge) do NOT duplicate rows; reacted,
         # empty and unknown sessions contribute nothing; assistant, lifecycle,
@@ -233,14 +249,22 @@ class TestUnreactedRowsSemantics:
 
     async def test_single_session_and_empty_inputs(self, seeded: asyncpg.Pool[Any]) -> None:
         async with seeded.acquire() as conn:
-            for sids in ([_BIG], ["sess_unr_reacted"], ["sess_unr_empty"], [], ["sess_unr_missing"]):
+            for sids in (
+                [_BIG],
+                ["sess_unr_reacted"],
+                ["sess_unr_empty"],
+                [],
+                ["sess_unr_missing"],
+            ):
                 got = _rows(await conn.fetch(UNREACTED_ROWS_SQL, sids))
                 base = _rows(await conn.fetch(_BASELINE_UNREACTED_ROWS_SQL, sids))
                 assert got == base, sids
             assert _rows(await conn.fetch(UNREACTED_ROWS_SQL, [_BIG])) == _expected_tail(_BIG)
 
     @pytest.mark.parametrize("floor", [0, _WATERMARK + 1, _WATERMARK + 3, 10**9])
-    async def test_floored_twin_matches_baseline(self, seeded: asyncpg.Pool[Any], floor: int) -> None:
+    async def test_floored_twin_matches_baseline(
+        self, seeded: asyncpg.Pool[Any], floor: int
+    ) -> None:
         async with seeded.acquire() as conn:
             got = _rows(await conn.fetch(UNREACTED_ROWS_FLOORED_SQL, _ALL_SIDS, floor))
             base = _rows(await conn.fetch(_BASELINE_UNREACTED_ROWS_FLOORED_SQL, _ALL_SIDS, floor))
@@ -270,7 +294,9 @@ async def _explain_analyze(
     conn: asyncpg.Connection[Any], sql: str, args: tuple[Any, ...], *, generic: bool
 ) -> tuple[int, int, str]:
     types = "text[]" if len(args) == 1 else "text[], bigint"
-    await conn.execute(f"SET plan_cache_mode = {'force_generic_plan' if generic else 'force_custom_plan'}")
+    await conn.execute(
+        f"SET plan_cache_mode = {'force_generic_plan' if generic else 'force_custom_plan'}"
+    )
     await conn.execute(f"PREPARE unr_q ({types}) AS {sql}")
     try:
         # EXECUTE takes no bind parameters; render each argument as a literal.
@@ -297,7 +323,9 @@ _CASES = [
 
 class TestUnreactedRowsBoundedWork:
     @pytest.mark.parametrize("generic", [False, True], ids=["custom", "generic"])
-    @pytest.mark.parametrize(("name", "sql", "baseline", "args"), _CASES, ids=[c[0] for c in _CASES])
+    @pytest.mark.parametrize(
+        ("name", "sql", "baseline", "args"), _CASES, ids=[c[0] for c in _CASES]
+    )
     async def test_patched_is_bounded_and_baseline_is_not(
         self,
         seeded: asyncpg.Pool[Any],
