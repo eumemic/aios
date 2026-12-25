@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from aios.db import queries
 from aios.harness import runtime, trigger_runner
+from aios.models.memory_stores import MemoryStoreResourceEcho
 from aios.models.triggers import SandboxCommandAction, WakeOwnerAction
+from aios.sandbox import spec
+from aios.sandbox.backends.base import CommandResult
+from aios.sandbox.registry import SandboxRegistry
 from aios.sandbox.tool_broker import ToolBroker
+from tests.helpers.sandbox import FakeBackend, patch_build_spec_deps
 
 
 @pytest.mark.asyncio
@@ -35,6 +41,78 @@ async def test_sandbox_observation_is_finished_on_cancellation(
         await trigger_runner._run_sandbox_command(trigger, action)  # type: ignore[arg-type]
 
     assert broker._trigger_observations == {}
+
+
+@pytest.mark.asyncio
+async def test_what_a_scheduled_command_writes_to_memory_is_recorded(tmp_path: Path) -> None:
+    """The session is idle, as it is for most scheduled jobs: no sandbox, and nothing
+    in this worker that says it has a memory mount."""
+    session_id = "sess_01IDLE"
+    echo = MemoryStoreResourceEcho(
+        memory_store_id="memstore_1",
+        access="read_write",
+        instructions="",
+        name="notes",
+        description="",
+        mount_path="/mnt/memory/notes",
+    )
+    (tmp_path / ".materialized").touch()
+
+    class Backend(FakeBackend):
+        async def exec(self, *_args: object, **_kwargs: object) -> CommandResult:
+            (tmp_path / "digest.md").write_text("three new tickets")
+            for n in range(100):
+                (tmp_path / f"chart-{n}.png").write_bytes(b"\x89PNG")
+            return CommandResult(0, "", "", timed_out=False, truncated=False)
+
+    registry = SandboxRegistry(backend=Backend())
+    create = AsyncMock(return_value=Mock(content_sha256="sha"))
+    reconcile = "aios.tools.bash_memory_reconcile."
+    # Reading the attached stores is what this is about, so that part stays real.
+    read_mounts = spec._materialize_memory_mounts
+    trigger = SimpleNamespace(
+        id="trigger-1",
+        name="daily-digest",
+        owner=queries.SessionOwner(session_id=session_id, archived_at=None, parent_run_id=None),
+    )
+    with ExitStack() as patches:
+        for stub in patch_build_spec_deps():
+            patches.enter_context(stub)
+        for target, value in {
+            "aios.sandbox.spec._materialize_memory_mounts": read_mounts,
+            "aios.sandbox.spec.queries.list_session_memory_store_echoes": AsyncMock(
+                return_value=[echo]
+            ),
+            "aios.sandbox.memory_mounts.materialize_store_to_host": AsyncMock(return_value=False),
+            "aios.sandbox.registry.install_egress_ca": AsyncMock(),
+            "aios.sandbox.registry.install_packages": AsyncMock(),
+            "aios.services.sessions.append_event": AsyncMock(),
+            reconcile + "memory_store_host_dir": Mock(return_value=tmp_path),
+            reconcile + "sessions_service.load_session_account_id": AsyncMock(return_value="acc_1"),
+            reconcile + "memory_service.get_memory_by_path": AsyncMock(return_value=None),
+            reconcile + "memory_service.create_memory": create,
+            "aios.harness.runtime.require_sandbox_registry": Mock(return_value=registry),
+            "aios.harness.runtime._session_memory_mounts": {},
+        }.items():
+            patches.enter_context(patch(target, value))
+        for method in ("_apply_egress_rules", "_publish_session_egress"):
+            patches.enter_context(patch.object(registry, method, AsyncMock()))
+
+        status, note, *_ = await trigger_runner._run_sandbox_command(
+            trigger,  # type: ignore[arg-type]
+            SandboxCommandAction(command="true"),
+        )
+
+    assert status == "ok"
+    assert note is not None
+    assert "in store memstore_1: binary file cannot be stored as memory" in note
+    assert len(note) <= 1000
+    create.assert_awaited_once()
+    assert create.await_args is not None
+    assert create.await_args.kwargs["path"] == "/digest.md"
+    assert create.await_args.kwargs["content"] == "three new tickets"
+    # The model has not seen it, so it may not overwrite it without reading it.
+    assert runtime.get_read_sha(session_id, "memstore_1", "/digest.md") is None
 
 
 @pytest.mark.asyncio

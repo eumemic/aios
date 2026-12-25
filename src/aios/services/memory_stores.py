@@ -181,7 +181,11 @@ async def create_memory(
     path: str,
     content: str,
     actor: Actor,
+    mirror: bool = True,
 ) -> Memory:
+    """``mirror=False`` records a file that is on the host already, here and in
+    :func:`update_memory` and :func:`delete_memory`. Writing it back would undo whatever
+    a command has done to it since."""
     sha = _sha256_hex(content)
     actor_type, actor_ref = _actor_columns(actor)
     async with pool.acquire() as conn:
@@ -195,7 +199,8 @@ async def create_memory(
             actor_ref=actor_ref,
             account_id=account_id,
         )
-    _mirror_to_host(store_id, path, content)
+    if mirror:
+        _mirror_to_host(store_id, path, content)
     return memory
 
 
@@ -259,6 +264,7 @@ async def update_memory(
     new_path: str | None = None,
     precondition_sha256: str | None = None,
     actor: Actor,
+    mirror: bool = True,
 ) -> Memory:
     actor_type, actor_ref = _actor_columns(actor)
     new_sha = _sha256_hex(new_content) if new_content is not None else None
@@ -282,6 +288,8 @@ async def update_memory(
             actor_ref=actor_ref,
             account_id=account_id,
         )
+    if not mirror:
+        return memory
     if memory.path != prior_path:
         _mirror_delete_from_host(store_id, prior_path)
     if new_content is not None:
@@ -298,6 +306,7 @@ async def delete_memory(
     store_id: str,
     memory_id: str,
     actor: Actor,
+    mirror: bool = True,
 ) -> None:
     actor_type, actor_ref = _actor_columns(actor)
     async with pool.acquire() as conn:
@@ -312,7 +321,8 @@ async def delete_memory(
             actor_ref=actor_ref,
             account_id=account_id,
         )
-    _mirror_delete_from_host(store_id, prior.path)
+    if mirror:
+        _mirror_delete_from_host(store_id, prior.path)
 
 
 # ── versions ────────────────────────────────────────────────────────────────

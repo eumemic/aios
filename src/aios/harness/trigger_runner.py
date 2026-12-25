@@ -83,6 +83,7 @@ from aios.services.wake import (
     WakeSessionTargetUnavailableError,
     deliver_cross_session_wake,
 )
+from aios.tools.bash_memory_reconcile import recorded_memory_writes
 
 log = get_logger("aios.harness.trigger_runner")
 
@@ -622,9 +623,8 @@ async def _run_sandbox_command(
     tool_broker = runtime.require_tool_broker()
     tool_broker.begin_trigger_observation(observation_token)
     try:
-        handle = await sandbox_registry.get_or_provision(
-            _session_owner(trigger).session_id, pool=pool
-        )
+        session_id = _session_owner(trigger).session_id
+        handle = await sandbox_registry.get_or_provision(session_id, pool=pool)
         # Export only for this command process. The tool CLI forwards the
         # unguessable token to the broker, which observes successful attempts
         # even when static syntax says the call is guarded.
@@ -632,12 +632,13 @@ async def _run_sandbox_command(
             f"export AIOS_TRIGGER_OBSERVATION={shlex.quote(observation_token)}; {action.command}"
         )
         run_in_sandbox = sandbox_registry.exec
-        result = await run_in_sandbox(
-            handle,
-            command,
-            timeout_seconds=action.timeout_seconds,
-            max_output_bytes=action.max_output_bytes,
-        )
+        async with recorded_memory_writes(session_id, seen_by_model=False) as unsaved:
+            result = await run_in_sandbox(
+                handle,
+                command,
+                timeout_seconds=action.timeout_seconds,
+                max_output_bytes=action.max_output_bytes,
+            )
         if result.timed_out:
             status = "timeout"
             error_summary = f"command timed out after {action.timeout_seconds}s"
@@ -652,6 +653,10 @@ async def _run_sandbox_command(
             )
         else:
             status = "ok"
+        if unsaved:
+            # The command did what it did, so this does not change the status. One
+            # warning per file, so there is no telling how many.
+            error_summary = "; ".join([*filter(None, [error_summary]), *unsaved])[:1000]
         log.info(
             "trigger.fired",
             trigger_id=trigger.id,

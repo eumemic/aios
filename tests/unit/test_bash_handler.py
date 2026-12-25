@@ -246,10 +246,10 @@ class TestMemoryReconcileFastPath:
     ) -> None:
         with (
             patch(
-                "aios.tools.bash.snapshot_memory_mounts",
+                "aios.tools.bash_memory_reconcile.snapshot_memory_mounts",
             ) as mock_snapshot,
             patch(
-                "aios.tools.bash.reconcile_memory_mounts",
+                "aios.tools.bash_memory_reconcile.reconcile_memory_mounts",
                 new_callable=AsyncMock,
                 return_value=[],
             ) as mock_reconcile,
@@ -281,11 +281,11 @@ class TestMemoryReconcileFastPath:
         try:
             with (
                 patch(
-                    "aios.tools.bash.snapshot_memory_mounts",
+                    "aios.tools.bash_memory_reconcile.snapshot_memory_mounts",
                     return_value=({}, 12345),
                 ) as mock_snapshot,
                 patch(
-                    "aios.tools.bash.reconcile_memory_mounts",
+                    "aios.tools.bash_memory_reconcile.reconcile_memory_mounts",
                     new_callable=AsyncMock,
                     return_value=[],
                 ) as mock_reconcile,
@@ -320,7 +320,7 @@ class TestSuppressedReconcileFailureIsLogged:
         stub_registry.exec.side_effect = exec_err
         with (
             patch(
-                "aios.tools.bash.reconcile_memory_mounts",
+                "aios.tools.bash_memory_reconcile.reconcile_memory_mounts",
                 new_callable=AsyncMock,
                 side_effect=_ReconcileBoom("reconcile failed"),
             ),
@@ -329,7 +329,7 @@ class TestSuppressedReconcileFailureIsLogged:
         ):
             await bash_handler("sess_01TEST", {"command": "true"})
         assert excinfo.value is exec_err
-        records = [r for r in logs if r.get("event") == "bash.memory_reconcile_failed"]
+        records = [r for r in logs if r.get("event") == "memory_reconcile.failed"]
         assert len(records) == 1
         assert records[0]["session_id"] == "sess_01TEST"
 
@@ -339,7 +339,7 @@ class TestSuppressedReconcileFailureIsLogged:
         reconcile_err = _ReconcileBoom("reconcile failed")
         with (
             patch(
-                "aios.tools.bash.reconcile_memory_mounts",
+                "aios.tools.bash_memory_reconcile.reconcile_memory_mounts",
                 new_callable=AsyncMock,
                 side_effect=reconcile_err,
             ),
@@ -348,7 +348,7 @@ class TestSuppressedReconcileFailureIsLogged:
         ):
             await bash_handler("sess_01TEST", {"command": "true"})
         assert excinfo.value is reconcile_err
-        assert not [r for r in logs if r.get("event") == "bash.memory_reconcile_failed"]
+        assert not [r for r in logs if r.get("event") == "memory_reconcile.failed"]
 
 
 class TestExecRaisedReconcileSuppression:
@@ -365,7 +365,7 @@ class TestExecRaisedReconcileSuppression:
 
         with (
             patch(
-                "aios.tools.bash.reconcile_memory_mounts",
+                "aios.tools.bash_memory_reconcile.reconcile_memory_mounts",
                 new_callable=AsyncMock,
                 side_effect=reconcile_error,
             ) as mock_reconcile,
@@ -392,7 +392,7 @@ class TestExecRaisedReconcileSuppression:
         stub_registry.exec.side_effect = exec_error
 
         with patch(
-            "aios.tools.bash.reconcile_memory_mounts",
+            "aios.tools.bash_memory_reconcile.reconcile_memory_mounts",
             new_callable=AsyncMock,
             side_effect=reconcile_error,
         ) as mock_reconcile:
@@ -437,7 +437,9 @@ class TestReconcileNonLethal:
 
         try:
             with (
-                patch("aios.tools.bash.snapshot_memory_mounts", return_value=({}, 1)),
+                patch(
+                    "aios.tools.bash_memory_reconcile.snapshot_memory_mounts", return_value=({}, 1)
+                ),
                 patch.object(mod, "_scan_after", hung_scan),
                 patch.object(mod, "MEMORY_RECONCILE_SCAN_TIMEOUT_SECONDS", 0.05),
             ):

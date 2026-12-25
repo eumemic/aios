@@ -1090,11 +1090,11 @@ class TestStaleHandleDetection:
 
         Ordering that makes this load-bearing: ``bash_handler`` calls
         ``get_or_provision`` and only THEN snapshots the memory mounts for
-        its post-exec reconcile. The mounts cache is populated once at step
-        start (``loop.py``) and is NOT repopulated by provisioning. If the
-        stale-handle recycle cleared it, the bash reconcile's before/after
-        diff would see no mounts and silently drop every memory-store write
-        the command made. So a recycle inside get_or_provision must leave
+        its post-exec reconcile. The mounts cache is populated at step start
+        (``loop.py``) and by ``build_spec_from_session``. If it were empty by
+        then, the bash reconcile's before/after diff would see no mounts and
+        silently drop every memory-store write the command made. Nothing
+        refills the read shas. So a recycle inside get_or_provision must leave
         the session caches intact (the fresh sandbox re-mounts the same
         host dirs).
         """
