@@ -25,9 +25,10 @@ import pytest
 from aios.harness import context as context_mod
 from aios.tools import switch_channel as sc
 from aios.tools.registry import ToolResult
-from tests.unit.conftest import fake_pool_yielding_conn
 
 # Reuse the recap-vision module's autouse vision override + workspace fixture.
+from tests.helpers.switch_channel import recap_from_log
+from tests.unit.conftest import fake_pool_yielding_conn
 from tests.unit.test_switch_channel_recap_vision import (  # noqa: F401
     _VALID_JPEG,
     CHAN_A,
@@ -75,7 +76,9 @@ def _handler_env(events: list[Any], model: str) -> Iterator[None]:
         patch(f"{q}.get_session_focal_channel", new_callable=AsyncMock, return_value=None),
         patch(f"{q}.list_session_channels", new_callable=AsyncMock, return_value=[CHAN_A]),
         patch(f"{q}.set_session_focal_channel", new_callable=AsyncMock),
-        patch(f"{q}.read_message_events", new_callable=AsyncMock, return_value=events),
+        patch(f"{q}.last_seen_on_channel", new_callable=AsyncMock, return_value=0),
+        patch(f"{q}.first_from_peer_on_channel", new_callable=AsyncMock, return_value=None),
+        patch(f"{q}.read_channel_events", new_callable=AsyncMock, side_effect=[events, [], []]),
         patch(f"{q}.get_session_model", new_callable=AsyncMock, return_value=model),
     ):
         yield
@@ -121,7 +124,7 @@ async def test_cache_miss_read_bytes_happens_off_loop(temp_workspace_root: Path)
     assert all(t != loop_thread for t in read_threads)
 
     context_mod._clear_attachment_cache()
-    inline = sc.render_reorient_block(
+    inline = recap_from_log(
         events, CHAN_A, model="model/vision", session_id=SESSION_ID, tz_name="UTC"
     )
     assert result.content == inline

@@ -54,7 +54,7 @@ from aios.services import environments as environments_service
 from aios.services import sessions as sessions_service
 from aios.workflows import run_tools
 from aios.workflows.step import run_workflow_step
-from tests.support import reminder_rows
+from tests.support import read_message_events, reminder_rows
 
 pytestmark = pytest.mark.integration
 
@@ -364,7 +364,7 @@ async def test_park_ticks_write_the_reminder_once(mwf_runtime: asyncpg.Pool[Any]
     for _ in range(3):
         await run_session_step(session_id, cause="sweep")
 
-    messages = await sessions_service.read_message_events(pool, session_id, account_id=_ACCOUNT)
+    messages = await read_message_events(pool, session_id, account_id=_ACCOUNT)
     reminder_seqs = [e.seq for e in reminder_rows(messages)]
     async with pool.acquire() as conn:
         park_seq = await conn.fetchval(
