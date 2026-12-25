@@ -17,7 +17,6 @@ which deliberately rides the shared filesystem instead of this plane.
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -26,6 +25,7 @@ import asyncpg
 from aios.db import listen, queries
 from aios.errors import BrowserCallTimeoutError
 from aios.ids import BROWSER_CALL, make_id
+from aios.services.await_completion import await_completion
 
 # Slack past the caller timeout so a deadline-edge resolve still finds a
 # live row (mirrors management_calls._EXPIRY_SLACK_S).
@@ -66,15 +66,21 @@ async def submit_browser_call(
             )
             await queries.notify_browser_call_dispatch(conn, call_id=call_id)
 
-        try:
-            await asyncio.wait_for(queue.get(), timeout=timeout_s)
-        except TimeoutError as err:
-            raise BrowserCallTimeoutError(
-                f"browser call {method!r} timed out after {timeout_s:.0f}s",
-                detail={"call_id": call_id, "method": method},
-            ) from err
+        async def read_row() -> dict[str, Any]:
+            async with pool.acquire() as conn:
+                row = await queries.get_browser_call(conn, call_id, account_id=account_id)
+            assert row is not None
+            return row
 
-    async with pool.acquire() as conn:
-        row = await queries.get_browser_call(conn, call_id, account_id=account_id)
-    assert row is not None and row["status"] != "pending"
+        row = await await_completion(
+            queue,
+            read_state=read_row,
+            is_done=lambda row: row["status"] != "pending",
+            timeout_seconds=timeout_s,
+        )
+    if row["status"] == "pending":
+        raise BrowserCallTimeoutError(
+            f"browser call {method!r} timed out after {timeout_s:.0f}s",
+            detail={"call_id": call_id, "method": method},
+        )
     return row["result"], row["is_error"]

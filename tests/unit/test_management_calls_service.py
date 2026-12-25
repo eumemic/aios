@@ -135,6 +135,10 @@ class TestSubmitCall:
                 "aios.services.management_calls.queries.notify_management_call_dispatch",
                 AsyncMock(),
             ),
+            patch(
+                "aios.services.management_calls.queries.get_management_call",
+                AsyncMock(return_value=_row(None, is_error=False, status="pending")),
+            ),
             pytest.raises(ManagementCallTimeoutError) as exc_info,
         ):
             await submit_call(

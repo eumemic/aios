@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from aios.services.await_completion import await_completion
 
 
@@ -59,3 +61,26 @@ async def test_returns_current_state_on_timeout() -> None:
         queue, read_state=read_state, is_done=lambda s: s == "completed", timeout_seconds=0.05
     )
     assert state == "running"
+
+
+async def test_looks_for_itself_once_nothing_announces_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The LISTEN connection was lost, which shuts the queue down. The change must still be
+    found well before the deadline, and without reading in a tight loop."""
+    monkeypatch.setattr("aios.services.await_completion._UNANNOUNCED_READ_S", 0.02)
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    queue.shutdown()
+    reads = 0
+
+    async def read_state() -> str:
+        nonlocal reads
+        reads += 1
+        return "completed" if reads == 4 else "running"
+
+    started = asyncio.get_running_loop().time()
+    state = await await_completion(
+        queue, read_state=read_state, is_done=lambda s: s == "completed", timeout_seconds=5
+    )
+    assert state == "completed"
+    assert 0.05 < asyncio.get_running_loop().time() - started < 2

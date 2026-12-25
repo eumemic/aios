@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,6 +10,7 @@ import asyncpg
 from aios.db import listen, queries
 from aios.errors import ConflictError, ManagementCallTimeoutError
 from aios.ids import make_id
+from aios.services.await_completion import await_completion
 
 # Row outlives the request slightly so a deadline-edge resolve still
 # UPDATEs a row that hasn't been GC'd.
@@ -108,15 +108,21 @@ async def submit_call(
                 conn, connector=connector, call_id=call_id
             )
 
-        try:
-            await asyncio.wait_for(queue.get(), timeout=timeout_s)
-        except TimeoutError as exc:
-            raise ManagementCallTimeoutError(
-                f"connector {connector!r} did not resolve {method!r} within {timeout_s}s",
-                detail={"call_id": call_id, "connector": connector, "method": method},
-            ) from exc
+        async def read_row() -> dict[str, Any]:
+            async with pool.acquire() as conn:
+                row = await queries.get_management_call(conn, call_id, account_id=account_id)
+            assert row is not None
+            return row
 
-    async with pool.acquire() as conn:
-        row = await queries.get_management_call(conn, call_id, account_id=account_id)
-    assert row is not None and row["status"] != "pending"
+        row = await await_completion(
+            queue,
+            read_state=read_row,
+            is_done=lambda row: row["status"] != "pending",
+            timeout_seconds=timeout_s,
+        )
+    if row["status"] == "pending":
+        raise ManagementCallTimeoutError(
+            f"connector {connector!r} did not resolve {method!r} within {timeout_s}s",
+            detail={"call_id": call_id, "connector": connector, "method": method},
+        )
     return row["result"], row["is_error"]
