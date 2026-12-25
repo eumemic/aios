@@ -183,7 +183,6 @@ async def test_find_parked_servicer_run(env: tuple[asyncpg.Pool[Any], str, str])
             request_id="req_run",
             caller={"kind": "session", "id": caller, "tool_call_id": "tc_run"},
             script=wf.script,
-            script_sha="x" * 64,
             host_semantics_epoch=1,
             input=None,
             tools=[],

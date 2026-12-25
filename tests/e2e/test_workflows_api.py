@@ -265,7 +265,6 @@ async def test_runs_parent_run_id_filter(http_client: httpx.AsyncClient, pool: A
             workflow_id=wf["id"],
             environment_id=env_id,
             script=_SCRIPT,
-            script_sha="sha",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
             parent_run_id=parent["id"],
             depth=9,

@@ -7,6 +7,7 @@ gapless, idempotent journal writer the runtime depends on.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -20,6 +21,7 @@ from aios.db.pool import create_pool, register_jsonb_codec
 from aios.db.queries import workflows as wf_queries
 from aios.errors import ConflictError, NotFoundError
 from aios.models.agents import ToolSpec
+from aios.models.workflows import WfRun
 from aios.workflows.determinism import HOST_SEMANTICS_EPOCH
 
 
@@ -56,7 +58,6 @@ async def _seed_run(conn: asyncpg.Connection[Any]) -> str:
         environment_id="env_root",
         script=wf.script,
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="deadbeef",
         depth=10,
     )
     return run.id
@@ -94,17 +95,53 @@ async def test_insert_run_snapshots_script(wf_conn: asyncpg.Connection[Any]) -> 
         environment_id="env_root",
         script=wf.script,
         host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-        script_sha="sha-v1",
         depth=10,
     )
     assert run.id.startswith("wfr_")
     assert run.status == "pending"
     assert run.environment_id == "env_root"
     assert run.script == "SRC-V1"
-    assert run.script_sha == "sha-v1"
+    assert run.script_sha == hashlib.sha256(b"SRC-V1").hexdigest()
     assert run.last_event_seq == 0
     reloaded = await wf_queries.get_run_for_step(wf_conn, run.id)
     assert reloaded is not None and reloaded.script == "SRC-V1"
+
+
+async def test_runs_of_one_script_store_it_once(wf_conn: asyncpg.Connection[Any]) -> None:
+    async def launch(script: str, run_id: str | None = None) -> WfRun:
+        return await wf_queries.insert_wf_run(
+            wf_conn,
+            account_id="acc_root",
+            workflow_id=None,
+            environment_id="env_root",
+            script=script,
+            host_semantics_epoch=HOST_SEMANTICS_EPOCH,
+            run_id=run_id,
+            depth=10,
+        )
+
+    pinned = await launch("ONE", run_id="wfr_pinned")
+    again = await launch("ONE")
+    other = await launch("TWO")
+    assert await wf_conn.fetch("SELECT script FROM wf_scripts ORDER BY script") == [
+        ("ONE",),
+        ("TWO",),
+    ]
+
+    # Each run reads back its own script, whichever way it is read...
+    for run, script in ((pinned, "ONE"), (again, "ONE"), (other, "TWO")):
+        assert run.script == script
+        read = await wf_queries.get_wf_run(wf_conn, run.id, account_id="acc_root")
+        assert read.script == script and read.script_sha == run.script_sha
+    # ... also a replayed launch, which gets the run that is there.
+    assert (await launch("ONE", run_id="wfr_pinned")).script == "ONE"
+    await wf_queries.set_run_status(wf_conn, other.id, "completed", account_id="acc_root")
+    archived = await wf_queries.archive_run(wf_conn, other.id, account_id="acc_root")
+    assert archived.script == "TWO"
+
+    # A list leaves the scripts out: it would mostly repeat a few long texts.
+    listed = await wf_queries.list_wf_runs(wf_conn, account_id="acc_root", reader=None)
+    assert {(r.id, r.script) for r in listed} == {(pinned.id, None), (again.id, None)}
 
 
 async def test_append_run_event_gapless_idempotent_terminal(
@@ -582,7 +619,6 @@ async def test_list_wf_runs_filters_by_launcher_session(wf_conn: asyncpg.Connect
             workflow_id=wf.id,
             environment_id="env_root",
             script=wf.script,
-            script_sha="sha",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
             launcher_session_id=launcher,
             depth=10,
@@ -691,7 +727,6 @@ async def test_runs_children_usage_batches_and_zero_fills(
             environment_id="env_root",
             script="async def main(input):\n    return 1\n",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
-            script_sha="deadbeef",
             depth=10,
         )
     ).id

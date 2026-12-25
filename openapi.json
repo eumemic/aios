@@ -12005,7 +12005,7 @@
           "runs"
         ],
         "summary": "List Runs",
-        "description": "List the account's runs in ``created_at DESC, id DESC`` order: the unarchived\nones, or every one with ``include_archived=true``, which needs ``workflow_id`` or\n``parent_run_id`` (a 422 otherwise).\n\nThis ordering applies before ``limit`` to both filtered and unfiltered reads,\nso a first-page ``?workflow_id=...&limit=N`` query returns the N most recently\ncreated matching runs. ``id DESC`` is the stable tiebreaker for equal creation\ntimestamps. First page: optional ``workflow_id`` / ``status`` /\n``parent_run_id`` / ``include_archived`` filters + ``limit``; subsequent pages:\n``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs.",
+        "description": "List the account's runs in ``created_at DESC, id DESC`` order: the unarchived\nones, or every one with ``include_archived=true``, which needs ``workflow_id`` or\n``parent_run_id`` (a 422 otherwise).\n\nThis ordering applies before ``limit`` to both filtered and unfiltered reads,\nso a first-page ``?workflow_id=...&limit=N`` query returns the N most recently\ncreated matching runs. ``id DESC`` is the stable tiebreaker for equal creation\ntimestamps. First page: optional ``workflow_id`` / ``status`` /\n``parent_run_id`` / ``include_archived`` filters + ``limit``; subsequent pages:\n``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs.\nThe runs come without their ``script``; read one run to get it.",
         "operationId": "list_runs",
         "parameters": [
           {
@@ -23526,8 +23526,16 @@
             "title": "Request Output Schema"
           },
           "script": {
-            "type": "string",
-            "title": "Script"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Script",
+            "description": "The script the run executes. Null in a list of runs: read one run to get it."
           },
           "script_sha": {
             "type": "string",
@@ -23725,7 +23733,7 @@
           "updated_at"
         ],
         "title": "WfRun",
-        "description": "A durable workflow execution instance.\n\n``script`` is the run's own immutable snapshot of the workflow source at\ncreation time (``script_sha`` is its hash); every wake execs exactly this.\n``tools``/``mcp_servers``/``http_servers`` are the matching snapshot of the\ndeclared tool surface \u2014 pinned at launch like ``script``, so a later\n``update_workflow`` never shifts an in-flight run's authority.\n``status`` is persisted (unlike sessions): the run loop writes\n``suspended``/``completed``/``errored``.\n\nNB (#1140): the run's lifecycle field is ``status`` \u2014 there is no ``state``\nfield on a run. A watcher polling ``.state`` reads ``None`` forever even\nthough ``output`` is already populated; poll ``status`` (terminal values:\n``completed``/``errored``/``cancelled``)."
+        "description": "A durable workflow execution instance.\n\n``script`` is the workflow source as it was when the run was created\n(``script_sha`` is its hash) and never changes; every wake execs exactly this.\n``tools``/``mcp_servers``/``http_servers`` are the matching snapshot of the\ndeclared tool surface \u2014 pinned at launch like ``script``, so a later\n``update_workflow`` never shifts an in-flight run's authority.\n``status`` is persisted (unlike sessions): the run loop writes\n``suspended``/``completed``/``errored``.\n\nNB (#1140): the run's lifecycle field is ``status`` \u2014 there is no ``state``\nfield on a run. A watcher polling ``.state`` reads ``None`` forever even\nthough ``output`` is already populated; poll ``status`` (terminal values:\n``completed``/``errored``/``cancelled``)."
       },
       "WfRunCreate": {
         "properties": {

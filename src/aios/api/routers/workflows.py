@@ -249,7 +249,8 @@ async def list_runs(
     created matching runs. ``id DESC`` is the stable tiebreaker for equal creation
     timestamps. First page: optional ``workflow_id`` / ``status`` /
     ``parent_run_id`` / ``include_archived`` filters + ``limit``; subsequent pages:
-    ``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs."""
+    ``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs.
+    The runs come without their ``script``; read one run to get it."""
     st = page_cursor(
         cursor,
         {

@@ -684,7 +684,6 @@ class TestUsage:
                 workflow_id=None,
                 environment_id=environment.json()["id"],
                 script="async def main(input):\n    return input\n",
-                script_sha="usage-workflow-spend",
                 host_semantics_epoch=HOST_SEMANTICS_EPOCH,
                 depth=10,
             )

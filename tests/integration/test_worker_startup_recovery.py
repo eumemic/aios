@@ -194,7 +194,6 @@ async def _seed_stranded_model_dispatch_park(
             workflow_id=wf.id,
             environment_id=_ENV,
             script="async def main(input):\n    return {'ok': True}\n",
-            script_sha="deadbeef",
             host_semantics_epoch=HOST_SEMANTICS_EPOCH,
             launcher_session_id=session.id,
             caller={"kind": "session", "id": session.id, "purpose": "model_dispatch"},

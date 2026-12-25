@@ -142,7 +142,6 @@ async def _seed_run(
                 "awaited": True,
             },
             script=wf.script,
-            script_sha="x" * 64,
             host_semantics_epoch=1,
             input=None,
             tools=[],

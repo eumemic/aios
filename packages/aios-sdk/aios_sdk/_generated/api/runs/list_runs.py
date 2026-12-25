@@ -133,6 +133,7 @@ def sync_detailed(
     timestamps. First page: optional ``workflow_id`` / ``status`` /
     ``parent_run_id`` / ``include_archived`` filters + ``limit``; subsequent pages:
     ``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs.
+    The runs come without their ``script``; read one run to get it.
 
     Args:
         cursor (None | str | Unset):
@@ -191,6 +192,7 @@ def sync(
     timestamps. First page: optional ``workflow_id`` / ``status`` /
     ``parent_run_id`` / ``include_archived`` filters + ``limit``; subsequent pages:
     ``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs.
+    The runs come without their ``script``; read one run to get it.
 
     Args:
         cursor (None | str | Unset):
@@ -244,6 +246,7 @@ async def asyncio_detailed(
     timestamps. First page: optional ``workflow_id`` / ``status`` /
     ``parent_run_id`` / ``include_archived`` filters + ``limit``; subsequent pages:
     ``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs.
+    The runs come without their ``script``; read one run to get it.
 
     Args:
         cursor (None | str | Unset):
@@ -300,6 +303,7 @@ async def asyncio(
     timestamps. First page: optional ``workflow_id`` / ``status`` /
     ``parent_run_id`` / ``include_archived`` filters + ``limit``; subsequent pages:
     ``?cursor=<next_cursor>``. ``parent_run_id`` scopes to a run's child runs.
+    The runs come without their ``script``; read one run to get it.
 
     Args:
         cursor (None | str | Unset):

@@ -767,6 +767,7 @@ async def _run_workflow_step_body(
             return
 
     # Drive one wake in the credential-free subprocess (no DB conn held).
+    assert run.script is not None  # only a list of runs leaves it out
     outcome = await drive_script_host(
         encode_init(source=run.script, input_json=script_input, memo_json=memo)
     )
