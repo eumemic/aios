@@ -277,6 +277,48 @@ async def test_journals_are_cut_down_in_the_database(
     assert ("gate", "gate resumed") in shown
 
 
+async def test_long_inputs_and_annotations_are_cut(
+    pool_env: tuple[asyncpg.Pool[Any], str, str],
+) -> None:
+    """They are shown, so they are fetched, but a line has no use for all of it."""
+    pool, account_id, env_id = pool_env
+    root = await _seed_run(pool, account_id=account_id, environment_id=env_id)
+    long_text = "y" * 500_000
+    async with pool.acquire() as conn:
+        for key, etype, payload in (
+            ("k1", "call_started", {"capability": "tool", "tool_name": "t", "input": long_text}),
+            ("k2", "call_started", {"capability": "tool", "tool_name": "t", "input": [long_text]}),
+            ("k3", "call_started", {"capability": "tool", "tool_name": "t", "input": {"a": 1}}),
+            ("k4", "annotation", {"text": long_text}),
+        ):
+            await wf_queries.append_run_event(
+                conn,
+                account_id=account_id,
+                run_id=root,
+                type=etype,  # type: ignore[arg-type]
+                payload=payload,
+                call_key=key,
+            )
+        [journal] = (
+            await trace_q.read_run_journal_batched(
+                conn,
+                [root],
+                account_id=account_id,
+                fields=trace_service._RUN_FRAME_FIELDS | trace_service._TOOL_CALL_FIELDS,
+            )
+        ).values()
+    assert len(json.dumps(journal, default=str)) < 10_000
+
+    resp = await trace_service.get_trace(
+        pool, root_kind="run", root_id=root, account_id=account_id, verbose=True
+    )
+    lines = [e.summary for e in resp.entries if e.kind in ("tool_call", "annotation")]
+    assert lines[0] == "t: " + "y" * 77 + "..."
+    assert lines[1].startswith('t: ["yyy')
+    assert lines[2] == "t: {'a': 1}"
+    assert lines[3].startswith("yyy") and len(lines[3]) == 2_000
+
+
 @pytest.mark.parametrize("too_long", ["the root", "a child", "all together"])
 async def test_a_trace_too_long_to_hold_is_refused(
     pool_env: tuple[asyncpg.Pool[Any], str, str], monkeypatch: pytest.MonkeyPatch, too_long: str

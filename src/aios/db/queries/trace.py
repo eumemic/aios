@@ -459,12 +459,22 @@ async def count_events(
     return int(total)
 
 
+# How much of an annotation's text or a tool call's input a trace line can use.
+_FREE_TEXT_CHARS = 2_000
+
+
 def _only(column: str, fields_param: str) -> str:
-    """SQL for the JSON object in ``column`` cut down to the keys in ``fields_param``."""
+    """SQL for the JSON object in ``column`` cut down to the keys in ``fields_param``.
+
+    ``text`` and ``input`` hold whatever an author or a model wrote, of any
+    length. Past :data:`_FREE_TEXT_CHARS` they come back as the start of their text.
+    """
     return (
         f"CASE WHEN jsonb_typeof({column}) = 'object' THEN "
-        f"(SELECT jsonb_object_agg(f.key, f.value) FROM jsonb_each({column}) f "
-        f" WHERE f.key = ANY({fields_param}::text[])) END"
+        "(SELECT jsonb_object_agg(f.key, "
+        f"   CASE WHEN f.key IN ('text', 'input') AND length(f.value #>> '{{}}') > {_FREE_TEXT_CHARS} "
+        f"        THEN to_jsonb(left(f.value #>> '{{}}', {_FREE_TEXT_CHARS})) ELSE f.value END) "
+        f" FROM jsonb_each({column}) f WHERE f.key = ANY({fields_param}::text[])) END"
     )
 
 
