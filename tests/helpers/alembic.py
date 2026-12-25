@@ -19,6 +19,7 @@ import io
 import os
 import subprocess
 import traceback
+from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit, urlunsplit
 
@@ -67,13 +68,19 @@ def _copy(db_url: str, source: str, target: str) -> None:
 
 
 def run_alembic(
-    args: list[str], db_url: str, *, extra_env: dict[str, str] | None = None
+    args: list[str],
+    db_url: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+    migrations: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """In-process ``alembic upgrade|downgrade <revision>`` against ``db_url``.
 
     ``extra_env`` is for migrations that read configuration from the
     environment (0057 reads ``AIOS_WORKSPACE_ROOT``; 0154 reads
-    ``AIOS_VAULT_KEY``).
+    ``AIOS_VAULT_KEY``). ``migrations`` is a directory to use instead of the
+    repository's: to run an altered migration, alter a copy. Other test workers
+    load the real files at any moment.
     """
     from alembic import command
 
@@ -81,7 +88,11 @@ def run_alembic(
     runner = {"upgrade": command.upgrade, "downgrade": command.downgrade}[action]
     out = io.StringIO()
     cfg = alembic_config(stdout=out)
-    keep = _upgrade_from_zero(db_url, revision) if action == "upgrade" else None
+    keep = None
+    if migrations is not None:
+        cfg.set_main_option("script_location", str(migrations))
+    elif action == "upgrade":
+        keep = _upgrade_from_zero(db_url, revision)
     # ``migrations/env.py`` reads the URL from ``AIOS_DB_URL``.
     with mock.patch.dict(os.environ, {"AIOS_DB_URL": db_url, **(extra_env or {})}):
         try:

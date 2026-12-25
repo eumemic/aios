@@ -14,7 +14,7 @@ from scripts.ci_queue_watchdog import Breach, InsufficientHistory, evaluate_runs
 
 _ROOT = Path(__file__).parents[2]
 _TIMEOUT_EXPRESSION = re.compile(
-    r"\$\{\{\s*matrix\.shard\s*==\s*(?:'docker'|\"docker\")\s*"
+    r"\$\{\{\s*matrix\.shard\s*==\s*'[^']+'\s*"
     r"&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}"
 )
 
