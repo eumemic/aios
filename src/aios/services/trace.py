@@ -14,7 +14,8 @@ The whole walk runs in **one ``REPEATABLE READ`` transaction on a single
 connection**, so every read sees one MVCC snapshot — a live tree that mutates
 mid-walk can't produce a torn trace. A **node-count ceiling** bounds ``|V|`` (the
 depth cap bounds only path length); when it trips the response carries a typed
-``truncated`` marker.
+``truncated`` marker. An **event ceiling** bounds the journals: past it the trace is
+refused before any of them is read.
 
 The pure traversal/assembly (``build_entries``) is split from the I/O so the
 DB-mocked unit tier can pin its behavior (DFS order, the ceiling, the
@@ -31,6 +32,7 @@ from aios.config import get_settings
 from aios.db import queries
 from aios.db.queries import trace as trace_q
 from aios.db.queries import workflows as wf_queries
+from aios.errors import ValidationError
 from aios.models.sessions import Outcome
 from aios.models.trace import (
     TraceEntry,
@@ -49,6 +51,26 @@ _ABBREVIATED_LIFECYCLE_EVENTS = frozenset({"request_opened", "request_response",
 # Run-journal frame types kept in the abbreviated view (the run journal is
 # already sparse; gates + the request/run bookends + errors carry the signal).
 _ABBREVIATED_RUN_TYPES = frozenset({"run_started", "run_completed", "annotation"})
+
+# Every key the frame functions below look at, and so everything the journal
+# reads fetch. Message text and call results, most of a journal by far, are not
+# shown and stay in the database.
+_SESSION_FRAME_FIELDS = frozenset({"event", "request_id", "role", "is_error", "error"})
+_RUN_FRAME_FIELDS = frozenset(
+    {
+        "capability",
+        "child_session_id",
+        "child_run_id",
+        "label",
+        "gate_nonce",
+        "text",
+        "kind",
+        "is_error",
+        "error",
+    }
+)
+# Only for a tool call's own line, which the abbreviated view leaves out.
+_TOOL_CALL_FIELDS = frozenset({"tool_name", "name", "input"})
 
 
 class _Node:
@@ -92,20 +114,35 @@ async def get_trace(
     """
     ceiling = max_nodes if max_nodes is not None else get_settings().trace_max_nodes
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        # The root alone first: walking a long-lived session's tree takes a minute.
+        await _refuse_if_too_long(
+            conn,
+            session_ids=[root_id] if root_kind == "session" else [],
+            run_ids=[root_id] if root_kind == "run" else [],
+            account_id=account_id,
+        )
         nodes, truncated = await _walk(
             conn, root_kind=root_kind, root_id=root_id, account_id=account_id, ceiling=ceiling
         )
         # Batch the journal + metadata reads over the collected id set (no N+1).
         session_ids = [n.id for n in nodes if n.kind == "session"]
         run_ids = [n.id for n in nodes if n.kind == "run"]
+        await _refuse_if_too_long(
+            conn, session_ids=session_ids, run_ids=run_ids, account_id=account_id
+        )
         session_meta = await trace_q.read_session_meta_batched(
             conn, session_ids, account_id=account_id
         )
         run_meta = await trace_q.read_run_meta_batched(conn, run_ids, account_id=account_id)
         session_journals = await trace_q.read_session_journal_batched(
-            conn, session_ids, account_id=account_id
+            conn, session_ids, account_id=account_id, fields=_SESSION_FRAME_FIELDS
         )
-        run_journals = await trace_q.read_run_journal_batched(conn, run_ids, account_id=account_id)
+        run_journals = await trace_q.read_run_journal_batched(
+            conn,
+            run_ids,
+            account_id=account_id,
+            fields=_RUN_FRAME_FIELDS | _TOOL_CALL_FIELDS if verbose else _RUN_FRAME_FIELDS,
+        )
         # Resolve each servicer node's caller's-eye response under the SAME
         # snapshot (reusing the #1126 resolvers).
         responses: dict[str, Outcome | None] = {}
@@ -137,6 +174,27 @@ async def get_trace(
         entries=entries,
         truncated=TraceTruncated(at_nodes=len(nodes)) if truncated else None,
     )
+
+
+async def _refuse_if_too_long(
+    conn: asyncpg.Connection[Any], *, session_ids: list[str], run_ids: list[str], account_id: str
+) -> None:
+    """Raise before reading journals that would not fit in memory.
+
+    Refused rather than cut: a trace answers "what happened in this tree", and
+    the part that fits would be an arbitrary piece of the answer.
+    """
+    limit = get_settings().trace_max_events
+    events = await trace_q.count_events(
+        conn, session_ids=session_ids, run_ids=run_ids, account_id=account_id
+    )
+    if events > limit:
+        raise ValidationError(
+            f"this trace covers {events:,} events, more than the {limit:,} one request may "
+            "read; trace one of its runs or child sessions instead, or page through "
+            "/v1/sessions/{session_id}/events",
+            detail={"events": events, "limit": limit},
+        )
 
 
 async def _walk(

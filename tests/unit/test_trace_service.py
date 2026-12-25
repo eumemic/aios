@@ -288,3 +288,56 @@ def test_walk_is_cycle_safe(monkeypatch: Any) -> None:
     )
     assert [(n.kind, n.id) for n in nodes] == [("run", "wfr_a"), ("run", "wfr_b")]
     assert truncated is False
+
+
+class _Fields(dict[str, Any]):
+    """A frame's payload that objects to being asked for anything not fetched."""
+
+    def __init__(self, data: dict[str, Any], fields: frozenset[str]) -> None:
+        super().__init__(data)
+        self._fields = fields
+
+    def get(self, key: str, default: Any = None) -> Any:
+        assert key in self._fields, f"{key!r} is read here but not fetched from the journal"
+        return super().get(key, default)
+
+
+def test_frames_ask_only_for_the_fields_that_are_fetched() -> None:
+    """The journal reads fetch a list of keys, so a key missing from it would
+    quietly show as absent. Run every kind of frame past the list."""
+    session = _node("session", "sess_1")
+    kinds = ("lifecycle", "interrupt", "span", "message", "other")
+    events = ("request_opened", "request_response", "turn_ended", "anything")
+    for verbose in (False, True):
+        journal = [
+            {
+                "seq": n,
+                "kind": kind,
+                "created_at": None,
+                "data": _Fields(
+                    {"event": event, "is_error": bad, "role": "user"}, svc._SESSION_FRAME_FIELDS
+                ),
+            }
+            for n, (kind, event, bad) in enumerate(
+                (k, e, b) for k in kinds for e in events for b in (False, True)
+            )
+        ]
+        assert svc._session_frames(session, journal, verbose=verbose)
+
+        fields = svc._RUN_FRAME_FIELDS | (svc._TOOL_CALL_FIELDS if verbose else frozenset())
+        types = ("call_started", "call_result", "annotation", "run_completed", "run_started", "x")
+        capabilities = ("agent", "invoke_workflow", "gate", "tool", "sleep", None)
+        run_journal = [
+            {
+                "seq": n,
+                "type": etype,
+                "created_at": None,
+                "payload": _Fields({"capability": cap, "is_error": bad}, fields),
+            }
+            for n, (etype, cap, bad) in enumerate(
+                (t, c, b) for t in types for c in capabilities for b in (False, True)
+            )
+        ]
+        assert svc._run_frames(
+            _node("run", "wfr_1"), run_journal, walked_ids=set(), verbose=verbose
+        )
