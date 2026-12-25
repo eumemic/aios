@@ -8,11 +8,14 @@ broken (SIGKILL stuck sessions) and should now pass with the sweep.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
+from aios.models.agents import ToolSpec
 from aios.services import sessions as sessions_service
+from aios.tools.registry import registry
 from tests.conftest import needs_docker
 from tests.e2e.conftest import wait_for_predicate
 from tests.e2e.harness import Harness, assistant, tool_call
@@ -36,6 +39,42 @@ async def _read_session_row(harness: Harness, session_id: str) -> dict[str, Any]
 async def _read_floor(harness: Harness, session_id: str) -> int:
     row = await _read_session_row(harness, session_id)
     return int(row["open_tool_call_floor_seq"])
+
+
+async def _approved_call(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, list[dict[str, Any]]]:
+    """A session whose one call, ``call_g``, needed approval and just got it.
+    Nothing has launched it yet. Returns the session and the launches to come."""
+    launches: list[dict[str, Any]] = []
+
+    async def glob(session_id: str, arguments: dict[str, Any], **_: Any) -> dict[str, Any]:
+        launches.append(arguments)
+        return {"matches": ["found.txt"]}
+
+    monkeypatch.setitem(registry._tools, "glob", replace(registry.get("glob"), handler=glob))
+    harness.script_model(
+        [
+            assistant(tool_calls=[tool_call("glob", {"pattern": "*.txt"}, call_id="call_g")]),
+            assistant("Finished."),
+        ]
+    )
+    session = await harness.start(
+        "find files", tool_specs=[ToolSpec(type="glob", permission="always_ask")]
+    )
+    await harness.run_step(session.id)
+    assert await harness.run_ghost_repair() == [], "still waiting for the approval"
+    await harness.confirm_tool(session.id, "call_g", "allow")
+    return session.id, launches
+
+
+async def _result_text(harness: Harness, session_id: str, tool_call_id: str) -> str:
+    [text] = [
+        str(e.data.get("content", ""))
+        for e in await harness.events(session_id)
+        if e.data.get("role") == "tool" and e.data.get("tool_call_id") == tool_call_id
+    ]
+    return text
 
 
 # ─── ghost recovery ──────────────────────────────────────────────────────────
@@ -678,82 +717,116 @@ class TestGhostRecovery:
         )
         del b2  # only its seq-side-effect (raising the counter) is needed above
 
-    async def test_confirmed_always_ask_ghost(self, harness: Harness) -> None:
-        """always_ask tool confirmed-allow, dispatched, then lost. Is a ghost.
-
-        Manually constructs the event log state: an assistant message
-        calling glob (a built-in tool), a tool_confirmed allow lifecycle
-        event, but no tool result and no in-flight task. Ghost repair
-        should detect it as a dispatched-but-lost tool.
-        """
-        account_id = "acc_test_stub"  # PR 3 scaffolding
-        from aios.models.agents import ToolSpec
-
-        harness.script_model([assistant("The glob tool was interrupted.")])
-
-        session = await harness.start(
-            "find files",
-            tool_specs=[ToolSpec(type="glob", permission="always_ask")],
-        )
-
-        # Manually append assistant message with tool_calls.
+    async def test_approved_call_that_started_then_died_is_a_ghost(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Approved, started, then lost with the worker. It may have run, so it
+        must come back as an error and never be launched a second time."""
+        session_id, launches = await _approved_call(harness, monkeypatch)
         await sessions_service.append_event(
             harness._pool,
-            session.id,
-            "message",
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call_g",
-                        "type": "function",
-                        "function": {"name": "glob", "arguments": "{}"},
-                    }
-                ],
-                "reacting_to": 1,
-            },
-            account_id=account_id,
+            session_id,
+            "span",
+            {"event": "tool_execute_start", "tool_call_id": "call_g", "tool_name": "glob"},
+            account_id="acc_test_stub",
         )
-        # Append lifecycle: client confirmed allow.
-        await sessions_service.append_event(
-            harness._pool,
-            session.id,
-            "lifecycle",
-            {"event": "tool_confirmed", "tool_call_id": "call_g", "result": "allow"},
-            account_id=account_id,
-        )
-        # No tool result, no in-flight task → ghost.
 
-        repaired = await harness.run_ghost_repair(session.id)
-        assert len(repaired) == 1
-        assert repaired[0] == (session.id, "call_g")
+        assert await harness.run_ghost_repair(session_id) == [(session_id, "call_g")]
+        assert "may have completed" in await _result_text(harness, session_id, "call_g")
 
-        # Branch assertion (#685): the assistant message was appended via
-        # ``append_event`` directly without ``_tool_lifecycle`` ever running,
-        # so no ``tool_execute_start`` span exists for ``call_g`` — recovery
-        # MUST hit "did not run".  A regression that interpreted the
-        # ``tool_confirmed allow`` lifecycle event as a started-marker (in
-        # place of, or alongside, the span) would flip this assertion.
-        events = await harness.events(session.id)
-        glob_result = next(
-            e
-            for e in events
-            if e.kind == "message"
-            and e.data.get("role") == "tool"
-            and e.data.get("tool_call_id") == "call_g"
-        )
-        assert "did not run" in glob_result.data.get("content", "")
+        assert session_id in await harness.sessions_needing_inference(session_id)
+        await harness.run_step(session_id)
+        assert launches == []
 
-        # Session should need inference after ghost repair.
-        needs = await harness.sessions_needing_inference(session.id)
-        assert session.id in needs
+    async def test_approval_too_old_to_act_on_is_a_ghost(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No step launches it any more, so it is resolved rather than left open."""
+        session_id, launches = await _approved_call(harness, monkeypatch)
+        async with harness._pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE events SET created_at = now() - interval '2 hours' "
+                " WHERE session_id = $1 AND data->>'event' = 'tool_confirmed'",
+                session_id,
+            )
 
-        # Model sees the error and responds.
-        await harness.run_step(session.id)
+        assert await harness.run_ghost_repair(session_id) == [(session_id, "call_g")]
+        assert "did not run" in await _result_text(harness, session_id, "call_g")
+        await harness.run_step(session_id)
+        assert launches == []
 
 
 # ─── ghost exclusions ────────────────────────────────────────────────────────
+
+
+@needs_docker
+class TestLiveCallsAreNotGhosts:
+    """Repair runs every 30 seconds and after every tool call, so it is always
+    looking while something is being launched, running or finishing."""
+
+    async def test_approved_call_waiting_for_its_step(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Approving a call wakes the session; until the woken step launches the
+        call there is no task and no result. Repair used to cancel it there."""
+        session_id, launches = await _approved_call(harness, monkeypatch)
+
+        assert await harness.run_ghost_repair() == []
+        assert session_id in await harness.sessions_needing_inference(session_id)
+
+        await harness.run_until_idle(session_id)
+        assert launches == [{"pattern": "*.txt"}]
+        assert "found.txt" in await _result_text(harness, session_id, "call_g")
+
+    async def test_turns_with_repair_running_beside_them(self, harness: Harness) -> None:
+        """Every result the model sees is the one its tool returned, however the
+        scans fall against the launches."""
+
+        async def work(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            await asyncio.sleep(arguments["seconds"])
+            return {"result": "worked"}
+
+        harness.register_tool("work", work)
+        turns = 25
+        harness.script_model(
+            [
+                assistant(
+                    tool_calls=[
+                        tool_call("work", {"seconds": s}, call_id=f"call_{turn}_{i}")
+                        for i, s in enumerate((0, 0.005, 0.03))
+                    ]
+                )
+                for turn in range(turns)
+            ]
+            + [assistant("All done.")]
+        )
+        session = await harness.start("work hard", tools=[])
+        repaired: list[tuple[str, str]] = []
+        scans = 0
+
+        async def repair_forever() -> None:
+            nonlocal scans
+            while True:
+                repaired.extend(await harness.run_ghost_repair())
+                scans += 1
+
+        scanners = [asyncio.create_task(repair_forever()) for _ in range(2)]
+        try:
+            await harness.run_until_idle(session.id, max_steps=turns * 3)
+        finally:
+            for scanner in scanners:
+                scanner.cancel()
+            await asyncio.gather(*scanners, return_exceptions=True)
+
+        results = [
+            e
+            for e in await harness.events(session.id)
+            if e.kind == "message" and e.data.get("role") == "tool"
+        ]
+        assert len(results) == turns * 3
+        assert scans > turns, "the scans did not overlap the turns"
+        assert repaired == []
+        assert [e.data["content"] for e in results if "worked" not in e.data["content"]] == []
 
 
 @needs_docker
