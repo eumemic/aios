@@ -19,6 +19,8 @@ import asyncio
 import ipaddress
 import json
 import socket
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from aios.config import get_settings
@@ -59,19 +61,13 @@ async def resolve_host_gateway() -> str:
 
     When the worker runs on the HOST rather than on the sandbox network, the
     sandbox is created with ``--add-host aios-worker:host-gateway`` and reaches
-    the worker through whatever address the daemon substitutes there. Two things
-    need that address as a VALUE rather than as a magic word:
-
-    * The egress lockdown resolves ``aios-worker`` to build ``$PROXY_IP``. On
-      the runsc sidecar shape it cannot look the alias up at all — the exec
-      chroots into the read-only operator image, whose ``/etc/hosts`` never
-      carried it — and Docker does not publish ``--add-host`` entries to the
-      embedded DNS, so the lookup misses and the credential-host redirect is
-      never installed (aios#2410).
-    * The periodic egress refresh must resolve names WITHOUT consulting the
-      sandbox's own, tenant-writable ``/etc/hosts``
-      (:class:`aios.sandbox.setup.ResolveScope`). A name the operator supplied
-      has to come from somewhere the tenant cannot reach; this is that place.
+    the worker through whatever address the daemon substitutes there. The egress
+    lockdown needs that address as a VALUE rather than as a magic word: it
+    resolves ``aios-worker`` to build ``$PROXY_IP``. On the runsc sidecar shape it
+    cannot look the alias up at all — the exec chroots into the read-only operator
+    image, whose ``/etc/hosts`` never carried it — and Docker does not publish
+    ``--add-host`` entries to the embedded DNS, so the lookup misses and the
+    credential-host redirect is never installed (aios#2410).
 
     The value is daemon-dependent — the default bridge gateway on plain Linux
     Docker, the VM's host proxy (``192.168.65.2``) on Docker Desktop — and
@@ -198,6 +194,49 @@ async def resolve_network_alias_ipv4(alias: str, network: str = SANDBOX_NETWORK_
         log.info("sandbox.network_alias_resolved", network=network, alias=alias, address=address)
         return address
     return None
+
+
+# A name that takes longer than this to resolve stays unpinned.
+_PIN_TIMEOUT_S = 5.0
+# A lookup keeps its thread until the system resolver gives up, well past that
+# timeout. These have threads of their own, so slow DNS cannot take the ones the rest
+# of the worker shares.
+_pin_threads = ThreadPoolExecutor(max_workers=16, thread_name_prefix="pin-hosts")
+
+
+def _public_ipv4(host: str) -> str | None:
+    """The first public IPv4 address ``host`` resolves to, if any."""
+    for *_, address in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM):
+        if ipaddress.ip_address(address[0]).is_global:
+            return str(address[0])
+    return None
+
+
+async def pin_hosts(hosts: Iterable[str]) -> dict[str, str]:
+    """One IPv4 address for each of ``hosts`` that has a public one.
+
+    A Limited sandbox's firewall admits addresses, but its clients ask for names.
+    GitHub answers each lookup with one address of a rotating pool, so rules made
+    from one lookup refuse what the next returns. Pinning a name (``--add-host``)
+    keeps the two the same for the life of the sandbox.
+
+    A name that is left out is looked up by the lockdown script instead, inside the
+    sandbox's network. That is also how it must be for a private address: the worker
+    can resolve names on networks the sandbox is not on.
+    """
+
+    async def resolve(host: str) -> str | None:
+        lookup = asyncio.get_running_loop().run_in_executor(_pin_threads, _public_ipv4, host)
+        try:
+            async with asyncio.timeout(_PIN_TIMEOUT_S):
+                return await lookup
+        except (OSError, UnicodeError) as err:  # TimeoutError is an OSError
+            log.warning("sandbox.host_not_pinned", host=host, error_type=type(err).__name__)
+            return None
+
+    names = sorted(set(hosts))
+    addresses = await asyncio.gather(*(resolve(name) for name in names))
+    return {name: address for name, address in zip(names, addresses, strict=True) if address}
 
 
 async def ensure_sandbox_network() -> None:
@@ -404,6 +443,7 @@ __all__ = [
     "ensure_browser_network",
     "ensure_sandbox_network",
     "is_running_in_container",
+    "pin_hosts",
     "resolve_host_gateway",
     "resolve_network_alias_ipv4",
 ]

@@ -28,7 +28,8 @@ stays trivially serializable and can't accumulate hidden state.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
@@ -167,6 +168,10 @@ class SandboxSpec:
     # loses credentials is recycled onto a container with the matching flag —
     # the two can't drift.
     route_localnet: bool = False
+    # Names fixed to one IPv4 address for the life of the container
+    # (``--add-host``): the allowed hosts of a Limited environment, whose
+    # firewall admits these same addresses. See ``network.pin_hosts``.
+    pinned_hosts: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
