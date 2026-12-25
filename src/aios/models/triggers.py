@@ -31,7 +31,9 @@ from pydantic import (
     model_validator,
 )
 
-MAX_TRIGGERS_PER_SESSION = 32  # carried verbatim from MAX_SCHEDULED_TASKS_PER_SESSION
+# Standing jobs and one-time wakes together: a session whose jobs fill this can no
+# longer ask to be woken either.
+MAX_TRIGGERS_PER_SESSION = 64
 
 DEFAULT_TIMEOUT_SECONDS = 300
 MIN_TIMEOUT_SECONDS = 1

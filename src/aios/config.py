@@ -928,7 +928,7 @@ class Settings(BaseSettings):
 
     # ── triggers ───────────────────────────────────────────────────────────
     triggers_per_account_max: int = Field(
-        default=100,
+        default=200,
         ge=1,
         description="Per-account ceiling on enabled trigger rows "
         "across all sessions. Enforced at ``add_trigger`` time; on exceed, "

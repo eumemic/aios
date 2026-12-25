@@ -19704,7 +19704,7 @@
               "$ref": "#/components/schemas/TriggerCreate"
             },
             "type": "array",
-            "maxItems": 32,
+            "maxItems": 64,
             "title": "Triggers",
             "description": "Triggers attached at session creation. Each pairs a ``source`` (cron / one_shot) with an ``action`` (a ``sandbox_command`` bash task that fires without waking the model, or a ``wake_owner`` message that wakes it). Manage after creation via ``POST/DELETE/PUT /v1/sessions/{id}/triggers``; ``SessionUpdate`` deliberately does not accept this field (granular ops only)."
           }
