@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -6906,6 +6907,55 @@ async def test_a_held_copy_catches_up_with_what_another_worker_appended(
         run = await wf_queries.get_run_for_step(conn, run_id)
     assert run is not None and (run.status, run.output) == ("completed", _ANSWERS)
     assert run_id not in journal._held  # nothing will wake it again
+
+
+async def test_a_finished_call_no_longer_counts_what_it_was_sent(
+    wf_runtime: asyncpg.Pool[Any],
+) -> None:
+    run_id = await _make_run(
+        wf_runtime,
+        "async def main(input):\n"
+        "    for i in range(3):\n"
+        "        await gate({'i': i, 'question': 'q' * 50_000})\n"
+        "    await gate('last')\n",
+    )
+    for _ in range(3):
+        await run_workflow_step(run_id)
+        await _answer_open_gate(wf_runtime, run_id, "yes")
+    await run_workflow_step(run_id)
+    assert journal._held[run_id].chars > 50_000  # the third is only now answered
+    await run_workflow_step(run_id)
+    assert journal._held[run_id].chars < 10_000
+
+
+@pytest.mark.parametrize(
+    ("call", "launcher", "sent"),
+    [
+        ("tool('http_request', {'a': {'b': 1}})", "run_tools.launch_tool_task", "tool_input"),
+        (
+            "call_llm({'model': 'm', 'messages': [], 'params': {'seed': 1}})",
+            "run_llm.launch_call_llm_task",
+            "spec",
+        ),
+    ],
+)
+async def test_a_task_cannot_edit_the_held_copy(
+    wf_runtime: asyncpg.Pool[Any], call: str, launcher: str, sent: str
+) -> None:
+    """A call whose task died is launched again from the journal, each time as journaled."""
+    run_id = await _make_run(wf_runtime, f"async def main(input):\n    return await {call}\n")
+    launched: list[str] = []
+
+    def launch(*_args: Any, **kwargs: Any) -> None:
+        launched.append(json.dumps(kwargs[sent], sort_keys=True))
+        nested = next(v for v in kwargs[sent].values() if isinstance(v, dict))
+        nested["edited"] = kwargs[sent]["edited"] = True
+
+    with mock.patch(f"aios.workflows.step.{launcher}", new=launch):
+        for _ in range(3):
+            await run_workflow_step(run_id)
+    assert len(launched) == 3 and "edited" not in launched[2]
+    assert len(set(launched)) == 1
 
 
 async def test_the_longest_unread_copies_make_room(

@@ -28,6 +28,7 @@ One wake:
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import math
 import secrets
@@ -454,6 +455,7 @@ async def run_workflow_step(run_id: str) -> None:
     async with pool.acquire() as conn:
         run = await wf_queries.get_run_for_step(conn, run_id)
         if run is None or run.status in TERMINAL_RUN_STATUSES:
+            forget_journal(run_id)
             return  # vanished or already terminal — a stray/duplicate wake is a no-op
         account_id = run.account_id
     # Bind run/tenant onto structlog contextvars so every line this step emits is
@@ -695,7 +697,7 @@ async def _run_workflow_step_body(
                                 run,
                                 call_key=call_key,
                                 tool_name=cap_payload["tool_name"],
-                                tool_input=cap_payload.get("input"),
+                                tool_input=copy.deepcopy(cap_payload.get("input")),
                                 resolved_timeout_seconds=resolved,
                             )
                         else:
@@ -704,7 +706,7 @@ async def _run_workflow_step_body(
                                 run,
                                 call_key=call_key,
                                 tool_name=cap_payload["tool_name"],
-                                tool_input=cap_payload.get("input"),
+                                tool_input=copy.deepcopy(cap_payload.get("input")),
                             )
                         continue
                 if sig is None:
@@ -723,7 +725,7 @@ async def _run_workflow_step_body(
                             pool,
                             run,
                             call_key=call_key,
-                            spec=cap_payload.get("spec") or {},
+                            spec=copy.deepcopy(cap_payload.get("spec") or {}),
                         )
                         continue
                 if sig is None:

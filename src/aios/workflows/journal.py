@@ -25,9 +25,10 @@ from aios.db.queries import workflows as wf_queries
 from aios.models.sessions import Outcome
 from aios.models.workflows import WfRunEvent
 
-# Bounds the copies this worker holds, in characters of JSON read. The run read longest
-# ago goes first.
+# Bounds the copies this worker holds, in characters of JSON. The run read longest ago
+# goes first. A copy counts for its overhead even while it holds nothing.
 MAX_HELD_CHARS = 64 * 1024 * 1024
+_OVERHEAD_CHARS = 4096
 
 
 def memo_outcome(outcome: Outcome) -> str:
@@ -47,8 +48,9 @@ class Journal:
     """What a run's first ``seq`` events amount to.
 
     ``memo`` and ``script_input`` are the JSON text the script host is sent, so a wake
-    neither decodes nor re-encodes what an earlier one read. A step takes its own copy of
-    ``memo`` and ``inflight`` to add to: a ``Journal`` holds only what was read back.
+    neither decodes nor re-encodes what an earlier one read. A ``Journal`` holds only what
+    was read back: a step takes its own ``memo`` and ``inflight`` to add to, and copies an
+    event's payload before handing it to a task.
     """
 
     seq: int = 0
@@ -62,7 +64,9 @@ class Journal:
     # Every call_key that was ever deferred for want of a child slot.
     deferred: set[str] = field(default_factory=set)
     agent_calls: int = 0
-    chars: int = 0
+    chars: int = _OVERHEAD_CHARS
+    # call_key -> what an open call adds to ``chars``.
+    _inflight_chars: dict[str, int] = field(default_factory=dict)
 
     def fold(self, events: Iterable[WfRunEvent]) -> None:
         for event in events:
@@ -76,12 +80,13 @@ class Journal:
             elif event.type == "call_result" and key is not None:
                 self.memo[key] = memo_outcome(db_queries.outcome_from_jsonb(event.payload))
                 self.inflight.pop(key, None)
-                self.chars += len(self.memo[key])
+                self.chars += len(self.memo[key]) - self._inflight_chars.pop(key, 0)
             elif event.type == "call_started" and key is not None:
                 self.agent_calls += event.payload.get("capability") == "agent"
                 if key not in self.memo:
                     self.inflight[key] = event
-                self.chars += len(json.dumps(event.payload))
+                    self._inflight_chars[key] = len(json.dumps(event.payload))
+                    self.chars += self._inflight_chars[key]
             elif event.type == "frontier_deferred" and key is not None:
                 self.deferred.add(key)
 
