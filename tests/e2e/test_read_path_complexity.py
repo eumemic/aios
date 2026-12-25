@@ -107,7 +107,7 @@ from aios.harness.sweep import (
     UNREACTED_ROWS_SQL,
 )
 from aios.models.events import REMINDER_EXCLUDE_SQL
-from tests.conftest import needs_docker
+from tests.conftest import SeededDatabases, needs_docker
 from tests.support import (
     find_predicate_mismatch_events_scan,
     find_unbounded_events_scan_over_seq,
@@ -143,7 +143,6 @@ async def seed_large_session(
     account_id: str,
     n_messages: int,
     *,
-    window_tokens: int,
     session_id: str = _SESSION_ID,
     n_lifecycle: int = 0,
 ) -> None:
@@ -332,10 +331,6 @@ async def seed_large_session(
         await conn.execute("ANALYZE events")
         await conn.execute("ANALYZE sessions")
 
-    # ``window_tokens`` is threaded through the module-level drop boundary the
-    # hot reads scan against; recorded on the object for the reads below.
-    _WINDOW_STATE["window_tokens"] = window_tokens
-
 
 async def _seed_append_phase_state(pool: asyncpg.Pool[Any], session_id: str = _SESSION_ID) -> None:
     """Populate the append/tool-result-phase scalar/lifecycle state on top of
@@ -387,52 +382,43 @@ async def _seed_append_phase_state(pool: asyncpg.Pool[Any], session_id: str = _S
         await conn.execute("ANALYZE sessions")
 
 
-# Small mutable box so the seed helper's ``window_tokens`` reaches the read
-# thunks without a global rebind (keeps the reads pure functions of the pool).
-_WINDOW_STATE: dict[str, int] = {"window_tokens": _N_LARGE * _DELTA // 2}
+async def _seed_slate(pool: asyncpg.Pool[Any]) -> None:
+    await seed_large_session(pool, _ACCOUNT_ID, _N_LARGE)
+    # Append/tool-result-phase state on top of the same slate (#1750).
+    await _seed_append_phase_state(pool)
 
 
 @pytest.fixture
-async def seeded_pool(aios_env: dict[str, str]) -> AsyncIterator[asyncpg.Pool[Any]]:
-    from aios.db.pool import create_pool
-
-    pool = await create_pool(aios_env["AIOS_DB_URL"], min_size=1, max_size=4)
-    # Small retained window (the drop boundary sits mid-slate) so the omission
-    # complement is a genuinely large omitted prefix — the shape the pre-fix
-    # count(*) / LAG WindowAgg scanned linearly.
-    await seed_large_session(pool, _ACCOUNT_ID, _N_LARGE, window_tokens=_N_LARGE * _DELTA // 2)
-    # Append/tool-result-phase state on top of the same slate (#1750).
-    await _seed_append_phase_state(pool)
-    try:
+async def seeded_pool(
+    aios_env: dict[str, str], seeded_databases: SeededDatabases
+) -> AsyncIterator[asyncpg.Pool[Any]]:
+    async with seeded_databases.copy(_seed_slate) as (pool, _):
         yield pool
-    finally:
-        await pool.close()
 
 
 _SESSION_ID_LIFECYCLE = "sess_readpath_1741_lifecycle"
 _N_LIFECYCLE = 4_000
 
 
-@pytest.fixture
-async def lifecycle_seeded_pool(aios_env: dict[str, str]) -> AsyncIterator[asyncpg.Pool[Any]]:
-    """A session whose lifecycle arm actually has rows to plan against (#1741)
-    — ``seeded_pool`` above seeds ``kind='message'`` only, so it never
-    exercises ``read_windowed_context_events``'s lifecycle UNION arm."""
-    from aios.db.pool import create_pool
-
-    pool = await create_pool(aios_env["AIOS_DB_URL"], min_size=1, max_size=4)
+async def _seed_lifecycle_slate(pool: asyncpg.Pool[Any]) -> None:
     await seed_large_session(
         pool,
         _ACCOUNT_ID,
         _N_LARGE,
-        window_tokens=_N_LARGE * _DELTA // 2,
         session_id=_SESSION_ID_LIFECYCLE,
         n_lifecycle=_N_LIFECYCLE,
     )
-    try:
+
+
+@pytest.fixture
+async def lifecycle_seeded_pool(
+    aios_env: dict[str, str], seeded_databases: SeededDatabases
+) -> AsyncIterator[asyncpg.Pool[Any]]:
+    """A session whose lifecycle arm actually has rows to plan against (#1741)
+    — ``seeded_pool`` above seeds ``kind='message'`` only, so it never
+    exercises ``read_windowed_context_events``'s lifecycle UNION arm."""
+    async with seeded_databases.copy(_seed_lifecycle_slate) as (pool, _):
         yield pool
-    finally:
-        await pool.close()
 
 
 # ─── the hot-path read registry (the gate-3 source of truth) ─────────────────
@@ -482,7 +468,10 @@ _OW_ROW_CEIL = _N_LARGE // 2 + 16
 
 
 def _drop() -> int:
-    return _WINDOW_STATE["window_tokens"]
+    """A drop boundary in the middle of ``seeded_pool``'s slate, so the omission
+    complement is a genuinely large omitted prefix — the shape the pre-fix
+    count(*) / LAG WindowAgg scanned linearly."""
+    return _N_LARGE * _DELTA // 2
 
 
 def _after_seq() -> int:
@@ -1182,25 +1171,16 @@ _TOOL_CALLS_BETWEEN = 20
 _ROWS_TOUCHED_BUDGET = 256
 
 
-@pytest.fixture
-async def tool_stimulus_pool(
-    aios_env: dict[str, str],
-) -> AsyncIterator[tuple[asyncpg.Pool[Any], int, int]]:
-    """``(pool, parent_seq, tool_seq)``. The tail rows go through
+async def _seed_tool_stimulus(pool: asyncpg.Pool[Any]) -> tuple[int, int]:
+    """Returns ``(parent_seq, tool_seq)``. The tail rows go through
     ``append_event``, so ``last_stimulus_seq`` and every running counter are
     the production values."""
-    from aios.db.pool import create_pool
     from aios.db.queries import append_event
     from aios.harness.reminders import reminder_event_data
     from tests.e2e.harness import assistant, tool_call
 
-    pool = await create_pool(aios_env["AIOS_DB_URL"], min_size=1, max_size=4)
     await seed_large_session(
-        pool,
-        _ACCOUNT_ID,
-        _N_TOOL_STIMULUS,
-        window_tokens=_N_TOOL_STIMULUS * _DELTA // 2,
-        session_id=_SESSION_ID_TOOL_STIMULUS,
+        pool, _ACCOUNT_ID, _N_TOOL_STIMULUS, session_id=_SESSION_ID_TOOL_STIMULUS
     )
     tail = [assistant(tool_calls=[tool_call("bash", call_id="tc_2575_parent")])]
     tail += [
@@ -1226,10 +1206,16 @@ async def tool_stimulus_pool(
             ).seq
             for data in tail
         ]
-    try:
-        yield pool, seqs[0], seqs[-2]
-    finally:
-        await pool.close()
+    return seqs[0], seqs[-2]
+
+
+@pytest.fixture
+async def tool_stimulus_pool(
+    aios_env: dict[str, str], seeded_databases: SeededDatabases
+) -> AsyncIterator[tuple[asyncpg.Pool[Any], int, int]]:
+    """``(pool, parent_seq, tool_seq)``"""
+    async with seeded_databases.copy(_seed_tool_stimulus) as (pool, (parent_seq, tool_seq)):
+        yield pool, parent_seq, tool_seq
 
 
 def _events_rows_touched(plan: dict[str, Any]) -> int:
@@ -1568,29 +1554,17 @@ class TestRegistryCompletenessGate:
 _M_REPEATS = 5
 
 
-@pytest.fixture
-async def two_scale_pool(aios_env: dict[str, str]) -> AsyncIterator[asyncpg.Pool[Any]]:
-    from aios.db.pool import create_pool
+async def _seed_two_scales(pool: asyncpg.Pool[Any]) -> None:
+    await seed_large_session(pool, _ACCOUNT_ID, _N_SMALL, session_id=_SESSION_ID_SMALL)
+    await seed_large_session(pool, _ACCOUNT_ID, _N_LARGE, session_id=_SESSION_ID)
 
-    pool = await create_pool(aios_env["AIOS_DB_URL"], min_size=1, max_size=4)
-    await seed_large_session(
-        pool,
-        _ACCOUNT_ID,
-        _N_SMALL,
-        window_tokens=_N_SMALL * _DELTA // 2,
-        session_id=_SESSION_ID_SMALL,
-    )
-    await seed_large_session(
-        pool,
-        _ACCOUNT_ID,
-        _N_LARGE,
-        window_tokens=_N_LARGE * _DELTA // 2,
-        session_id=_SESSION_ID,
-    )
-    try:
+
+@pytest.fixture
+async def two_scale_pool(
+    aios_env: dict[str, str], seeded_databases: SeededDatabases
+) -> AsyncIterator[asyncpg.Pool[Any]]:
+    async with seeded_databases.copy(_seed_two_scales) as (pool, _):
         yield pool
-    finally:
-        await pool.close()
 
 
 async def _time_read(

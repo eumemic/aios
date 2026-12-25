@@ -47,7 +47,7 @@ import asyncpg
 import pytest
 
 from aios.db.queries.events import _LATEST_CUMULATIVE_TOKENS_SQL, _RETAINED_CLASS_MASS_SQL
-from tests.conftest import needs_docker
+from tests.conftest import SeededDatabases, needs_docker
 from tests.support import find_unbounded_events_aggregates
 
 pytestmark = pytest.mark.docker
@@ -164,15 +164,11 @@ async def _seed_large_session(pool: asyncpg.Pool[Any]) -> None:
 
 
 @pytest.fixture
-async def seeded_pool(aios_env: dict[str, str]) -> AsyncIterator[asyncpg.Pool[Any]]:
-    from aios.db.pool import create_pool
-
-    pool = await create_pool(aios_env["AIOS_DB_URL"], min_size=1, max_size=4)
-    await _seed_large_session(pool)
-    try:
+async def seeded_pool(
+    aios_env: dict[str, str], seeded_databases: SeededDatabases
+) -> AsyncIterator[asyncpg.Pool[Any]]:
+    async with seeded_databases.copy(_seed_large_session) as (pool, _):
         yield pool
-    finally:
-        await pool.close()
 
 
 async def _explain(pool: asyncpg.Pool[Any], sql: str, *args: Any) -> dict[str, Any]:

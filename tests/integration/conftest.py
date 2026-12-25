@@ -30,6 +30,15 @@ if TYPE_CHECKING:
     from aios.harness.step_context import StepContext
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Under ``--dist=loadgroup``, keep the tests of a file on one worker, which then
+    prepares its database once. The eval gate's tests have nothing to share, and together
+    they would keep one worker busy for longer than the others need for all the rest."""
+    for item in items:
+        if item.path.name != "test_eval_gate.py":
+            item.add_marker(pytest.mark.xdist_group(item.path.name))
+
+
 async def seed_agent_env_session(
     pool: asyncpg.Pool[Any],
     *,

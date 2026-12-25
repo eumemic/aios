@@ -390,7 +390,7 @@ class TestEventTokenDelta:
         assert approx_tokens([rendered]) > approx_tokens([data])
 
     def test_delta_oversized(self) -> None:
-        data = {"role": "assistant", "content": "x" * 100_000}
+        data = {"role": "assistant", "content": "a word " * 15_000}
         assert self._delta("message", data) == approx_tokens([data])
 
     def test_delta_non_message_is_zero(self) -> None:
@@ -414,7 +414,7 @@ class TestPrecomputeEventAppend:
             "role": "tool",
             "tool_call_id": "tc_1",
             "name": "bash",
-            "content": "x" * 100_000,
+            "content": "a word " * 15_000,
         }
         # A tool event with an explicit ``tool_parent_channel`` does NO DB I/O:
         # the delta is pure ``approx_tokens([data])`` and the channel is echoed.

@@ -29,6 +29,7 @@ from typing import Any
 import asyncpg
 import pytest
 
+from aios.config import get_settings
 from aios.db.queries import (
     _clear_model_token_ratio_cache,
     append_event,
@@ -73,7 +74,8 @@ from aios.services.sessions import (
 from aios.services.wake import read_source_wake_depth
 from aios.tools.registry import registry
 from aios.tools.search_events import MAX_ROWS
-from tests.conftest import needs_docker
+from tests.conftest import SeededDatabases, needs_docker
+from tests.e2e.conftest import scripted_harness
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.support import events_rows_examined
 
@@ -299,30 +301,51 @@ async def _backfill_history(pool: asyncpg.Pool[Any], session_id: str) -> None:
         await conn.execute("ANALYZE sessions")
 
 
+async def _seed_long_session(pool: asyncpg.Pool[Any]) -> str:
+    async with scripted_harness(pool) as harness:
+        harness.script_model([assistant("hello")])
+        session = await harness.start(
+            "hi",
+            tool_specs=[
+                ToolSpec(
+                    type="custom",
+                    name=name,
+                    description="run by the client",
+                    input_schema={"type": "object", "properties": {}},
+                )
+                for name in ("client_tool", "lookup")
+            ],
+            preempt_policy="preempt",
+        )
+        await harness.run_until_idle(session.id)
+    await _backfill_history(pool, session.id)
+    return session.id
+
+
 @pytest.fixture
-async def long_session(harness: Harness) -> AsyncIterator[str]:
+async def aios_env(
+    aios_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, seeded_databases: SeededDatabases
+) -> AsyncIterator[dict[str, str]]:
+    """The environment of a database with the long session, for everything here."""
+    # What ``legacy_inference_env`` sets later on, for the scripted model's one reply.
+    monkeypatch.setenv("AIOS_INFERENCE_CREDENTIAL_POLICY", "legacy_env")
+    get_settings.cache_clear()
+    async with seeded_databases.copy_url(_seed_long_session) as (url, session_id):
+        monkeypatch.setenv("AIOS_DB_URL", url)
+        get_settings.cache_clear()
+        yield {**aios_env, "AIOS_DB_URL": url, "LONG_SESSION": session_id}
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+async def long_session(harness: Harness, aios_env: dict[str, str]) -> AsyncIterator[str]:
     async def lookup(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True}
 
     harness.register_tool("lookup", lookup)
-    harness.script_model([assistant("hello")])
-    session = await harness.start(
-        "hi",
-        tool_specs=[
-            ToolSpec(
-                type="custom",
-                name="client_tool",
-                description="run by the client",
-                input_schema={"type": "object", "properties": {}},
-            ),
-        ],
-        preempt_policy="preempt",
-    )
-    await harness.run_until_idle(session.id)
-    await _backfill_history(runtime.require_pool(), session.id)
-    # The first step cached a fit from before there was any history to sample.
+    # A fit cached from before there was any history to sample.
     _clear_model_token_ratio_cache()
-    yield session.id
+    yield aios_env["LONG_SESSION"]
     _clear_model_token_ratio_cache()
 
 
