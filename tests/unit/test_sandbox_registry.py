@@ -1090,13 +1090,12 @@ class TestStaleHandleDetection:
 
         Ordering that makes this load-bearing: ``bash_handler`` calls
         ``get_or_provision`` and only THEN snapshots the memory mounts for
-        its post-exec reconcile. The mounts cache is populated once at step
-        start (``loop.py``) and is NOT repopulated by provisioning. If the
-        stale-handle recycle cleared it, the bash reconcile's before/after
-        diff would see no mounts and silently drop every memory-store write
-        the command made. So a recycle inside get_or_provision must leave
-        the session caches intact (the fresh sandbox re-mounts the same
-        host dirs).
+        its post-exec reconcile. If the mounts cache were empty by then, the
+        reconcile's before/after diff would see no mounts and silently drop
+        every memory-store write the command made. Provisioning fills that
+        cache from its plan, but nothing refills the read shas. So a recycle
+        inside get_or_provision must leave the session caches intact (the
+        fresh sandbox re-mounts the same host dirs).
         """
         runtime._session_memory_mounts.clear()
         runtime._session_read_shas.clear()
@@ -1116,7 +1115,11 @@ class TestStaleHandleDetection:
                 patch("aios.harness.runtime.require_tool_broker", lambda: broker),
                 patch(
                     "aios.sandbox.registry.build_spec_from_session",
-                    AsyncMock(return_value=_provisioning_plan("sess_X")),
+                    AsyncMock(
+                        return_value=dataclasses.replace(
+                            _provisioning_plan("sess_X"), memory_echoes=[echo]
+                        )
+                    ),
                 ),
                 patch("aios.sandbox.registry.install_egress_ca", AsyncMock()),
                 patch("aios.sandbox.registry.install_packages", AsyncMock()),

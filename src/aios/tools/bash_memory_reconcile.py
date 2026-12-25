@@ -751,6 +751,15 @@ async def _reconcile_db_phase(
             # as unread.
             record_read(store_id, store_path, existing.content_sha256)
             continue
+        elif raw != await asyncio.to_thread(
+            _read_candidate, memory_store_host_dir(store_id) / store_path.removeprefix("/")
+        ):
+            # Someone has written it again since the scan. ``content`` is out of date, and
+            # they record theirs.
+            warnings.append(
+                f"skipped {store_path!r} in store {store_id}: it changed again before it was saved"
+            )
+            continue
         else:
             # update_memory mirrors to the host as create_memory does.
             # Passing existing.content_sha256 as precondition guards

@@ -938,6 +938,27 @@ class TestRecordedMemoryWrites:
         mocks[prefix + "create_memory"].assert_not_awaited()
         assert mocks[prefix + "update_memory"].await_count == updates
 
+    async def test_an_out_of_date_copy_never_replaces_a_newer_one(self, store: Path) -> None:
+        """Someone else writes the file, and records it, between our scan and our save."""
+        from aios.tools.bash_memory_reconcile import recorded_memory_writes
+
+        mocks = self._service(existing="newer")
+        prefix = "aios.tools.bash_memory_reconcile.memory_service."
+        recorded = mocks[prefix + "get_memory_by_path"].return_value
+
+        def they_write(*_args: Any, **_kwargs: Any) -> Any:
+            (store / "new.md").write_text("newer")
+            return recorded
+
+        mocks[prefix + "get_memory_by_path"].side_effect = they_write
+        with _patch_all(mocks):
+            async with recorded_memory_writes(SESSION_ID, seen_by_model=True) as warnings:
+                (store / "new.md").write_text("fresh")
+
+        mocks[prefix + "update_memory"].assert_not_awaited()
+        assert "changed again" in warnings[0]
+        assert runtime.get_read_sha(SESSION_ID, STORE_A, "/new.md") is None
+
     async def test_what_was_written_before_a_failure_is_recorded(self, store: Path) -> None:
         from aios.tools.bash_memory_reconcile import recorded_memory_writes
 

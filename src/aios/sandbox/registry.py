@@ -736,6 +736,12 @@ class SandboxRegistry:
             # operator-caused wipes). §5.9.
             resumed_from_snapshot=handle.snapshot_image is not None,
         )
+        # Teardown forgets these and the next step reads them again, but a trigger's
+        # command can be the first thing to use the new sandbox. Without them, what it
+        # writes to memory is not recorded.
+        from aios.harness import runtime
+
+        runtime.set_session_memory_mounts(session_id, plan.memory_echoes)
         return handle
 
     # ── workflow-run sandboxes (#988) ────────────────────────────────────────

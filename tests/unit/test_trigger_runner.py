@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -10,8 +10,14 @@ import pytest
 
 from aios.db import queries
 from aios.harness import runtime, trigger_runner
+from aios.models.environments import UnrestrictedNetworking
+from aios.models.memory_stores import MemoryStoreResourceEcho
 from aios.models.triggers import SandboxCommandAction, WakeOwnerAction
+from aios.sandbox.backends.base import CommandResult, Mount, SandboxSpec
+from aios.sandbox.registry import SandboxRegistry
+from aios.sandbox.spec import ProvisioningPlan
 from aios.sandbox.tool_broker import ToolBroker
+from tests.helpers.sandbox import FakeBackend
 
 
 @pytest.mark.asyncio
@@ -40,31 +46,67 @@ async def test_sandbox_observation_is_finished_on_cancellation(
 
 @pytest.mark.asyncio
 async def test_what_a_scheduled_command_writes_to_memory_is_recorded(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """It stayed on the host's disk only: not searchable, without history, and lost if
-    the mount was ever rebuilt from the database."""
-    steps: list[object] = []
+    """The session is idle, as it is for most scheduled jobs: no sandbox, and nothing
+    in this worker that says it has a memory mount."""
+    session_id = "sess_01IDLE"
+    echo = MemoryStoreResourceEcho(
+        memory_store_id="memstore_1",
+        access="read_write",
+        instructions="",
+        name="notes",
+        description="",
+        mount_path="/mnt/memory/notes",
+    )
+    (tmp_path / ".materialized").touch()
 
-    @asynccontextmanager
-    async def recorded(session_id: str, *, seen_by_model: bool) -> AsyncIterator[list[str]]:
-        steps.append(("before", session_id, seen_by_model))
-        yield []
-        steps.append("recorded")
+    class Backend(FakeBackend):
+        async def exec(self, *_args: object, **_kwargs: object) -> CommandResult:
+            (tmp_path / "digest.md").write_text("three new tickets")
+            return CommandResult(0, "", "", timed_out=False, truncated=False)
 
-    async def execute(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        steps.append("ran")
-        return SimpleNamespace(timed_out=False, exit_code=0, stdout="", stderr="")
-
-    registry = Mock(get_or_provision=AsyncMock(), exec=execute)
+    plan = ProvisioningPlan(
+        spec=SandboxSpec(
+            session_id=session_id,
+            instance_id="inst_TEST",
+            workspace=Mount(host_path=tmp_path, sandbox_path="/workspace"),
+            extra_mounts=(),
+            environment={},
+            labels={},
+            network_policy=UnrestrictedNetworking(),
+            host_gateway_alias=None,
+            image="aios-sandbox:test",
+        ),
+        env_config=None,
+        memory_echoes=[echo],
+        github_echoes=[],
+        git_proxy=None,
+        env_var_credentials=(),
+    )
+    registry = SandboxRegistry(backend=Backend())
+    create = AsyncMock(return_value=Mock(content_sha256="sha"))
+    reconcile = "aios.tools.bash_memory_reconcile."
+    for target, value in {
+        "aios.sandbox.registry.build_spec_from_session": AsyncMock(return_value=plan),
+        "aios.sandbox.registry.install_egress_ca": AsyncMock(),
+        "aios.sandbox.registry.install_packages": AsyncMock(),
+        "aios.services.sessions.append_event": AsyncMock(),
+        reconcile + "memory_store_host_dir": Mock(return_value=tmp_path),
+        reconcile + "sessions_service.load_session_account_id": AsyncMock(return_value="acc_1"),
+        reconcile + "memory_service.get_memory_by_path": AsyncMock(return_value=None),
+        reconcile + "memory_service.create_memory": create,
+    }.items():
+        monkeypatch.setattr(target, value)
+    monkeypatch.setattr(registry, "_publish_session_egress", AsyncMock())
     monkeypatch.setattr(runtime, "require_pool", Mock(return_value=Mock()))
     monkeypatch.setattr(runtime, "require_sandbox_registry", Mock(return_value=registry))
     monkeypatch.setattr(runtime, "require_tool_broker", Mock(return_value=ToolBroker()))
-    monkeypatch.setattr(trigger_runner, "recorded_memory_writes", recorded)
+    monkeypatch.setattr(runtime, "_session_memory_mounts", {})
     trigger = SimpleNamespace(
         id="trigger-1",
-        name="tidy-notes",
-        owner=queries.SessionOwner(session_id="session-1", archived_at=None, parent_run_id=None),
+        name="daily-digest",
+        owner=queries.SessionOwner(session_id=session_id, archived_at=None, parent_run_id=None),
     )
 
     status, *_ = await trigger_runner._run_sandbox_command(
@@ -73,7 +115,12 @@ async def test_what_a_scheduled_command_writes_to_memory_is_recorded(
     )
 
     assert status == "ok"
-    assert steps == [("before", "session-1", False), "ran", "recorded"]
+    create.assert_awaited_once()
+    assert create.await_args is not None
+    assert create.await_args.kwargs["path"] == "/digest.md"
+    assert create.await_args.kwargs["content"] == "three new tickets"
+    # The model has not seen it, so it may not overwrite it without reading it.
+    assert runtime.get_read_sha(session_id, "memstore_1", "/digest.md") is None
 
 
 @pytest.mark.asyncio
