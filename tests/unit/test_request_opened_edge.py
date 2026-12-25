@@ -359,3 +359,26 @@ def test_append_request_opened_summary_is_additive() -> None:
     func_src = _src(sessions_q.append_request_opened)
     assert 'data["summary"] = summary' in func_src
     assert "if summary is not None" in func_src
+
+
+def test_only_session_creation_opens_an_unawaited_edge() -> None:
+    """An unawaited edge is always its session's FIRST: the one writer that can
+    pass ``awaited`` as anything but ``True`` is ``create_child_session``, which
+    does so while inserting the session. ``_WAKE_PRIORITY_CONTEXT_SQL`` relies on
+    this to skip the history below the scan floor; a second such writer would be
+    invisible there, so it must be handled there first."""
+    writers = {
+        func.name
+        for func in ast.walk(ast.parse(inspect.getsource(sessions_svc)))
+        if isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef)
+        for call in ast.walk(func)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "append_request_opened"
+        and any(
+            kw.arg == "awaited"
+            and not (isinstance(kw.value, ast.Constant) and kw.value.value is True)
+            for kw in call.keywords
+        )
+    }
+    assert writers == {"create_child_session"}

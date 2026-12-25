@@ -1227,6 +1227,23 @@ def confirmed_unresolved_predicate(alias: str, age_param: str) -> str:
     )
 
 
+# Assistant turns containing any of the given tool calls, oldest first. ``$3`` is
+# one ``[{"id": ...}]`` containment probe per call, served by
+# ``events_asst_tool_calls_gin_idx``. Deliberately no ``data ? 'tool_calls'``
+# term (containment already implies it): with it, ``events_assistant_tool_calls_idx``
+# qualifies, whose size Postgres underestimates about 900x on a large session.
+_ASST_TURNS_BY_CALL_ID_SQL = """
+    SELECT a.data->'tool_calls' AS tool_calls
+      FROM events a
+     WHERE a.session_id = $1
+       AND a.account_id = $2
+       AND a.kind = 'message'
+       AND a.role = 'assistant'
+       AND a.data->'tool_calls' @> ANY($3::jsonb[])
+     ORDER BY a.seq ASC
+"""
+
+
 async def list_confirmed_unresolved_tool_calls(
     conn: asyncpg.Connection[Any],
     session_id: str,
@@ -1274,46 +1291,45 @@ async def list_confirmed_unresolved_tool_calls(
     or simply isn't the latest assistant, is still recovered (#737).  The
     ``NOT EXISTS`` result guard means one whose result has itself scrolled out
     is not re-dispatched (no duplicate ``tool_result``; CLAUDE.md invariant
-    #4).  The parent-assistant join reuses ``events_assistant_tool_calls_idx``;
-    the result check reuses ``events_tool_result_idx``.
+    #4).  The parent lookup seeks ``events_asst_tool_calls_gin_idx``; the result
+    check reuses ``events_tool_result_idx``.
     """
-    rows = await conn.fetch(
+    # Two reads, not one join. This runs on every step and almost always finds
+    # nothing confirmed, which the first read settles from a tiny partial index.
+    # As one statement the planner was free to start from the parent side and
+    # walk every tool-calling assistant turn in the session (3 s+ per step on
+    # the largest ones) to join it against zero confirmations.
+    confirmed = await conn.fetch(
         f"""
-        SELECT a.seq AS asst_seq,
-               lc.data->>'tool_call_id' AS tool_call_id,
-               a.data->'tool_calls' AS tool_calls
+        SELECT lc.data->>'tool_call_id' AS tool_call_id
           FROM events lc
-          JOIN events a
-            ON a.session_id = lc.session_id
-           AND a.account_id = lc.account_id
-           AND a.kind = 'message'
-           AND a.role = 'assistant'
-           AND a.data ? 'tool_calls'
-           AND a.data->'tool_calls' @> jsonb_build_array(
-                 jsonb_build_object('id', lc.data->>'tool_call_id'))
          WHERE lc.session_id = $1
            AND lc.account_id = $2
            AND {confirmed_unresolved_predicate("lc", "$3")}
-         ORDER BY a.seq ASC
         """,
         session_id,
         account_id,
         max_age_seconds if max_age_seconds is not None else _AGE_UNBOUNDED_SECONDS,
     )
+    unresolved = {r["tool_call_id"] for r in confirmed if r["tool_call_id"]}
+    if not unresolved:
+        return []
+    rows = await conn.fetch(
+        _ASST_TURNS_BY_CALL_ID_SQL,
+        session_id,
+        account_id,
+        [json.dumps([{"id": tool_call_id}]) for tool_call_id in sorted(unresolved)],
+    )
     out: list[dict[str, Any]] = []
-    seen: set[str] = set()
     for row in rows:
-        tool_call_id: str = row["tool_call_id"]
-        if tool_call_id in seen:
-            continue
         tool_calls = row["tool_calls"]
         if not isinstance(tool_calls, list):
             continue
         for tc in tool_calls:
-            if isinstance(tc, dict) and tc.get("id") == tool_call_id:
-                seen.add(tool_call_id)
+            if isinstance(tc, dict) and tc.get("id") in unresolved:
+                # First (oldest) parent wins if an id was ever reused.
+                unresolved.discard(tc["id"])
                 out.append(tc)
-                break
     return out
 
 
@@ -3151,35 +3167,42 @@ async def find_latest_model_workflow_park(
 # what restricts the outer scan there; the two ``NOT EXISTS`` anti-joins are served
 # by the companion ``model_workflow_harvest_end`` / ``model_workflow_harvest``
 # partial indexes added in the same migration.
-UNHARVESTED_MODEL_DISPATCH_PARKS_SQL = (
-    "SELECT DISTINCT ON (p.session_id) p.session_id, p.account_id, "
-    "    p.data->>'run_id' AS run_id "
-    "FROM events p "
-    "WHERE p.kind = 'span' AND p.data->>'event' = 'model_workflow_park' "
-    "{scope_clause} "
-    # not yet folded (consumed)
-    "AND NOT EXISTS ("
-    "    SELECT 1 FROM events c "
-    "    WHERE c.session_id = p.session_id AND c.account_id = p.account_id "
-    "    AND c.kind = 'span' AND c.data->>'event' = 'model_workflow_harvest_end' "
-    "    AND c.data->>'run_id' = p.data->>'run_id'"
-    ") "
-    # not yet harvested (the run's terminal state was never written back)
-    "AND NOT EXISTS ("
-    "    SELECT 1 FROM events h "
-    "    WHERE h.session_id = p.session_id AND h.account_id = p.account_id "
-    "    AND h.kind = 'span' AND h.data->>'event' = 'model_workflow_harvest' "
-    "    AND h.data->>'run_id' = p.data->>'run_id'"
-    ") "
-    "AND p.data->>'run_id' IS NOT NULL "
-    # the run was launched: a park is recorded BEFORE its run is created (#2469), and a
-    # park whose run was never created is relaunched by the session step, not harvested
-    "AND EXISTS ("
-    "    SELECT 1 FROM wf_runs r "
-    "    WHERE r.id = p.data->>'run_id' AND r.account_id = p.account_id"
-    ") "
-    "ORDER BY p.session_id, p.seq DESC"
-)
+UNHARVESTED_MODEL_DISPATCH_PARKS_SQL = """
+    SELECT DISTINCT ON (p.session_id) p.session_id, p.account_id, p.run_id
+      FROM (
+            -- Barrier: read the (tiny) park index first. Postgres estimates the
+            -- parks at 0.5% of all spans, and flattened it would plan the whole
+            -- lookup, parallel workers included, for thousands of rows per session.
+            SELECT ev.session_id, ev.account_id, ev.seq, ev.data->>'run_id' AS run_id
+              FROM events ev
+             WHERE ev.kind = 'span'
+               AND ev.data->>'event' = 'model_workflow_park'
+               {scope_clause}
+            OFFSET 0
+           ) p
+     WHERE p.run_id IS NOT NULL
+       -- not yet folded (consumed)
+       AND NOT EXISTS (
+            SELECT 1 FROM events c
+             WHERE c.session_id = p.session_id AND c.account_id = p.account_id
+               AND c.kind = 'span' AND c.data->>'event' = 'model_workflow_harvest_end'
+               AND c.data->>'run_id' = p.run_id
+            OFFSET 0)
+       -- not yet harvested (the run's terminal state was never written back)
+       AND NOT EXISTS (
+            SELECT 1 FROM events h
+             WHERE h.session_id = p.session_id AND h.account_id = p.account_id
+               AND h.kind = 'span' AND h.data->>'event' = 'model_workflow_harvest'
+               AND h.data->>'run_id' = p.run_id
+            OFFSET 0)
+       -- the run was launched: a park is recorded BEFORE its run is created (#2469), and
+       -- a park whose run was never created is relaunched by the session step, not harvested
+       AND EXISTS (
+            SELECT 1 FROM wf_runs r
+             WHERE r.id = p.run_id AND r.account_id = p.account_id
+            OFFSET 0)
+     ORDER BY p.session_id, p.seq DESC
+"""
 
 
 async def find_unharvested_model_dispatch_parks(
@@ -3216,7 +3239,7 @@ async def find_unharvested_model_dispatch_parks(
     park/harvest pair keys off the run id and a session owes at most one parked inference
     at a time, so the latest un-consumed, un-harvested park is the only stranded one.
     """
-    scope_clause = "AND p.session_id = $1" if session_id else ""
+    scope_clause = "AND ev.session_id = $1" if session_id else ""
     params: list[Any] = [session_id] if session_id else []
     rows = await conn.fetch(
         UNHARVESTED_MODEL_DISPATCH_PARKS_SQL.format(scope_clause=scope_clause),

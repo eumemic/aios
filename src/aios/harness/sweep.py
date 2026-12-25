@@ -172,17 +172,36 @@ _EMPTY_SURFACE = _SweepAgentSurface(tools=[], http_servers=[], ssh_servers=[])
 # only reads ``tool_calls`` + ``created_at`` + ``seq``) rather than the whole
 # JSONB payload, bounding bytes-per-row for the rare very-old legitimately-
 # waiting call whose batch survives the floor.
+#
+# Plan shape (shared by every floor-bounded read below, and by the watermark
+# read ``_UNREACTED_ROWS_TEMPLATE``): the query is DRIVEN FROM ``sessions`` and
+# reaches ``events`` only through a ``LATERAL`` whose index range carries both
+# ``session_id`` and the ``seq`` bound. ``OFFSET 0`` stops Postgres flattening
+# it back into a plain join, where the bound is just another join filter it may
+# apply last. That choice is a cost estimate, and on a multi-million-event
+# session it is a coin toss: with the plain join, a routine ``ANALYZE`` flipped
+# these reads from milliseconds to >30 s and stopped the session answering.
+#
+# Only ``kind`` and the ``seq`` bound go inside the barrier. A ``role`` /
+# ``data->>...`` filter in there would match a narrower partial index that has
+# no ``seq`` column (``events_tool_result_idx``), which costs the same on paper
+# and walks every tool result the session ever produced.
 GHOST_ASST_SQL = f"""
-    SELECT e.session_id, e.seq, e.data->'tool_calls' AS tool_calls, e.created_at
-      FROM events e
-      JOIN sessions s ON s.id = e.session_id
+    SELECT s.id AS session_id, e.seq, e.tool_calls, e.created_at
+      FROM sessions s
+     CROSS JOIN LATERAL (
+            SELECT ev.seq, ev.role, ev.data->'tool_calls' AS tool_calls, ev.created_at
+              FROM events ev
+             WHERE ev.session_id = s.id
+               AND ev.kind = 'message'
+               AND ev.seq >= s.open_tool_call_floor_seq
+            OFFSET 0
+           ) e
      WHERE s.archived_at IS NULL
        AND s.open_tool_call_count > 0
        AND NOT {session_errored_predicate("s")}
-       AND e.kind = 'message'
        AND e.role = 'assistant'
-       AND jsonb_array_length(COALESCE(NULLIF(e.data->'tool_calls', 'null'::jsonb), '[]'::jsonb)) > 0
-       AND e.seq >= s.open_tool_call_floor_seq
+       AND jsonb_array_length(COALESCE(NULLIF(e.tool_calls, 'null'::jsonb), '[]'::jsonb)) > 0
        {{scope_clause}}
 """
 
@@ -236,25 +255,42 @@ _GHOST_LIFECYCLE_SQL_UNBOUNDED_FALLBACK = """
 # scan (dropped along with its batch, not "falsely resolved" — it was never a
 # candidate in the first place).
 GHOST_RESULT_ROWS_SQL = """
-    SELECT e.session_id, e.data->>'tool_call_id' AS tool_call_id
-      FROM events e
-      JOIN sessions s ON s.id = e.session_id
-     WHERE e.session_id = ANY($1::text[])
-       AND e.kind = 'message'
+    SELECT s.id AS session_id, e.tool_call_id
+      FROM sessions s
+     CROSS JOIN LATERAL (
+            SELECT ev.role, ev.data->>'tool_call_id' AS tool_call_id
+              FROM events ev
+             WHERE ev.session_id = s.id
+               AND ev.kind = 'message'
+               AND ev.seq >= s.open_tool_call_floor_seq
+            OFFSET 0
+           ) e
+     WHERE s.id = ANY($1::text[])
        AND e.role = 'tool'
-       AND e.seq >= s.open_tool_call_floor_seq
 """
 
 GHOST_LIFECYCLE_SQL = """
-    SELECT e.session_id, e.data->>'tool_call_id' AS tool_call_id
-      FROM events e
-      JOIN sessions s ON s.id = e.session_id
-     WHERE e.session_id = ANY($1::text[])
-       AND e.kind = 'lifecycle'
-       AND e.data->>'event' = 'tool_confirmed'
-       AND e.data->>'result' = 'allow'
-       AND e.seq >= s.open_tool_call_floor_seq
+    SELECT s.id AS session_id, e.tool_call_id
+      FROM sessions s
+     CROSS JOIN LATERAL (
+            SELECT ev.data->>'event' AS event,
+                   ev.data->>'result' AS result,
+                   ev.data->>'tool_call_id' AS tool_call_id
+              FROM events ev
+             WHERE ev.session_id = s.id
+               AND ev.kind = 'lifecycle'
+               AND ev.seq >= s.open_tool_call_floor_seq
+            OFFSET 0
+           ) e
+     WHERE s.id = ANY($1::text[])
+       AND e.event = 'tool_confirmed'
+       AND e.result = 'allow'
 """
+
+# The assistant batches that can still hold an open call, for a given session
+# set: ghost repair's own scan, scoped by array. Read by the dispatch-narrowing
+# branch of ``_filter_incomplete_batches`` (#1710).
+OPEN_CANDIDATES_ASST_SQL = GHOST_ASST_SQL.format(scope_clause="AND s.id = ANY($1::text[])")
 
 # Per-session agent surface (tools + http_servers + ssh_servers) for the
 # disposition classifier. LEFT JOIN agent_versions to respect version pinning;
@@ -382,8 +418,8 @@ CONFIRMED_ROWS_FLOORED_SQL = f"""
 # The reaction watermark — ``MAX(COALESCE(reacting_to, seq))`` over assistant
 # messages — lives in exactly ONE writable place: the ``last_reacted_seq``
 # UPDATE in ``append_event`` (db/queries/events.py), seeded once by migration
-# 0066's backfill. This gate consumes that maintained scalar directly via a
-# JOIN; it does NOT recompute the watermark. Re-deriving the formula here (the
+# 0066's backfill. This gate consumes that maintained scalar directly (read off
+# the driving ``sessions`` row); it does NOT recompute the watermark. Re-deriving the formula here (the
 # pre-#1080 ``session_max_reacting`` CTE) re-introduces the #155-class drift
 # the deletion in #1080 foreclosed — keep this an equality JOIN, not a CTE.
 # Every unreacted tool result counts (matching the scalar gate's ``is_stimulus``
@@ -395,15 +431,33 @@ CONFIRMED_ROWS_FLOORED_SQL = f"""
 # definition); exclude them here too or a reminder past the watermark would
 # defeat the incomplete-batch filter below, and a quiet result would wake the
 # session it was written to leave idle.
+#
+# Plan shape (#2625): the query is DRIVEN FROM the requested ``sessions`` rows
+# (``s.id = ANY($1)`` on the primary key — once per distinct id, so duplicate
+# requested ids never duplicate output) and reads each session's events through
+# a correlated ``LATERAL`` whose index range carries BOTH ``e.session_id = s.id``
+# AND ``e.seq > <watermark>``. The ``OFFSET 0`` is an optimization barrier: the
+# planner cannot pull the subquery up and re-flatten it into a plain join, so it
+# cannot regress to the pre-#2625 production plan — scan the whole session's
+# message history off ``events_session_message_seq_idx``, evaluate the JSONB
+# metadata exclusion on every row (~222k estimated on a 2.3M-event session) and
+# only THEN apply ``seq > last_reacted_seq`` as a join filter against an inner
+# ``sessions`` scan, which blew the statement timeout. The JSONB exclusion runs
+# OUTSIDE the barrier, i.e. only over the bounded unreacted tail.
 _UNREACTED_ROWS_TEMPLATE = f"""
     SELECT e.session_id, e.role, e.data->>'tool_call_id' AS tool_call_id
-      FROM events e
-      JOIN sessions s ON s.id = e.session_id
-     WHERE e.session_id = ANY($1::text[])
-       AND e.kind = 'message'
-       AND e.role <> 'assistant'
+      FROM sessions s
+     CROSS JOIN LATERAL (
+            SELECT e.data, e.session_id, e.role
+              FROM events e
+             WHERE e.session_id = s.id
+               AND e.kind = 'message'
+               AND e.seq > {{watermark_expr}}
+               AND e.role <> 'assistant'
+            OFFSET 0
+           ) e
+     WHERE s.id = ANY($1::text[])
        AND {NON_STIMULUS_EXCLUDE_SQL.format(col="e.data")}
-       AND e.seq > {{watermark_expr}}
 """
 
 UNREACTED_ROWS_SQL = _UNREACTED_ROWS_TEMPLATE.format(watermark_expr="s.last_reacted_seq")
@@ -428,7 +482,7 @@ UNREACTED_ROWS_FLOORED_SQL = _UNREACTED_ROWS_TEMPLATE.format(
 # batch's ids are fully covered by tool results.
 #
 # The pre-#1729 queries fetched the session's ENTIRE lifetime history — every
-# ``role='tool'`` message ever (``ALL_RESULT_ROWS_SQL``) and every assistant
+# ``role='tool'`` message ever and every assistant
 # message with tool_calls ever, WITH FULL ``data`` PAYLOAD (``ALL_ASST_ROWS_SQL``:
 # 126 MB of JSONB observed on the largest session). All of it was pulled over
 # the wire and JSON-decoded row-by-row on the worker event loop on EVERY full
@@ -468,41 +522,6 @@ BATCH_RESULT_ROWS_SQL = """
        AND e.kind = 'message'
        AND e.role = 'tool'
        AND e.data->>'tool_call_id' = ANY($2::text[])
-"""
-
-# ``ALL_RESULT_ROWS_SQL`` — every ``role='tool'`` result across a session set.
-# Retained for GHOST REPAIR (``find_and_repair_ghosts``), where the session set
-# is already bounded upstream by ``GHOST_ASST_SQL``'s ``open_tool_call_count > 0``
-# gate (migration 0066) — a fully-resolved session contributes zero rows. The
-# batch filter (#1729) no longer uses this for the has-unreacted path: it
-# fetches results per session and bounded to specific batch ids via
-# ``BATCH_RESULT_ROWS_SQL``. It IS reused by the dispatch-narrowing branch
-# (#1710, ``OPEN_CANDIDATES_ASST_SQL`` below) for the same reason ghost repair
-# reuses it: that branch's session set is already bounded to the handful of
-# sids with no unreacted events and no in-flight task.
-ALL_RESULT_ROWS_SQL = """
-    SELECT e.session_id, e.data->>'tool_call_id' AS tool_call_id
-      FROM events e
-     WHERE e.session_id = ANY($1::text[])
-       AND e.kind = 'message'
-       AND e.role = 'tool'
-"""
-
-# ``OPEN_CANDIDATES_ASST_SQL`` — assistant-with-tool_calls events for the
-# dispatch-narrowing branch of ``_filter_incomplete_batches`` (#1710). Scoped
-# to the caller-supplied session set (already narrowed to sids with an empty
-# unreacted set and no in-flight task — typically a handful per sweep) and
-# further bounded by ``open_tool_call_count > 0``, mirroring ``GHOST_ASST_SQL``:
-# a fully-resolved session contributes zero rows.
-OPEN_CANDIDATES_ASST_SQL = """
-    SELECT e.session_id, e.data
-      FROM events e
-      JOIN sessions s ON s.id = e.session_id
-     WHERE e.session_id = ANY($1::text[])
-       AND s.open_tool_call_count > 0
-       AND e.kind = 'message'
-       AND e.role = 'assistant'
-       AND jsonb_array_length(COALESCE(NULLIF(e.data->'tool_calls', 'null'::jsonb), '[]'::jsonb)) > 0
 """
 
 # Sessions currently in the terminal "errored" state, derived from the
@@ -752,7 +771,7 @@ async def find_and_repair_ghosts(
     """
     in_flight = inflight_tool_registry.all_in_flight_tool_call_ids()
 
-    scope_clause = "AND e.session_id = $1" if session_id else ""
+    scope_clause = "AND s.id = $1" if session_id else ""
     scope_params: list[Any] = [session_id] if session_id else []
 
     # Rollout ordering fail-closed guard (#1746): ``aios-worker`` boots
@@ -1659,15 +1678,18 @@ async def _filter_incomplete_batches(
         # cannot progress. False-negative-safe: no preempt → the step
         # completes → the composed sweep handles the ghost as today.
         if empty_no_inflight and preempt_floor is None:
-            all_result_rows = await conn.fetch(ALL_RESULT_ROWS_SQL, empty_no_inflight)
+            # The same two floor-bounded reads ghost repair uses. Every OPEN call
+            # sits at or above ``open_tool_call_floor_seq``, and so does its
+            # result if one lands, so the floor loses nothing here either.
+            result_rows = await conn.fetch(GHOST_RESULT_ROWS_SQL, empty_no_inflight)
             results_by_sid: dict[str, set[str]] = {}
-            for r in all_result_rows:
+            for r in result_rows:
                 results_by_sid.setdefault(r["session_id"], set()).add(r["tool_call_id"])
 
             asst_rows = await conn.fetch(OPEN_CANDIDATES_ASST_SQL, empty_no_inflight)
-            asst_by_sid: dict[str, list[dict[str, Any]]] = {}
+            asst_by_sid: dict[str, list[list[dict[str, Any]]]] = {}
             for r in asst_rows:
-                asst_by_sid.setdefault(r["session_id"], []).append(r["data"])
+                asst_by_sid.setdefault(r["session_id"], []).append(r["tool_calls"] or [])
 
             # Agent surface + confirmed-``allow`` ids for the dispatch
             # classifier. The classifier reads only ``.tools``/``.http_servers``
@@ -1694,7 +1716,7 @@ async def _filter_incomplete_batches(
 
 def _open_candidates_for(
     sid: str,
-    asst_by_sid: dict[str, list[dict[str, Any]]],
+    asst_by_sid: dict[str, list[list[dict[str, Any]]]],
     results_by_sid: dict[str, set[str]],
     in_flight: set[str],
 ) -> list[_Candidate]:
@@ -1709,8 +1731,8 @@ def _open_candidates_for(
     """
     result_ids = results_by_sid.get(sid, set())
     open_calls: list[_Candidate] = []
-    for asst_data in asst_by_sid.get(sid, []):
-        for tc in asst_data.get("tool_calls") or []:
+    for tool_calls in asst_by_sid.get(sid, []):
+        for tc in tool_calls:
             tcid = tc.get("id")
             if not tcid or tcid in result_ids or tcid in in_flight:
                 continue

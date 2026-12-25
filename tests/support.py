@@ -100,6 +100,28 @@ def plan_nodes(plan_node: dict[str, Any]) -> list[dict[str, Any]]:
     return nodes
 
 
+def events_rows_examined(plan_node: dict[str, Any]) -> int:
+    """``events`` rows an executed plan (EXPLAIN ANALYZE) examined, over every loop.
+
+    Emitted rows plus those a filter or a lossy-bitmap recheck discarded, and the
+    entries read from ``events`` indexes by bitmap index scans (those nodes name
+    no relation, and the heap node above them only counts what survived).
+    """
+    examined = 0.0
+    for node in plan_nodes(plan_node):
+        if node.get("Relation Name") == "events" or (
+            node.get("Node Type") == "Bitmap Index Scan"
+            and str(node.get("Index Name", "")).startswith("events_")
+        ):
+            per_loop = (
+                node.get("Actual Rows", 0)
+                + node.get("Rows Removed by Filter", 0)
+                + node.get("Rows Removed by Index Recheck", 0)
+            )
+            examined += per_loop * node.get("Actual Loops", 1)
+    return int(examined)
+
+
 def _collect_scan_relations(node: dict[str, Any]) -> list[dict[str, Any]]:
     """All scan nodes at/under ``node`` that name a ``Relation Name``."""
     out: list[dict[str, Any]] = []

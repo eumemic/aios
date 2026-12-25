@@ -517,21 +517,41 @@ _PREEMPT_GATE_SQL = "SELECT last_event_seq, last_stimulus_seq FROM sessions WHER
 # a preempt span is sequenced after the stimulus that triggered it, so it can
 # lie above the eventual assistant's ``reacting_to`` while still belonging to
 # the completed turn.
+#
+# Same plan shape as the sweep's floor-bounded reads (see ``GHOST_ASST_SQL``):
+# driven from the ``sessions`` row, with the tail read behind an ``OFFSET 0``
+# barrier so its ``seq`` bound is always part of the index range. Written as a
+# plain ``seq > (SELECT max(...))`` the bound's value is unknown at plan time;
+# Postgres assumes a third of the session's spans match, and once a session is
+# a big enough share of the table it reads the whole table instead.
 _PREEMPT_STARVATION_COUNT_SQL = """
     SELECT count(*)
-      FROM events
-     WHERE session_id = $1
-       AND account_id = $2
-       AND kind = 'span'
-       AND data->>'event' = 'step_preempted'
-       AND seq > COALESCE((
-           SELECT max(a.seq)
-             FROM events a
-            WHERE a.session_id = $1
-              AND a.account_id = $2
-              AND a.kind = 'message'
-              AND a.role = 'assistant'
-       ), 0)
+      FROM sessions s
+     CROSS JOIN LATERAL (
+            SELECT COALESCE((
+                SELECT a.seq
+                  FROM events a
+                 WHERE a.session_id = s.id
+                   AND a.account_id = s.account_id
+                   AND a.kind = 'message'
+                   AND a.role = 'assistant'
+                 ORDER BY a.seq DESC
+                 LIMIT 1
+            ), 0) AS seq
+            OFFSET 0
+           ) last_turn
+     CROSS JOIN LATERAL (
+            SELECT ev.data->>'event' AS event
+              FROM events ev
+             WHERE ev.session_id = s.id
+               AND ev.account_id = s.account_id
+               AND ev.kind = 'span'
+               AND ev.seq > last_turn.seq
+            OFFSET 0
+           ) tail
+     WHERE s.id = $1
+       AND s.account_id = $2
+       AND tail.event = 'step_preempted'
 """
 
 
