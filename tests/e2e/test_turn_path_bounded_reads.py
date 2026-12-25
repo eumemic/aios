@@ -55,6 +55,7 @@ from aios.harness.sweep import (
 from aios.harness.tokens import TOKEN_BASELINE_CURRENT
 from aios.models.agents import ToolSpec
 from aios.services.sessions import get_session_event_stats, list_confirmed_unresolved_tool_calls
+from aios.tools.search_events import MAX_ROWS
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.support import events_rows_examined
@@ -392,6 +393,55 @@ class TestTurnPathReadsAreBounded:
         assert [c["id"] for c in calls] == ["ask"]
         assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
         assert not events_work.over_budget(), _report(events_work)
+
+
+@needs_docker
+class TestLastMessagesFromPeople:
+    """The agent writes the SQL for ``search_events`` itself, so nothing holds the
+    plan in place: the planner has to know what it is dealing with.
+
+    "What did people last say to me" asks for messages, from users, with a
+    sender. Those always come together, and are rare: one event in 280. Taken as
+    unrelated they multiply to almost nothing, and reading the newest few turns
+    into fetching all of them.
+    """
+
+    _NEWEST = 12
+
+    @pytest.fixture
+    async def session_with_people(self, long_session: str) -> str:
+        async with runtime.require_pool().acquire() as conn:
+            named = await conn.fetchval(
+                "WITH named AS (UPDATE events SET sender_name = 'Matt' WHERE id IN ("
+                "  SELECT id FROM (SELECT id, row_number() OVER (ORDER BY seq) AS n FROM events "
+                "                   WHERE session_id = $1 AND role = 'user') u WHERE n % 28 = 0) "
+                "  RETURNING 1) SELECT count(*) FROM named",
+                long_session,
+            )
+            await conn.execute("ANALYZE events")
+        assert named > 10 * self._NEWEST
+        return long_session
+
+    @pytest.mark.parametrize(
+        "who",
+        [
+            "sender_name = 'Matt'",
+            "sender_name IS NOT NULL",
+            "role = 'user' AND sender_name = 'Matt'",
+            "role = 'user' AND sender_name IS NOT NULL",
+        ],
+    )
+    async def test_reads_only_the_newest(self, session_with_people: str, who: str) -> None:
+        query = (
+            "SELECT seq, sender_name, substr(content_text, 1, 300) FROM events_search "
+            f"WHERE {who} ORDER BY seq DESC LIMIT {self._NEWEST}"
+        )
+        async with runtime.require_pool().acquire() as conn, conn.transaction():
+            await conn.execute("SELECT set_config('app.session_id', $1, true)", session_with_people)
+            examined = await _rows_examined(
+                conn, f"SELECT * FROM ({query}) _q LIMIT {MAX_ROWS + 1}", ()
+            )
+        assert max(examined.values()) == self._NEWEST, examined
 
 
 @needs_docker
