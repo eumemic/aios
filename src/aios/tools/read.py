@@ -37,7 +37,7 @@ from aios.harness.vision import (
 )
 from aios.sandbox.backends.base import SandboxHandle
 from aios.sandbox.spec import resolve_bash_timeout_ceiling
-from aios.sandbox.volumes import read_regular_file, resolve_to_host_path
+from aios.sandbox.volumes import read_regular_file, resolve_in_mount
 from aios.services import sessions as sessions_service
 from aios.tools.invoke import ToolBail
 from aios.tools.memory_intercept import resolve_memory_target
@@ -302,12 +302,13 @@ async def _detect_image_mime(
     return sniff_image_mime(head)
 
 
-def _host_path(session_id: str, path: str, handle: SandboxHandle) -> Path | None:
-    """Where the worker can read ``path`` without going through the sandbox, or ``None``.
+def _in_mount(session_id: str, path: str, handle: SandboxHandle) -> tuple[Path, Path] | None:
+    """The mount and the place in it where the worker can read ``path`` without going
+    through the sandbox, or ``None``.
 
     A relative path starts at ``/workspace``, as in every command.
     """
-    return resolve_to_host_path(
+    return resolve_in_mount(
         session_id, posixpath.join("/workspace", path), workspace_path=handle.workspace_path
     )
 
@@ -338,11 +339,11 @@ async def _read_image(
 
     # Either way, no more than the inline cap is fetched: a larger image is only
     # described, below.
-    host_path = _host_path(session_id, path, handle)
-    if host_path is not None:
+    in_mount = _in_mount(session_id, path, handle)
+    if in_mount is not None:
         try:
             data, size = await asyncio.to_thread(
-                read_regular_file, host_path, max_bytes=INLINE_SIZE_CAP_BYTES
+                read_regular_file, *in_mount, max_bytes=INLINE_SIZE_CAP_BYTES
             )
         except FileNotFoundError:
             return ToolResult(content=f"file not found: {path}", is_error=True)
@@ -481,8 +482,9 @@ async def _stat_and_read_via_exec(
     sandbox = runtime.require_sandbox_registry()
     quoted = shlex.quote(path)
     cmd = (
-        f'size=$(stat -L -c %s -- {quoted}) && echo "$size" && '
-        f'if [ "$size" -le {INLINE_SIZE_CAP_BYTES} ]; then base64 -w0 -- {quoted}; fi'
+        f'set -o pipefail; size=$(stat -L -c %s -- {quoted}) && echo "$size" && '
+        f'if [ "$size" -le {INLINE_SIZE_CAP_BYTES} ]; then '
+        f"head -c {INLINE_SIZE_CAP_BYTES} -- {quoted} | base64 -w0; fi"
     )
     result = await sandbox.exec(
         handle,
@@ -518,10 +520,10 @@ async def _read_probe_bytes(
     caller treats that as "not an image" and the text path surfaces the real
     error.
     """
-    host_path = _host_path(session_id, path, handle)
-    if host_path is not None:
+    in_mount = _in_mount(session_id, path, handle)
+    if in_mount is not None:
         try:
-            head, _ = await asyncio.to_thread(read_regular_file, host_path, max_bytes=n)
+            head, _ = await asyncio.to_thread(read_regular_file, *in_mount, max_bytes=n)
         except OSError:
             return None
         return head

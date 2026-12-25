@@ -160,7 +160,7 @@ class TestSnapshot:
 
         real_read = read_regular_file
 
-        def _spy_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+        def _spy_read(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
             raise AssertionError(f"snapshot_memory_mounts must not read bytes of {path}")
 
         with (
@@ -446,7 +446,7 @@ class TestReconcile:
         mocks = self._mocks()
         real_read = read_regular_file
 
-        def _spy_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+        def _spy_read(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
             raise AssertionError(f"unchanged file must not be read: {path}")
 
         with (
@@ -543,10 +543,10 @@ class TestReconcile:
         os.utime(notes, ns=(time.time_ns(), time.time_ns()))
         real_read = read_regular_file
 
-        def _fake_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+        def _fake_read(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
             if path == notes:
                 raise OSError("permission denied")
-            return real_read(path, max_bytes=max_bytes)
+            return real_read(root, path, max_bytes=max_bytes)
 
         fake_memory = MagicMock()
         fake_memory.id = "mem_01FAKE0000000000000000003"
@@ -669,10 +669,10 @@ class TestReconcile:
 
         real_read = read_regular_file
 
-        def _fake_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+        def _fake_read(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
             if path == notes:
                 raise OSError("permission denied")
-            return real_read(path, max_bytes=max_bytes)
+            return real_read(root, path, max_bytes=max_bytes)
 
         # Sentinel sig doesn't come from read failure anymore (stat-only), so
         # simulate a stat failure at before-time via a patched os.stat.
@@ -1526,7 +1526,7 @@ class TestUnreadableUnchanged:
         # but since sig doesn't change and isn't hot, read is never attempted.
         cold_snapshot_ns = _far_past_ns()
 
-        def _spy_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+        def _spy_read(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
             raise AssertionError(f"unchanged-sig file must not be read: {path}")
 
         pool = MagicMock()
@@ -1617,4 +1617,4 @@ def test_a_named_pipe_in_a_store_does_not_hold_up_the_scan(tmp_path: Path) -> No
     """Opening one waits until somebody writes into it, and a thread of the worker with it."""
     pipe = tmp_path / "pipe"
     os.mkfifo(pipe)
-    assert _read_candidate(pipe) is UNREADABLE
+    assert _read_candidate(tmp_path, pipe) is UNREADABLE

@@ -595,7 +595,7 @@ class TestImageBranch:
         assert run_command.call_count == 1
         cmd_arg = run_command.call_args.args[1]
         assert "stat -L -c %s" in cmd_arg
-        assert "base64 -w0" in cmd_arg
+        assert f"head -c {vision.INLINE_SIZE_CAP_BYTES} -- /etc/foo.png | base64 -w0" in cmd_arg
 
     async def test_non_bind_mount_fetches_any_image_that_can_be_inlined(
         self,

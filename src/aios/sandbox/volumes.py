@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 
 from aios.config import get_settings
@@ -297,15 +298,36 @@ def ensure_browser_plane_dir(account_id: str) -> Path:
 # process — memory/CPU exhaustion. 64 MiB is far above any legitimate frame
 # (JPEG q70, <1 MiB) or screenshot yet caps the amplification. A fixed
 # constant, never operator-tunable to an unsafe value.
-def read_regular_file(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
-    """The beginning of a file in a place agents write to, and the size of the file.
+def _open_beneath(root: Path, parts: Sequence[str]) -> int:
+    """Open the file ``root/<parts>`` for reading, following no link on the way.
 
-    An agent can put anything there. Opening a named pipe waits until somebody writes
-    into it, so the file is opened without waiting and refused if it is not a regular
-    one, or a link. And a file can be larger than the worker's memory, so at most
-    ``max_bytes`` of it are read. Raises :class:`OSError` like any other read.
+    Every part is opened relative to its parent's directory fd, so whoever can write
+    below ``root`` cannot swap a checked folder for a link that leads out of it. The
+    leaf is opened without waiting, which a named pipe there would otherwise do.
+    Raises :class:`OSError`.
     """
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    *folders, leaf = parts
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for folder in folders:
+            next_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        return os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def read_regular_file(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+    """The beginning of the file ``path`` in ``root``, a folder agents write to, and the
+    size of the file.
+
+    An agent can put anything there, at any moment: a link, also in place of a folder on
+    the way, a named pipe, or a file larger than the worker's memory. So no link is
+    followed (:func:`_open_beneath`), only a regular file is read, and at most
+    ``max_bytes`` of it. Raises :class:`OSError` like any other read.
+    """
+    fd = _open_beneath(root, path.relative_to(root).parts or (".",))
     with os.fdopen(fd, "rb") as file:
         status = os.fstat(fd)
         if not stat.S_ISREG(status.st_mode):
@@ -351,21 +373,11 @@ def read_plane_file(plane: Path, rel: str) -> bytes | None:
         log.warning("plane.read_ref_malformed", plane=str(plane), rel=rel)
         return None
     try:
-        fd = os.open(plane, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    try:
-        for part in parts[:-1]:
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
-        leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        leaf = _open_beneath(plane, parts)
     except OSError as err:
         if err.errno != errno.ENOENT:
             log.warning("plane.read_refused", plane=str(plane), rel=rel, error=str(err))
         return None
-    finally:
-        os.close(fd)
     try:
         if not stat.S_ISREG(os.fstat(leaf).st_mode):
             log.warning("plane.read_not_regular_file", plane=str(plane), rel=rel)
@@ -722,6 +734,16 @@ def resolve_to_host_path(
     ``/mnt/uploads`` branches ignore ``workspace_path`` — their
     locations are derived from ``session_id`` alone (see
     :func:`session_attachments_dir` / :func:`session_uploads_dir`).
+    """
+    found = resolve_in_mount(session_id, sandbox_path, workspace_path=workspace_path)
+    return found[1] if found is not None else None
+
+
+def resolve_in_mount(
+    session_id: str, sandbox_path: str, *, workspace_path: Path | None = None
+) -> tuple[Path, Path] | None:
+    """:func:`resolve_to_host_path` with the host-side root of the mount before it, which
+    is what :func:`read_regular_file` needs to read the file safely.
 
     The containment check defends model-controlled callers (notably the
     image branch of :mod:`aios.tools.read`): without it, a path like
@@ -740,7 +762,7 @@ def resolve_to_host_path(
         return None
     if resolved != resolved_base and not resolved.is_relative_to(resolved_base):
         return None
-    return resolved
+    return resolved_base, resolved
 
 
 def _bind_mount_base(

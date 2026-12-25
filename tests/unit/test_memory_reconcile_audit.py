@@ -227,10 +227,10 @@ class TestDivergenceDetection:
         real_read = read_regular_file
         target = host_dir / "locked.md"
 
-        def _fake_read(path: Path, *, max_bytes: int) -> tuple[bytes, int]:
+        def _fake_read(root: Path, path: Path, *, max_bytes: int) -> tuple[bytes, int]:
             if path == target:
                 raise OSError("permission denied")
-            return real_read(path, max_bytes=max_bytes)
+            return real_read(root, path, max_bytes=max_bytes)
 
         monkeypatch.setattr(audit, "read_regular_file", _fake_read)
 

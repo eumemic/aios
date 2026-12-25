@@ -44,7 +44,7 @@ import asyncpg
 from aios.config import get_settings
 from aios.db import queries as queries
 from aios.logging import get_logger
-from aios.models.memory_stores import MAX_READ_BYTES
+from aios.models.memory_stores import MAX_CONTENT_BYTES
 from aios.sandbox.memory_mounts import MATERIALIZED_MARKER
 from aios.sandbox.volumes import memory_store_host_dir, memory_stores_root, read_regular_file
 
@@ -73,15 +73,18 @@ class AuditResult:
         return not self.divergences
 
 
-def _hash_file_unconditionally(fpath: Path) -> str | None:
-    """Read and sha256-hash ``fpath``'s full bytes. Returns ``None`` on read failure.
+def _hash_file_unconditionally(host_dir: Path, fpath: Path) -> str | None:
+    """Read and sha256-hash ``fpath``. Returns ``None`` on read failure.
+
+    One byte over the limit for a memory is enough of a larger file: what is stored
+    can't match it.
 
     Deliberately independent of :mod:`aios.tools.bash_memory_reconcile` — no
     stat comparison, no candidate classification, no shared sentinel types.
     Every file this audit walks gets its bytes read and hashed, unconditionally.
     """
     try:
-        raw, _ = read_regular_file(fpath, max_bytes=MAX_READ_BYTES)
+        raw, _ = read_regular_file(host_dir, fpath, max_bytes=MAX_CONTENT_BYTES + 1)
     except OSError:
         return None
     try:
@@ -169,7 +172,7 @@ async def run_memory_reconcile_audit(pool: asyncpg.Pool[Any]) -> AuditResult:
             disk_paths = _walk_all_files(host_dir)
             disk_shas: dict[str, str | None] = {}
             for fpath, store_path in disk_paths:
-                disk_shas[store_path] = _hash_file_unconditionally(fpath)
+                disk_shas[store_path] = _hash_file_unconditionally(host_dir, fpath)
                 files_hashed += 1
 
             db_rows = await queries.list_active_memory_paths_and_content(
