@@ -1,17 +1,18 @@
-"""Worker startup orphan attachment GC.
+"""Orphan attachment GC.
 
 Walks ``<workspace_root>/_attachments/`` and removes any staged file
 not referenced by an event in the DB. Files become orphans when an
 inbound stages successfully but its dedup transaction rolls back, or
 when staging crashes between rename and append.
 
-Runs once at startup; sessions with no on-disk dir contribute zero
-work. Empty session dirs are left in place so the bind-mount source
-exists for the next provision.
+Runs once after each worker start, beside the sessions' work; sessions
+with no on-disk dir contribute zero work. Empty session dirs are left in
+place so the bind-mount source exists for the next provision.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import shutil
 import time
@@ -43,6 +44,28 @@ class AttachmentGcError(RuntimeError):
     message lists every failed path so the operator can act on the
     real cause.
     """
+
+
+def _staged_files(root: Path, staged_before: float) -> dict[str, dict[str, Path]]:
+    """The files under ``root`` by session and by their path in the sandbox."""
+    by_session: dict[str, dict[str, Path]] = {}
+    for session_dir in root.iterdir():
+        if not session_dir.is_dir():
+            continue
+        session_files: dict[str, Path] = {}
+        for connector_dir in session_dir.iterdir():
+            if not connector_dir.is_dir():
+                continue
+            for file_path in connector_dir.iterdir():
+                if not file_path.is_file():
+                    continue
+                if file_path.stat().st_mtime > staged_before:
+                    continue
+                sandbox_path = f"/mnt/attachments/{connector_dir.name}/{file_path.name}"
+                session_files[sandbox_path] = file_path
+        if session_files:
+            by_session[session_dir.name] = session_files
+    return by_session
 
 
 async def sweep_orphan_attachments(pool: asyncpg.Pool[Any]) -> int:
@@ -77,24 +100,9 @@ async def sweep_orphan_attachments(pool: asyncpg.Pool[Any]) -> int:
     # missing file (renderer ``FileNotFoundError`` on every wake).
     in_flight_cutoff = time.time() - _IN_FLIGHT_AGE_S
 
-    on_disk_by_session: dict[str, dict[str, Path]] = {}
-    for session_dir in root.iterdir():
-        if not session_dir.is_dir():
-            continue
-        session_files: dict[str, Path] = {}
-        for connector_dir in session_dir.iterdir():
-            if not connector_dir.is_dir():
-                continue
-            for file_path in connector_dir.iterdir():
-                if not file_path.is_file():
-                    continue
-                if file_path.stat().st_mtime > in_flight_cutoff:
-                    continue
-                sandbox_path = f"/mnt/attachments/{connector_dir.name}/{file_path.name}"
-                session_files[sandbox_path] = file_path
-        if session_files:
-            on_disk_by_session[session_dir.name] = session_files
-
+    # Off the event loop: a directory per session, thousands of them, and
+    # seconds when they have to come from disk.
+    on_disk_by_session = await asyncio.to_thread(_staged_files, root, in_flight_cutoff)
     if not on_disk_by_session:
         return 0
 

@@ -1,12 +1,14 @@
-"""The startup orphan-attachment sweep must never stop the worker booting.
+"""The orphan-attachment sweep of a worker start must never hold the worker up.
 
-Regression for 2026-08-28: ``sweep_orphan_attachments`` runs in ``worker_main``
-*before* the maintenance-loop tasks are created, and any exception propagated
+Regression for 2026-08-28: ``sweep_orphan_attachments`` ran in ``worker_main``
+*before* the maintenance-loop tasks were created, and any exception propagated
 out of it killed the process. A journal drain loaded Postgres enough that
 ``list_attachment_paths_for_sessions`` hit the statement timeout, so the worker
 crash-looped three times before catching a quiet moment — i.e. **the worker
 could not start while the database was busy, which is precisely when its
 maintenance loops (journal prune, sandbox GC, reapers) were most needed.**
+Made non-fatal, it still kept every session waiting for 30 s of each start. It
+now runs in the background, at the head of the host-directory reaper.
 
 The asymmetry that makes failing open correct: a skipped sweep defers orphan
 reclamation to the next successful boot (disk hygiene); a dead worker halts
@@ -19,12 +21,14 @@ assertions are the ones that let a raising sweep through and demand a return.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from unittest import mock
 
 import asyncpg
 import pytest
 
-from aios.harness.worker import sweep_orphan_attachments_best_effort
+from aios.harness.worker import _host_dir_reaper_loop, sweep_orphan_attachments_best_effort
 
 _TARGET = "aios.harness.worker.sweep_orphan_attachments"
 
@@ -96,10 +100,8 @@ async def test_failure_is_logged_at_exception_level() -> None:
     logger.warning.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_worker_main_calls_the_guarded_helper() -> None:
-    """Guard against the fix being undone by a future edit reverting the call
-    site to the raw sweep — the helper is worthless if worker_main stops using
+def test_worker_main_starts_without_it() -> None:
+    """The sweep belongs to the reaper's task: nothing in ``worker_main`` may wait for
     it.  Asserted on the source, since booting worker_main is not unit-scale.
     """
     import inspect
@@ -107,9 +109,8 @@ async def test_worker_main_calls_the_guarded_helper() -> None:
     from aios.harness import worker
 
     src = inspect.getsource(worker.worker_main)
-    assert "sweep_orphan_attachments_best_effort(pool)" in src
-    # the raw, raising call must not be reachable from worker_main
-    assert "await sweep_orphan_attachments(pool)" not in src
+    assert "sweep_orphan_attachments" not in src
+    assert "_host_dir_reaper_loop(pool)" in src
 
 
 def test_helper_signature_is_optional_int() -> None:
@@ -118,3 +119,33 @@ def test_helper_signature_is_optional_int() -> None:
 
     sig = inspect.signature(sweep_orphan_attachments_best_effort)
     assert sig.return_annotation in ("int | None", int | None)
+
+
+@pytest.mark.asyncio
+async def test_the_reaper_sweeps_once_and_goes_on_when_that_fails() -> None:
+    pool = mock.Mock(spec=asyncpg.Pool)
+    sweep = mock.AsyncMock(side_effect=asyncpg.exceptions.QueryCanceledError("timeout"))
+    ticks = 0
+    ticked_twice = asyncio.Event()
+
+    async def tick(_pool: asyncpg.Pool) -> int:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 2:
+            ticked_twice.set()
+        return 0
+
+    with (
+        mock.patch(_TARGET, new=sweep),
+        mock.patch("aios.harness.worker.sweep_host_dirs", new=tick),
+        mock.patch(
+            "aios.harness.worker.get_settings",
+            return_value=mock.Mock(host_dir_reaper_interval_seconds=0),
+        ),
+    ):
+        loop = asyncio.create_task(_host_dir_reaper_loop(pool))
+        await asyncio.wait_for(ticked_twice.wait(), timeout=5)
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+    sweep.assert_awaited_once_with(pool)
