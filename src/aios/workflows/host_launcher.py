@@ -26,12 +26,11 @@ from typing import Any, Literal
 from aios.workflows._protocol import (
     ANNOTATION,
     EMIT,
-    INIT,
     RAISED,
     RETURNED,
     SUSPENDED,
     decode_length,
-    encode_frame,
+    encode_init,
 )
 
 DEFAULT_DEADLINE_SECONDS = 30.0
@@ -207,7 +206,26 @@ async def run_script_host(
     address_space_bytes: int | None = DEFAULT_ADDRESS_SPACE_BYTES,
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS,
 ) -> HostOutcome:
-    """Drive one wake of ``source`` in a fresh, credential-free subprocess.
+    """:func:`drive_script_host` for an input and memo that are not JSON text yet."""
+    return await drive_script_host(
+        encode_init(
+            source=source,
+            input_json=json.dumps(input),
+            memo_json={key: json.dumps(outcome) for key, outcome in memo.items()},
+        ),
+        address_space_bytes=address_space_bytes,
+        deadline_seconds=deadline_seconds,
+    )
+
+
+async def drive_script_host(
+    init_bytes: bytes,
+    *,
+    address_space_bytes: int | None = DEFAULT_ADDRESS_SPACE_BYTES,
+    deadline_seconds: float = DEFAULT_DEADLINE_SECONDS,
+) -> HostOutcome:
+    """Drive one wake of the script in ``init_bytes`` (:func:`~aios.workflows._protocol.encode_init`)
+    in a fresh, credential-free subprocess.
 
     ``deadline_seconds`` is the BASE budget; the effective budget scales with the
     INIT frame size (see :func:`_scaled_seconds`). The CPU rlimit is DERIVED —
@@ -218,7 +236,6 @@ async def run_script_host(
     still hit the rlimit first — containment holds either way (both outcomes are
     terminal raised); only the error kind differs.
     """
-    init_bytes = encode_frame({"type": INIT, "source": source, "input": input, "memo": memo})
     deadline = _scaled_seconds(deadline_seconds, len(init_bytes))
     cpu = int(deadline) + 1
     # Deny-by-default env: only non-secret launch/locale essentials cross the

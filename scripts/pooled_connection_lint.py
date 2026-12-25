@@ -44,6 +44,8 @@ _DB_HELPER_SYMBOLS = frozenset(
         "_queries.list_session_memory_store_echoes",
         "append_event",
         "call_started_labels",
+        # A DB read of the events of one run this worker has not read yet.
+        "load_journal",
         "runs_budget_spent_microusd",
         "accounting_queries.ranked_consumers",
         "accounting_queries.usage_for_node",

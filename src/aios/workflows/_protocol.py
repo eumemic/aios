@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import struct
+from collections.abc import Mapping
 from typing import IO, Any
 
 _LEN = struct.Struct(">I")
@@ -37,6 +38,16 @@ RAISED = "raised"
 
 def encode_frame(obj: dict[str, Any]) -> bytes:
     body = json.dumps(obj).encode("utf-8")
+    return _LEN.pack(len(body)) + body
+
+
+def encode_init(*, source: str, input_json: str, memo_json: Mapping[str, str]) -> bytes:
+    """The INIT frame, from an input and outcomes that are already JSON text."""
+    memo = ", ".join([f"{json.dumps(key)}: {outcome}" for key, outcome in memo_json.items()])
+    body = (
+        f'{{"type": "{INIT}", "source": {json.dumps(source)}, '
+        f'"input": {input_json}, "memo": {{{memo}}}}}'
+    ).encode()
     return _LEN.pack(len(body)) + body
 
 
