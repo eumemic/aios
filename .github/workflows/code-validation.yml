@@ -443,23 +443,23 @@ jobs:
 
   # E2E runs as a matrix.  Tests carrying ``pytest.mark.docker`` (they use the
   # sandbox or browser image) run in the two ``docker`` shards, those with a
-  # browser in the first; everything else in ``non-docker``, which skips the
-  # image steps entirely.
-  # ``fail-fast: false`` so one shard's failure doesn't abort the other.
+  # browser in the first.  ``query plans`` has the tests marked ``planner`` or
+  # ``perf``, ``non-docker`` everything else; both skip the image steps.
+  # ``fail-fast: false`` so one shard's failure doesn't abort the others.
   e2e:
     needs: detect
     runs-on: ubuntu-latest
     # Docker shard: covers the image fallbacks — a sandbox rebuild plus,
     # worst case, the ~10 min local browser build when ``:smoked`` is
-    # missing or stale.  Non-docker shard keeps the original 30 (its worst
+    # missing or stale.  The others keep the original 30 (their worst
     # case is the full-suite flake retry); a wedge there should still fail
     # fast.
-    timeout-minutes: ${{ matrix.shard == 'non-docker' && 30 || 45 }}
+    timeout-minutes: ${{ startsWith(matrix.shard, 'docker') && 45 || 30 }}
 
     strategy:
       fail-fast: false
       matrix:
-        shard: [non-docker, docker 1/2, docker 2/2]
+        shard: [non-docker, query plans, docker 1/2, docker 2/2]
 
     # Required to ``docker pull`` the sandbox/browser images from GHCR when
     # their inputs are unchanged.  Read-only; ``build-sandbox.yml`` and
@@ -509,7 +509,7 @@ jobs:
         # Needed only for the ``docker pull`` paths below (sandbox and/or
         # browser image).  When both are being rebuilt locally this login is
         # unused but harmless.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard != 'non-docker' && (needs.detect.outputs.sandbox_changed == 'false' || needs.detect.outputs.browser_changed == 'false')
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker') && (needs.detect.outputs.sandbox_changed == 'false' || needs.detect.outputs.browser_changed == 'false')
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -536,7 +536,7 @@ jobs:
         # build when this fails — GHCR outage, ``:smoked`` not yet
         # published, fork-PR token cannot read a private package.
         id: pull_sandbox
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard != 'non-docker' && needs.detect.outputs.sandbox_changed == 'false'
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker') && needs.detect.outputs.sandbox_changed == 'false'
         continue-on-error: true
         run: |
           docker pull ghcr.io/eumemic/aios-sandbox:smoked
@@ -567,7 +567,7 @@ jobs:
         #
         # Fires when the Dockerfile/bin/tool inputs changed (so the pull
         # path was skipped) OR when the pull path attempted and failed.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard != 'non-docker' && ( needs.detect.outputs.sandbox_changed == 'true' || steps.pull_sandbox.outcome == 'failure' )
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker') && ( needs.detect.outputs.sandbox_changed == 'true' || steps.pull_sandbox.outcome == 'failure' )
         run: |
           if [[ "${{ steps.pull_sandbox.outcome }}" == "failure" ]]; then
             echo "::warning::GHCR pull failed; falling back to local sandbox build"
@@ -675,7 +675,7 @@ jobs:
             uv run pytest tests/e2e -q -m "not docker and not planner" -n 2 --dist=loadfile --durations=25
           fi
 
-      - name: E2E tests of query plans (non-docker shard)
+      - name: E2E tests of query plans
         # On the Postgres version production runs, whose planner will choose them.
         # ``-m "planner and not perf"``: the ``perf`` mark is the ADVISORY
         # wall-clock scaling backstop (#1661) — it is deliberately EXCLUDED
@@ -683,13 +683,13 @@ jobs:
         # ratio threshold even for O(1) reads. The deterministic complexity
         # gates (plan-shape, rows-returned, registry-completeness) run here as
         # required checks, red like a correctness bug.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'non-docker'
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'query plans'
         run: uv run pytest tests/e2e -q -m "planner and not perf" -n 2 --dist=loadfile --durations=25
 
       - name: Load legacy netfilter modules
         # The runc lockdown sidecar uses iptables-legacy against the HOST kernel;
         # ubuntu-26.04 ships those modules unloaded. See the script.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard != 'non-docker'
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker')
         run: ./scripts/ci-load-legacy-netfilter.sh
 
       - name: E2E tests (docker shard)
@@ -703,7 +703,7 @@ jobs:
         # ``loadfile`` is load-bearing: ``test_memory_cross_session_sync.py``
         # uses a module-scoped ``shared_docker_harness`` fixture which would be
         # torn down + rebuilt per test under the default ``load`` dist.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard != 'non-docker'
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker')
         env:
           AIOS_DOCKER_IMAGE: aios-sandbox:ci
           # Points the three browser suites (image contract, driver behavior,
@@ -725,17 +725,17 @@ jobs:
           fi
           uv run pytest "${files[@]}" -q -m docker -n 2 --dist=loadfile --durations=25
 
-      - name: E2E perf backstop (non-docker shard, ADVISORY — non-blocking)
+      - name: E2E perf backstop (ADVISORY — non-blocking)
         # The ``perf``-marked scaling backstops (#1661): loud advisory signal,
         # NEVER a required check. ``continue-on-error: true`` keeps a jitter-
         # induced ratio breach from failing the required shard while
         # still surfacing the result in the job log. Do NOT promote this step
         # to a required status context.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'non-docker'
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'query plans'
         continue-on-error: true
         run: uv run pytest tests/e2e -q -m perf -n 0
 
-  # The required check of the two docker shards; see ``integration``.
+  # The required check of all shards; see ``integration``.
   e2e-docker:
     name: e2e (docker)
     timeout-minutes: 5
