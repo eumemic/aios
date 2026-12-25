@@ -23,7 +23,7 @@ from aios.models.events import REMINDER_METADATA_KEY, Event
 from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 from tests.integration.conftest import compose_step_for, seed_agent_env_session
-from tests.support import assert_message_prefix, reminder_rows
+from tests.support import assert_message_prefix, read_message_events, reminder_rows
 
 pytestmark = [pytest.mark.integration, needs_docker]
 
@@ -49,9 +49,7 @@ async def pool_session(
 
 
 async def _rows(pool: asyncpg.Pool[Any], session_id: str) -> list[Event]:
-    return reminder_rows(
-        await sessions_service.read_message_events(pool, session_id, account_id=_ACCOUNT)
-    )
+    return reminder_rows(await read_message_events(pool, session_id, account_id=_ACCOUNT))
 
 
 async def _cumulative(pool: asyncpg.Pool[Any], session_id: str, seq: int) -> int:

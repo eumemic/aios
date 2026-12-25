@@ -31,6 +31,7 @@ from aios.models.events import QUIET_RESULT_METADATA_KEY, REMINDER_METADATA_KEY
 from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 from tests.integration.conftest import seed_agent_env_session
+from tests.support import read_message_events
 
 pytestmark = [pytest.mark.integration, needs_docker]
 
@@ -135,8 +136,8 @@ class TestReplyNudge:
     async def _bare_text_turn(self, pool: asyncpg.Pool[Any], sid: str) -> Any:
         """One tool-call-free assistant turn, reply obligation computed from the log
         the way the loop computes it from the step's slate."""
+        events = await read_message_events(pool, sid, account_id=_ACCOUNT)
         async with pool.acquire() as conn:
-            events = await queries.read_message_events(conn, sid, account_id=_ACCOUNT)
             reacting_to = (await _scalars(conn, sid))["last_stimulus_seq"]
         due = find_reply_due(
             events, reacting_to=reacting_to, connector_tool_names=frozenset({"signal_send"})

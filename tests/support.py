@@ -9,7 +9,24 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import asyncpg
+
+from aios.db import queries
 from aios.models.events import Event, is_reminder_event
+
+
+async def read_message_events(
+    pool: asyncpg.Pool[Any], session_id: str, *, account_id: str
+) -> list[Event]:
+    """Every message of a test session, oldest first.
+
+    There is no such read outside the tests: a real session has hundreds of
+    thousands of messages.
+    """
+    async with pool.acquire() as conn:
+        return await queries.read_events(
+            conn, session_id, account_id=account_id, kind="message", limit=100_000
+        )
 
 
 def reminder_rows(events: list[Event]) -> list[Event]:

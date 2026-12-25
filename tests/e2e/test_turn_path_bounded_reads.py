@@ -36,6 +36,11 @@ from aios.db.queries import (
 )
 from aios.db.queries.events import (
     _ASST_TURNS_BY_CALL_ID_SQL,
+    _CHANNEL_EVENTS_SQL,
+    _CHANNELS_IN_LOG_SQL,
+    _FIRST_FROM_PEER_SQL,
+    _LAST_READ_IN_FOCUS_SQL,
+    _LAST_SWITCH_TO_CHANNEL_SQL,
     _MODEL_TOKEN_RATIO_FIT_SQL,
     _MODEL_TOKEN_RATIO_SAMPLE_LIMIT,
     UNHARVESTED_MODEL_DISPATCH_PARKS_SQL,
@@ -410,6 +415,19 @@ class TestTurnPathReadsAreBounded:
         assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
         assert not events_work.over_budget(), _report(events_work)
 
+    async def test_denying_a_call(
+        self, harness: Harness, long_session: str, events_work: EventsWork
+    ) -> None:
+        """The refusal names the tool, which is in the message that asked for it."""
+        harness.script_model([assistant(tool_calls=[tool_call("client_tool", call_id="ask")])])
+        await harness.inject_message(long_session, "ask first")
+        await harness.run_until_idle(long_session)
+        with events_work.record():
+            await harness.confirm_tool(long_session, "ask", result="deny")
+        refusal = (await harness.events(long_session))[-1]
+        assert "Permission to use client_tool has been rejected" in refusal.data["content"]
+        assert events_work.worst and not events_work.over_budget(), _report(events_work)
+
     async def test_recovering_a_lost_call(
         self,
         harness: Harness,
@@ -535,6 +553,84 @@ class TestRareEvents:
                 session_id,
                 kind,
             )
+
+
+@needs_docker
+class TestSwitchingChannelsIsBounded:
+    """The recap quotes the last few messages of one channel. Reading the whole log
+    for them took 22 s on the largest session, with every other session on the same
+    worker standing still while it was decoded."""
+
+    _BUSY, _QUIET, _OTHER = "signal/me/busy", "signal/me/quiet", "signal/me/other"
+
+    @pytest.fixture
+    async def session_with_channels(self, long_session: str) -> str:
+        """Nearly all of the history is the agent's own work on one channel, on which
+        somebody writes every 90 messages. The other was last used at the very start."""
+        async with runtime.require_pool().acquire() as conn:
+            await conn.execute(
+                """
+                WITH placed AS (
+                    SELECT id, role, data,
+                           CASE WHEN n <= 30 THEN $2 ELSE $3 END AS channel,
+                           role = 'user' AND (n <= 30 OR n % 90 = 1) AS from_peer
+                      FROM (SELECT id, role, data, row_number() OVER (ORDER BY seq) AS n FROM events
+                             WHERE session_id = $1 AND kind = 'message' AND id LIKE 'evt_hist_%') m
+                )
+                UPDATE events e
+                   SET channel = p.channel,
+                       orig_channel = CASE WHEN p.from_peer THEN p.channel END,
+                       focal_channel_at_arrival = CASE WHEN p.role <> 'tool' THEN p.channel END
+                  FROM placed p WHERE e.id = p.id
+                """,
+                long_session,
+                self._QUIET,
+                self._BUSY,
+            )
+            await conn.execute(
+                "UPDATE sessions SET focal_channel = $2, channels = $3 WHERE id = $1",
+                long_session,
+                self._BUSY,
+                [self._BUSY, self._QUIET],
+            )
+            # Not just ANALYZE: the update left the GIN index a backlog to merge.
+            await conn.execute("VACUUM (ANALYZE) events")
+        return long_session
+
+    async def test_there_and_back(
+        self,
+        harness: Harness,
+        session_with_channels: str,
+        events_work: EventsWork,
+        open_procrastinate_app: None,
+    ) -> None:
+        harness.script_model(
+            [
+                assistant(tool_calls=[tool_call("switch_channel", {"channel_id": c}, call_id=c)])
+                for c in (self._QUIET, self._BUSY, self._OTHER)
+            ]
+            + [assistant("done")]
+        )
+        with events_work.record():
+            await harness.inject_message(session_with_channels, "look around")
+            await harness.run_until_idle(session_with_channels)
+        results = {
+            e.data["tool_call_id"]: e
+            for e in await harness.events(session_with_channels)
+            if e.data.get("name") == "switch_channel" and e.data.get("role") == "tool"
+        }
+        assert "[you called: lookup({})]" in results[self._QUIET].data["content"]
+        assert "[you called: lookup({})]" in results[self._BUSY].data["content"]
+        assert results[self._OTHER].data["is_error"], "that channel has never been used"
+        for sql in (
+            _LAST_SWITCH_TO_CHANNEL_SQL,
+            _LAST_READ_IN_FOCUS_SQL,
+            _FIRST_FROM_PEER_SQL,
+            _CHANNEL_EVENTS_SQL,
+            _CHANNELS_IN_LOG_SQL,
+        ):
+            assert sql in events_work.worst, f"never executed: {sql}"
+        assert not events_work.over_budget(), _report(events_work)
 
 
 @needs_docker

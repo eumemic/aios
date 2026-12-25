@@ -18,6 +18,7 @@ on ``events.account_id`` directly; runs key via a join to ``wf_runs``.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -434,26 +435,79 @@ async def read_run_meta_batched(
     return out
 
 
+async def count_events(
+    conn: asyncpg.Connection[Any],
+    *,
+    session_ids: list[str],
+    run_ids: list[str],
+    account_id: str,
+) -> int:
+    """How many journal events these nodes have between them, without reading any.
+
+    ``last_event_seq`` is each journal's gapless counter, so this is one row per
+    node. Pruned events still count, which can only overstate the total.
+    """
+    total = await conn.fetchval(
+        "SELECT COALESCE((SELECT sum(last_event_seq) FROM sessions "
+        "                  WHERE id = ANY($1) AND account_id = $3), 0) "
+        "     + COALESCE((SELECT sum(last_event_seq) FROM wf_runs "
+        "                  WHERE id = ANY($2) AND account_id = $3), 0)",
+        session_ids,
+        run_ids,
+        account_id,
+    )
+    return int(total)
+
+
+# How much of a text somebody else wrote a trace line can use.
+_FREE_TEXT_CHARS = 2_000
+
+
+def _only(column: str, fields_param: str) -> str:
+    """SQL for the JSON object in ``column`` cut down to the keys in ``fields_param``.
+
+    An annotation's ``text``, a tool call's ``input`` and an ``error`` message can
+    be of any length. Past :data:`_FREE_TEXT_CHARS` they come back as the start
+    of their text. An ``error`` object keeps its ``kind`` and ``message``.
+    """
+    text = "f.value #>> '{}'"
+    return (
+        f"CASE WHEN jsonb_typeof({column}) = 'object' THEN "
+        "(SELECT jsonb_object_agg(f.key, CASE "
+        "   WHEN f.key = 'error' AND jsonb_typeof(f.value) = 'object' THEN jsonb_build_object("
+        "     'kind', f.value->'kind', "
+        f"    'message', left(f.value->>'message', {_FREE_TEXT_CHARS})) "
+        f"  WHEN f.key IN ('text', 'input', 'error') AND length({text}) > {_FREE_TEXT_CHARS} "
+        f"    THEN to_jsonb(left({text}, {_FREE_TEXT_CHARS})) "
+        "   ELSE f.value END) "
+        f" FROM jsonb_each({column}) f WHERE f.key = ANY({fields_param}::text[])) END"
+    )
+
+
 async def read_run_journal_batched(
     conn: asyncpg.Connection[Any],
     run_ids: list[str],
     *,
     account_id: str,
+    fields: Collection[str],
 ) -> dict[str, list[dict[str, Any]]]:
     """The journal frames for a SET of runs, keyed by ``run_id`` (no N+1).
 
     One ``run_id = ANY($1)`` read (account-scoped via the ``wf_runs`` join),
-    grouped in Python. Each frame is ``{seq, type, payload, created_at}``.
+    grouped in Python. Each frame is ``{seq, type, payload, created_at}``, with
+    ``payload`` cut down to ``fields`` in the database: a trace shows a line per
+    frame, and the results it leaves out are most of what a journal holds.
     """
     if not run_ids:
         return {}
     rows = await conn.fetch(
-        "SELECT e.run_id, e.seq, e.type, e.payload, e.created_at "
+        f"SELECT e.run_id, e.seq, e.type, {_only('e.payload', '$3')} AS payload, e.created_at "
         "FROM wf_run_events e JOIN wf_runs r ON r.id = e.run_id "
         "WHERE e.run_id = ANY($1) AND r.account_id = $2 "
         "ORDER BY e.run_id, e.seq ASC",
         run_ids,
         account_id,
+        list(fields),
     )
     out: dict[str, list[dict[str, Any]]] = {rid: [] for rid in run_ids}
     for r in rows:
@@ -473,21 +527,24 @@ async def read_session_journal_batched(
     session_ids: list[str],
     *,
     account_id: str,
+    fields: Collection[str],
 ) -> dict[str, list[dict[str, Any]]]:
     """The journal frames for a SET of sessions, keyed by ``session_id`` (no N+1).
 
     One ``session_id = ANY($1)`` read (account-scoped on ``events.account_id``),
-    grouped in Python. Each frame is ``{seq, kind, data, created_at}``.
+    grouped in Python. Each frame is ``{seq, kind, data, created_at}``, with
+    ``data`` cut down to ``fields`` in the database, as for runs.
     """
     if not session_ids:
         return {}
     rows = await conn.fetch(
-        "SELECT e.session_id, e.seq, e.kind, e.data, e.created_at "
+        f"SELECT e.session_id, e.seq, e.kind, {_only('e.data', '$3')} AS data, e.created_at "
         "FROM events e "
         "WHERE e.session_id = ANY($1) AND e.account_id = $2 "
         "ORDER BY e.session_id, e.seq ASC",
         session_ids,
         account_id,
+        list(fields),
     )
     out: dict[str, list[dict[str, Any]]] = {sid: [] for sid in session_ids}
     for r in rows:

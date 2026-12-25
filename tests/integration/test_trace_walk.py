@@ -9,6 +9,7 @@ plan called for).
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
@@ -16,9 +17,12 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
+from aios.config import get_settings
+from aios.db import queries
 from aios.db.pool import create_pool
 from aios.db.queries import trace as trace_q
 from aios.db.queries import workflows as wf_queries
+from aios.errors import ValidationError
 from aios.services import trace as trace_service
 from aios.services import workflows as wf_service
 from tests.integration.conftest import seed_agent_env_session
@@ -208,6 +212,156 @@ async def test_get_trace_ceiling_truncates(
     )
     assert resp.truncated is not None
     assert resp.truncated.at_nodes == 2
+
+
+async def _seed_session_called_by(
+    pool: asyncpg.Pool[Any], *, run_id: str, prefix: str
+) -> tuple[str, str]:
+    """A session a run asked something, with a long message and a failed tool call.
+    Returns its id and the text no trace has any use for."""
+    text = "x" * 5_000
+    _agent, _env, session = await seed_agent_env_session(pool, account_id=_ACCOUNT, prefix=prefix)
+    async with pool.acquire() as conn:
+        await queries.append_request_opened(
+            conn,
+            session_id=session.id,
+            account_id=_ACCOUNT,
+            request_id=f"req-{prefix}",
+            caller={"kind": "run", "id": run_id},
+            depth=1,
+            environment_id=session.environment_id,
+            frozen_surface={"tools": [], "mcp_servers": [], "http_servers": []},
+            vault_ids=[],
+            output_schema=None,
+        )
+        for data in (
+            {"role": "user", "content": text},
+            {"role": "tool", "tool_call_id": "tc", "content": text, "is_error": True},
+        ):
+            await queries.append_event(
+                conn, account_id=_ACCOUNT, session_id=session.id, kind="message", data=data
+            )
+    return session.id, text
+
+
+async def test_journals_are_cut_down_in_the_database(
+    pool_env: tuple[asyncpg.Pool[Any], str, str],
+) -> None:
+    """The frames still show, but the text behind them is never sent."""
+    pool, account_id, env_id = pool_env
+    root = await _seed_run(pool, account_id=account_id, environment_id=env_id)
+    session_id, text = await _seed_session_called_by(pool, run_id=root, prefix="cut")
+    async with pool.acquire() as conn:
+        await wf_queries.append_run_event(
+            conn,
+            account_id=account_id,
+            run_id=root,
+            type="call_result",
+            payload={"capability": "gate", "result": text},
+            call_key="k",
+        )
+        sessions = await trace_q.read_session_journal_batched(
+            conn, [session_id], account_id=account_id, fields=trace_service._SESSION_FRAME_FIELDS
+        )
+        runs = await trace_q.read_run_journal_batched(
+            conn, [root], account_id=account_id, fields=trace_service._RUN_FRAME_FIELDS
+        )
+    assert text not in json.dumps([sessions, runs], default=str)
+
+    resp = await trace_service.get_trace(
+        pool, root_kind="run", root_id=root, account_id=account_id, verbose=True
+    )
+    shown = [(e.kind, e.summary) for e in resp.entries]
+    assert ("request", "request req-cut") in shown
+    assert ("message", "user") in shown
+    assert ("gate", "gate resumed") in shown
+
+
+async def test_long_texts_are_cut(
+    pool_env: tuple[asyncpg.Pool[Any], str, str],
+) -> None:
+    """They are shown, so they are fetched, but a line has no use for all of it."""
+    pool, account_id, env_id = pool_env
+    root = await _seed_run(pool, account_id=account_id, environment_id=env_id)
+    long_text = "y" * 500_000
+    async with pool.acquire() as conn:
+        for key, etype, payload in (
+            ("k1", "call_started", {"capability": "tool", "tool_name": "t", "input": long_text}),
+            ("k2", "call_started", {"capability": "tool", "tool_name": "t", "input": [long_text]}),
+            ("k3", "call_started", {"capability": "tool", "tool_name": "t", "input": {"a": 1}}),
+            ("k4", "annotation", {"text": long_text}),
+            (
+                "k5",
+                "run_completed",
+                {"is_error": True, "error": {"kind": "boom", "message": long_text, "more": 1}},
+            ),
+        ):
+            await wf_queries.append_run_event(
+                conn,
+                account_id=account_id,
+                run_id=root,
+                type=etype,  # type: ignore[arg-type]
+                payload=payload,
+                call_key=key,
+            )
+        [journal] = (
+            await trace_q.read_run_journal_batched(
+                conn,
+                [root],
+                account_id=account_id,
+                fields=trace_service._RUN_FRAME_FIELDS | trace_service._TOOL_CALL_FIELDS,
+            )
+        ).values()
+    assert len(json.dumps(journal, default=str)) < 10_000
+
+    resp = await trace_service.get_trace(
+        pool, root_kind="run", root_id=root, account_id=account_id, verbose=True
+    )
+    lines = [e.summary for e in resp.entries if e.kind in ("tool_call", "annotation")]
+    assert lines[0] == "t: " + "y" * 77 + "..."
+    assert lines[1].startswith('t: ["yyy')
+    assert lines[2] == "t: {'a': 1}"
+    assert lines[3].startswith("yyy") and len(lines[3]) == 2_000
+    [failed] = [e for e in resp.entries if e.kind == "error"]
+    assert (failed.summary, failed.error_kind) == ("run errored: boom", "boom")
+
+
+@pytest.mark.parametrize("too_long", ["the root", "a child", "all together"])
+async def test_a_trace_too_long_to_hold_is_refused(
+    pool_env: tuple[asyncpg.Pool[Any], str, str], monkeypatch: pytest.MonkeyPatch, too_long: str
+) -> None:
+    """Every journal in the tree is read into memory at once, so one session with
+    millions of events could take the whole host down. Say no before reading any."""
+    pool, account_id, env_id = pool_env
+    limit = get_settings().trace_max_events
+    root = await _seed_run(pool, account_id=account_id, environment_id=env_id)
+    first, _ = await _seed_session_called_by(pool, run_id=root, prefix="first")
+    second, _ = await _seed_session_called_by(pool, run_id=root, prefix="second")
+    await trace_service.get_trace(pool, root_kind="run", root_id=root, account_id=account_id)
+
+    async with pool.acquire() as conn:
+        if too_long == "the root":
+            await conn.execute("UPDATE wf_runs SET last_event_seq = $1 WHERE id = $2", limit, root)
+        lengths = {
+            "the root": {},
+            "a child": {first: limit},
+            "all together": {first: limit // 2, second: limit // 2},
+        }[too_long]
+        for session_id, length in lengths.items():
+            await conn.execute(
+                "UPDATE sessions SET last_event_seq = $1 WHERE id = $2", length, session_id
+            )
+        await conn.execute("UPDATE wf_runs SET last_event_seq = last_event_seq + 1")
+
+    async def unexpected(*_: Any, **__: Any) -> Any:
+        raise AssertionError("read a journal of a trace that is too long")
+
+    monkeypatch.setattr(trace_q, "read_session_journal_batched", unexpected)
+    monkeypatch.setattr(trace_q, "read_run_journal_batched", unexpected)
+    if too_long == "the root":
+        monkeypatch.setattr(trace_service, "_walk", unexpected)
+    with pytest.raises(ValidationError, match="more than the 100,000 one request may read"):
+        await trace_service.get_trace(pool, root_kind="run", root_id=root, account_id=account_id)
 
 
 async def test_reverse_index_used_by_children_of_predicate(

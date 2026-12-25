@@ -1,10 +1,11 @@
 """Unit tests for the switch_channel recap renderer (issue #52 fixes).
 
-The recap builder is exposed as
-:func:`aios.tools.switch_channel.render_reorient_block` — a pure
-function over the session's message events.  These tests construct
-synthetic :class:`~aios.models.events.Event` lists and exercise the
-rendering behavior without touching the database.
+The recap builder is :func:`aios.tools.switch_channel.render_reorient_block`,
+a pure function over the messages on one channel.  These tests construct
+synthetic logs of :class:`~aios.models.events.Event` and render them through
+:func:`tests.helpers.switch_channel.recap_from_log`, which picks out those
+messages as the tool's queries do
+(``tests/integration/test_switch_channel_reads.py`` holds the two together).
 """
 
 from __future__ import annotations
@@ -16,8 +17,8 @@ from aios.harness.channels import SWITCH_CHANNEL_METADATA_KEY
 from aios.models.events import Event
 from aios.tools.switch_channel import (
     RE_ORIENT_FLOOR_TOKENS,
-    render_reorient_block,
 )
+from tests.helpers.switch_channel import recap_from_log
 
 CHAN_A = "signal/acct/chat-a"
 CHAN_B = "signal/acct/chat-b"
@@ -159,13 +160,13 @@ def _assistant_with_tool_call(
 class TestRecapFiltering:
     def test_empty_channel_returns_fallback(self) -> None:
         events: list[Event] = [_user(1, channel=CHAN_B, content="other")]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "no prior messages on this channel" in out
         assert CHAN_A in out
 
     def test_includes_peer_user_events(self) -> None:
         events = [_user(1, channel=CHAN_A, content="hello", sender="Alice")]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "hello" in out
         assert "Alice" in out
 
@@ -185,7 +186,7 @@ class TestRecapFiltering:
                 arguments={"text": "on it"},
             ),
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "peer message" in out
         assert "signal_send" in out
         assert '"text": "on it"' in out
@@ -204,7 +205,7 @@ class TestRecapFiltering:
                 arguments={"text": "reply on B"},
             ),
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "peer on A" in out
         assert "reply on B" not in out
 
@@ -222,7 +223,7 @@ class TestRecapFiltering:
                 arguments={"text": "phone-down send"},
             ),
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "peer" in out
         assert "phone-down send" not in out
 
@@ -240,7 +241,7 @@ class TestRecapFiltering:
             # focal has moved by the time the result arrives.
             _tool(3, tool_call_id="call_1", channel=CHAN_A, content="bash output"),
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "bash output" in out
 
     def test_excludes_switch_channel_tool_results(self) -> None:
@@ -264,7 +265,7 @@ class TestRecapFiltering:
                 marker_target=CHAN_A,
             ),
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "prior recap content we must not re-embed" not in out
         assert "peer" in out
 
@@ -277,7 +278,7 @@ class TestRecapRendering:
         empty-channel line.
         """
         events = [_assistant(1, focal=CHAN_A, text="hello world")]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "hello world" not in out
         assert "no prior messages on this channel" in out
 
@@ -299,7 +300,7 @@ class TestRecapRendering:
         # Splice in text alongside the tool_calls to simulate a turn
         # that both writes text and sends.
         events[1].data["content"] = "thinking out loud"
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "thinking out loud" not in out
         assert '"text": "real reply"' in out
 
@@ -319,7 +320,7 @@ class TestRecapRendering:
                 arguments={"text": "hello peer", "quote_id": "abc"},
             ),
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "[you called: signal_send(" in out
         assert '"text": "hello peer"' in out
         assert '"quote_id": "abc"' in out
@@ -358,7 +359,7 @@ class TestRecapRendering:
                 },
             ],
         )
-        out = render_reorient_block([asst], CHAN_A)
+        out = recap_from_log([asst], CHAN_A)
         assert isinstance(out, str)
         # All three calls appear in the recap.
         assert '"text": "first"' in out
@@ -371,14 +372,14 @@ class TestRecapRendering:
 
     def test_fences_top_and_bottom(self) -> None:
         events = [_user(1, channel=CHAN_A, content="msg")]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert isinstance(out, str)
         assert out.startswith(f"━━━ Recap: recent messages on {CHAN_A} ━━━")
         assert out.rstrip().endswith("━━━ End recap ━━━")
 
     def test_body_lines_are_blockquoted(self) -> None:
         events = [_user(1, channel=CHAN_A, content="msg")]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert isinstance(out, str)
         # Body lines within the fences all start with "> " (or are a
         # bare ">" for blank spacing lines between blocks).
@@ -393,7 +394,7 @@ class TestRecapRendering:
         as nested markdown quote).
         """
         events = [_user(1, channel=CHAN_A, content="> quoted reply")]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "> \\> quoted reply" in out
         assert "> > quoted reply" not in out
 
@@ -403,7 +404,7 @@ class TestRecapRendering:
         induced truncation.
         """
         events = [_user(i, channel=CHAN_A, content=f"m{i}") for i in range(1, 3)]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "m1" in out
         assert "m2" in out
 
@@ -425,7 +426,7 @@ class TestRecapRendering:
         for e in events:
             e.focal_channel_at_arrival = CHAN_B
             e.channel = CHAN_A  # peers still belong to their origin channel
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         for i in range(1, 81):
             assert f"m{i:03d}" in out, f"unread peer m{i:03d} missing from recap"
 
@@ -443,7 +444,7 @@ class TestRecapRendering:
         new = _user(100, channel=CHAN_A, content="fresh", sender="Alice")
         new.focal_channel_at_arrival = CHAN_B
         events: list[Event] = [*older, new]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "fresh" in out
         # Floor enforces padding: we should see older content backfilled,
         # not just the single unread event.
@@ -467,7 +468,7 @@ class TestRecapRendering:
             _user(100, channel=CHAN_A, content="peer later", sender="Alice"),
             *[_assistant(200 + i, focal=CHAN_A, text=f"post-mono {i}") for i in range(20)],
         ]
-        out = render_reorient_block(events, CHAN_A)
+        out = recap_from_log(events, CHAN_A)
         assert "peer earlier" in out
         assert "peer later" in out
         # Mono-only assistants render empty (no tool_calls → dropped).
@@ -484,6 +485,6 @@ class TestRecapRendering:
         peer = _user(1, channel=CHAN_A, content="full body please", sender="Alice")
         peer.focal_channel_at_arrival = CHAN_B
         # Keep event.channel = CHAN_A (peer still belongs to A by orig).
-        out = render_reorient_block([peer], CHAN_A)
+        out = recap_from_log([peer], CHAN_A)
         assert "full body please" in out
         assert "Alice" in out

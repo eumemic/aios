@@ -39,7 +39,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute(
-        "ALTER TABLE model_providers DROP COLUMN credentials_set, DROP COLUMN api_key_set, "
-        "DROP COLUMN version, DROP COLUMN litellm_defaults"
-    )
+    op.execute("ALTER TABLE model_providers DROP COLUMN credentials_set, DROP COLUMN api_key_set, "
+        "DROP COLUMN version, DROP COLUMN litellm_defaults")
