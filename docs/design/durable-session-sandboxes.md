@@ -136,11 +136,13 @@ the overlay2-verified §5.2/§5.6 pseudocode and are what the implementation shi
   containerd image store, and the containerd-snapshotter / runsc overlay copy-up more.
   Create stamps that empty `SizeRw` before tenant exec; the identity short-circuit fires
   on `SizeRw - baseline <= sandbox_snapshot_empty_floor_bytes` (default 8 KiB of tenant
-  writes) **and** no new `docker diff` paths since create. SizeRw-delta alone overshoots
-  under runsc: gVisor's default rootfs overlay (and the operator `type=image` mount)
-  inflates create-time SizeRw so a 64 KiB tenant write still looks empty. The diff veto
-  keeps salvage/commit/flatten working; a matching diff keeps chat-only sessions at
-  `skipped_empty`. An `== 0` test would never fire in prod. The gVisor validation
+  writes) **and** `docker diff` shows nothing but what the engine makes itself: its own
+  files, the mount points the image lacks, and the directories above them. SizeRw-delta
+  alone overshoots under runsc: gVisor's default rootfs overlay (and the operator
+  `type=image` mount) inflates create-time SizeRw so a 64 KiB tenant write still looks
+  empty. The diff veto keeps salvage/commit/flatten working. The diff reads the whole
+  filesystem, so it runs only for a layer that looks empty, never at create.
+  An `== 0` test would never fire in prod. The gVisor validation
   runtime stanza passes `--overlay2=none` so tenant writes land in Docker's writable
   layer, and `--oci-seccomp` so the authored profile is loaded inside the Sentry.
   runsc still mounts tmpfs over an *empty* `/tmp`; the sandbox image plants
@@ -157,11 +159,14 @@ the overlay2-verified §5.2/§5.6 pseudocode and are what the implementation shi
   `clone` stay denied, and the unconditional #807 deny block keeps
   mount/umount/setns/unshare/keyctl/bpf at EPERM inside any namespace created
   that way, so the egress and mount lockdowns are not reachable from it.
-- **Flatten is budget-driven; the layer wall does not exist.** The overlay2 ~125-layer
-  commit wall is absent on the containerd store (a chain ran cleanly through 250 layers).
-  Flatten is therefore driven by the per-session unique-bytes budget (storage), with layer
-  depth as a *soft* performance guard at a generous ceiling (`_FLATTEN_DEPTH_CEILING = 200`,
-  below the kernel overlayfs lower-layer max), not a hard-wall dodge. The rest of the
+- **Flatten is budget-driven, with a hard layer wall behind it.** The overlay2 ~125-layer
+  commit wall is absent on the containerd store (a chain ran cleanly through 250 layers
+  on a fresh daemon). But the kernel takes a mount's options in one 4096-byte page, and
+  an image too deep to fit can never be started again. A production daemon reached that
+  at 182 layers: there each commit adds two lower directories, about 22 bytes with
+  seven-digit snapshot ids, and the ids only grow. Flatten is therefore driven by the
+  per-session unique-bytes budget (storage), with `_FLATTEN_DEPTH_CEILING = 100` well
+  below that wall. The rest of the
   containerd verification battery (label inheritance through commit, `rmi` parent-chain
   cascade, `images -a` residue visibility, `export|import` flatten + config strip, the
   `prune --filter 'label!='` exemption) confirmed the design unchanged.
@@ -182,7 +187,7 @@ resume is a cold start that happens to run from a persisted rootfs.
 | `spec_version` recycle (a today-feature) | FS preserved | **loses entire FS** (pure A) or imports B's machinery (hybrid) | FS preserved |
 | Snapshot cost per idle cycle | 0.3–15 s commit, delta-sized (fresh container ⇒ empty layer ⇒ per-cycle delta) | ~0 (stop) | ~0 (structural) |
 | Failure surface | lineage gate + salvage + flatten + image GC + pointer/store reconciliation | smallest | smallest (no snapshot step exists) |
-| Layer/chain management | flatten on the unique-bytes budget (depth ≥ 200 soft guard — §3); flattened image duplicates base (~466 MB) | none | none |
+| Layer/chain management | flatten on the unique-bytes budget (or depth ≥ 100 — §3); flattened image duplicates base (~466 MB) | none | none |
 | Quota on prod ext4 | commit-time accounting (`SizeRw`, image sizes) | `SizeRw` scan | **best**: per-session loopback ext4 = kernel ENOSPC at write time |
 | Deployment change | none beyond the §9 prune-cron/budget lockstep (shard shape); elastic pool adds a registry/object store (§9.3) | same as B | privileged worker + podman/netavark/crun in the worker image; macOS dev can't run it (two backends, flagship behavior untestable locally) |
 | Security posture refresh at resume | **yes** (current flags) | no (frozen) | yes |
@@ -283,7 +288,7 @@ docker image inspect <tag>   → .Id, layer depth, .Size      # absent → first
 LINEAGE GATE: proceed iff tag absent OR tag.Id == corpse.Image   # else skipped_stale
 docker inspect --size <id>   → SizeRw
 SizeRw - create-time baseline <= empty_floor → skipped_empty  # identity (containerd no-write == 4096; §3)
-flatten? (unique-bytes over per-session budget [primary], or depth+1 ≥ 200 [soft guard] — §3)
+flatten? (unique-bytes over per-session budget [primary], or depth+1 ≥ 100 — §3)
   COMMIT:  docker commit --change 'ENV K='  (per key in aios.env_keys ONLY)  <id> <tag>
   FLATTEN: docker export <id> | docker import
              --change 'CMD ["tail","-f","/dev/null"]'
@@ -515,11 +520,10 @@ answerable from logs.
 ### 5.6 Flatten policy
 
 Each nonzero idle cycle adds one layer. On the overlay2 graphdriver commits hard-fail at
-a ~125-layer wall; the production **containerd image store has no such wall** (a chain ran
-cleanly through 250 layers — §3), so flatten is driven primarily by the per-session
-**unique-bytes budget**, with layer depth as a *soft* performance guard. Flatten
-(`export | import`) when unique bytes exceed the per-session budget, or when `depth+1 ≥
-200` (a generous backstop below the kernel overlayfs lower-layer max) — flatten applies
+a ~125-layer wall; on the production **containerd image store** a commit still succeeds,
+but the kernel refuses to mount the result (at 182 layers on one daemon — §3). Flatten is
+driven primarily by the per-session **unique-bytes budget**. Flatten (`export | import`)
+when unique bytes exceed the per-session budget, or when `depth+1 ≥ 100` — flatten applies
 whiteouts, so it is also what makes "delete files to
 shrink" actually work, and it strips baked config entirely (the definitive secret-residue
 scrub). Cost honesty: a flattened image is a standalone rootfs that stops sharing the

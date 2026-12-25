@@ -49,12 +49,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from cryptography.hazmat.primitives import serialization
+
 from aios.config import get_settings
 from aios.logging import get_logger
 from aios.models.environments import EnvironmentConfig, LimitedNetworking, PackageManager
 from aios.sandbox.backends.base import SandboxBackend, SandboxBackendError, SandboxHandle
 from aios.sandbox.credential_dns import CREDENTIAL_SENTINEL_IP
-from aios.sandbox.egress_ca import CA_CERT_SANDBOX_PATH, get_egress_ca
+from aios.sandbox.egress_ca import (
+    CA_CERT_SANDBOX_PATH,
+    SYSTEM_CA_BUNDLE_PATH,
+    get_egress_ca,
+)
 from aios.sandbox.env_keys import PATH_ENV_KEY
 
 log = get_logger("aios.sandbox.setup")
@@ -162,12 +168,26 @@ async def install_egress_ca(backend: SandboxBackend, handle: SandboxHandle) -> N
     bash's printf would otherwise parse as an (invalid) option string.
     Single-quoting the PEM is safe because cryptography's PEM output is
     strictly base64 alphabet plus dashes/newlines — never a quote.
+
+    A resumed sandbox has all of this from its first start, and installing it again
+    would take a second and add a layer to every snapshot. So nothing is done when
+    the drop-in holds a certificate with this CA's key and the bundle holds that
+    certificate. The certificate itself differs from one worker process to the
+    next, but a leaf chains to any with the same key.
     """
-    cert_pem = get_egress_ca().cert_pem
+    ca = get_egress_ca()
+    public_key = ca.private_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    path = CA_CERT_SANDBOX_PATH
     cmd = (
-        f"mkdir -p {CA_CERT_SANDBOX_PATH.rsplit('/', 1)[0]} && "
-        f"printf '%s' '{cert_pem}' > {CA_CERT_SANDBOX_PATH} && "
-        "update-ca-certificates"
+        f'[ "$(openssl x509 -noout -pubkey -in {path} 2>/dev/null)" = '
+        f"'{public_key.decode('ascii').strip()}' ] && "
+        # The first line of the payload, which carries the random serial.
+        f'grep -qF "$(sed -n 2p {path})" {SYSTEM_CA_BUNDLE_PATH} || {{ '
+        f"mkdir -p {path.rsplit('/', 1)[0]} && "
+        f"printf '%s' '{ca.cert_pem}' > {path} && "
+        "update-ca-certificates; }"
     )
     settings = get_settings()
     result = await backend.exec(
