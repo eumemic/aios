@@ -35,7 +35,9 @@ async def test_transport_faults_are_tool_bails(exc: httpx.HTTPError) -> None:
 
 async def test_http_status_is_a_tool_bail() -> None:
     request = httpx.Request("POST", "https://api.tavily.com/extract")
-    response = httpx.Response(503, text="upstream down", request=request)
+    # The reason comes after the URL it is about, however long that is.
+    url = "https://example.com/" + "x" * 500
+    response = httpx.Response(503, text=f"{url}: upstream down", request=request)
     client = AsyncMock()
     client.__aenter__.return_value = client
     client.post.return_value = response
@@ -45,8 +47,8 @@ async def test_http_status_is_a_tool_bail() -> None:
         patch("aios.tools.tavily.httpx.AsyncClient", return_value=client),
         pytest.raises(ToolBail) as raised,
     ):
-        await tavily_request("extract", {"urls": ["https://example.com"]})
-    assert "503" in raised.value.message
+        await tavily_request("extract", {"urls": [url]})
+    assert raised.value.message == f"HTTP 503: {url}: upstream down"
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -21,9 +22,9 @@ def mock_tavily() -> Any:
 
 @pytest.fixture
 def mock_safe_url() -> Any:
-    """Patch is_safe_url for web_fetch."""
-    with patch("aios.tools.web_fetch.is_safe_url") as m:
-        m.return_value = True
+    """Patch why_unsafe for web_fetch."""
+    with patch("aios.tools.web_fetch.why_unsafe") as m:
+        m.return_value = None
         yield m
 
 
@@ -65,10 +66,51 @@ class TestWebFetchHandler:
     ) -> None:
         # Post-#1680: an expected fetch failure raises ``ToolBail`` (one typed
         # failure channel) rather than returning a bare ``{"error": ...}`` dict.
-        mock_safe_url.return_value = False
+        mock_safe_url.return_value = "URL targets a private/internal address"
         with pytest.raises(ToolBail) as excinfo:
             await web_fetch_handler("sess_01TEST", {"url": "http://169.254.169.254/metadata"})
         assert "private/internal" in excinfo.value.message
+        mock_tavily.assert_not_awaited()
+
+    async def test_page_that_turns_away_the_plain_request(
+        self, mock_tavily: AsyncMock, mock_safe_url: Any
+    ) -> None:
+        """Of 64 pages that had failed for agents, a second try with the thorough mode
+        could read 15."""
+        url = "https://example.com/jobs"
+        mock_tavily.side_effect = [
+            {"results": [], "failed_results": [{"url": url, "error": "Failed to fetch url"}]},
+            {"results": [{"url": url, "raw_content": "# Jobs"}], "failed_results": []},
+        ]
+        assert (await web_fetch_handler("sess_01TEST", {"url": url}))["content"] == "# Jobs"
+        assert [call.args[1]["extract_depth"] for call in mock_tavily.await_args_list] == [
+            "basic",
+            "advanced",
+        ]
+
+    async def test_says_why_there_is_no_content(
+        self, mock_tavily: AsyncMock, mock_safe_url: Any
+    ) -> None:
+        url = "https://example.com/gone"
+        for answer, reason in (
+            (
+                {"failed_results": [{"url": url, "error": "404 page not found"}]},
+                "404 page not found",
+            ),
+            ({"results": []}, "no reason given"),
+        ):
+            mock_tavily.return_value = answer
+            with pytest.raises(ToolBail) as excinfo:
+                await web_fetch_handler("sess_01TEST", {"url": url})
+            assert excinfo.value.message == f"No content returned for URL: {reason}"
+
+    async def test_unknown_host_is_not_called_private(self, mock_tavily: AsyncMock) -> None:
+        with (
+            patch("aios.tools.url_safety.socket.getaddrinfo", side_effect=socket.gaierror),
+            pytest.raises(ToolBail) as excinfo,
+        ):
+            await web_fetch_handler("sess_01TEST", {"url": "https://no-such-host.example/"})
+        assert excinfo.value.message == "Blocked: no address found for host 'no-such-host.example'"
         mock_tavily.assert_not_awaited()
 
     async def test_missing_url_raises(self):
