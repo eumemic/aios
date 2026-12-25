@@ -1,0 +1,521 @@
+"""Everything a turn does to the event log is bounded by what is new, never by
+how long the session has been running.
+
+``test_read_path_complexity.py`` checks reads that somebody registered, on plans
+Postgres picks for a small database. Both halves of that failed in production on
+2026-12-25: a routine ``ANALYZE`` moved the cost estimates on the largest
+session, reads that had always planned well started walking its whole history,
+every step hit the 30 s statement timeout, and the session stopped answering.
+Several of those reads had never been registered.
+
+So this file does not look at a list, and does not look at plan shapes. It runs
+real turns on a session with a long, skewed history, intercepts every statement
+the harness sends, and counts the ``events`` rows each one actually examines. It
+does that under several ``random_page_cost`` settings, because the regression was
+a plan that was only right while the estimates were lucky. A read added to the
+turn path tomorrow is covered without anyone registering it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import asyncpg
+import pytest
+
+from aios.db.queries import append_event, session_errored_predicate
+from aios.db.queries.events import (
+    _ASST_TURNS_BY_CALL_ID_SQL,
+    UNHARVESTED_MODEL_DISPATCH_PARKS_SQL,
+)
+from aios.db.queries.sessions import _WAKE_PRIORITY_CONTEXT_SQL
+from aios.harness import runtime
+from aios.harness.loop import _PREEMPT_STARVATION_COUNT_SQL
+from aios.harness.sweep import (
+    GHOST_ASST_SQL,
+    GHOST_LIFECYCLE_SQL,
+    GHOST_RESULT_ROWS_SQL,
+    OPEN_CANDIDATES_ASST_SQL,
+    UNREACTED_ROWS_FLOORED_SQL,
+    UNREACTED_ROWS_SQL,
+    find_sessions_needing_inference,
+    wake_sessions_needing_inference,
+)
+from aios.models.agents import ToolSpec
+from aios.services.sessions import list_confirmed_unresolved_tool_calls
+from tests.conftest import needs_docker
+from tests.e2e.harness import Harness, assistant, tool_call
+from tests.support import events_rows_examined
+
+pytestmark = pytest.mark.docker
+
+_ACCOUNT = "acc_test_stub"
+
+# History on the one long session, in the proportions of the largest production
+# session: mostly spans, a tenth messages. Ten rows per block: user, assistant
+# with a tool call, its result, a lifecycle row, six spans.
+_BLOCKS = 6_000
+_HISTORY = _BLOCKS * 10
+# One request edge pair (opened + answered) every this many blocks.
+_BLOCKS_PER_REQUEST = 20
+_REQUESTS = _BLOCKS // _BLOCKS_PER_REQUEST
+# Tokens per message, so the retained window is a few hundred rows.
+_TOKENS = 1_000
+# Everyone else: many short sessions. This is what makes "rows per session" look
+# small to the planner and the long session an outlier, as in production.
+_SMALL_SESSIONS = 2_000
+_SMALL_EVENTS = 6
+
+# The most ``events`` rows any one statement may examine. The largest legitimate
+# read is the context window itself (~150 messages at these settings); reading
+# any one kind of history costs thousands.
+_BUDGET = 400
+
+_PAGE_COSTS = (1.1, 4.0, 40.0)
+
+# Recovery's fleet-wide park scan names no session, so there is no tail to bound
+# it by: it reads every park there is, through a partial index holding nothing
+# else. ``test_sweep_perf.py`` pins that index at the default costs.
+_FLEET_WIDE = frozenset({UNHARVESTED_MODEL_DISPATCH_PARKS_SQL.format(scope_clause="")})
+
+
+# ─── measuring ───────────────────────────────────────────────────────────────
+
+_READS_EVENTS = re.compile(r"\b(?:FROM|JOIN)\s+events\b", re.IGNORECASE)
+_EXPLAINABLE = re.compile(r"^\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
+_METHODS = ("fetch", "fetchrow", "fetchval", "execute")
+_REAL = {name: getattr(asyncpg.Connection, name) for name in _METHODS}
+
+
+async def _rows_examined(
+    conn: asyncpg.Connection[Any], sql: str, args: tuple[Any, ...]
+) -> dict[float, int]:
+    """Run ``sql`` under ``EXPLAIN ANALYZE`` once per page cost, undoing it each time."""
+    out: dict[float, int] = {}
+    for cost in _PAGE_COSTS:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await _REAL["execute"](conn, f"SET LOCAL random_page_cost = {cost}")
+            raw = await _REAL["fetchval"](conn, f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", *args)
+        finally:
+            await tx.rollback()
+        doc = json.loads(raw) if isinstance(raw, str) else raw
+        out[cost] = events_rows_examined(doc[0]["Plan"])
+    return out
+
+
+class EventsWork:
+    """Worst ``events`` rows examined per statement text, while recording."""
+
+    def __init__(self) -> None:
+        self.recording = False
+        self.worst: dict[str, dict[float, int]] = {}
+
+    def over_budget(self) -> dict[str, dict[float, int]]:
+        return {
+            sql: w
+            for sql, w in self.worst.items()
+            if sql not in _FLEET_WIDE and max(w.values()) > _BUDGET
+        }
+
+    @contextmanager
+    def record(self) -> Iterator[None]:
+        self.recording = True
+        try:
+            yield
+        finally:
+            self.recording = False
+
+
+@pytest.fixture
+def events_work(monkeypatch: pytest.MonkeyPatch) -> EventsWork:
+    """Measure every statement that reads ``events``, on the connection and at
+    the moment the harness sends it (so it sees the same rows)."""
+    work = EventsWork()
+
+    def measured(name: str) -> Any:
+        real = _REAL[name]
+
+        async def call(conn: Any, sql: str, *args: Any, **kwargs: Any) -> Any:
+            if work.recording and _READS_EVENTS.search(sql) and _EXPLAINABLE.match(sql):
+                seen = work.worst.setdefault(sql, dict.fromkeys(_PAGE_COSTS, 0))
+                for cost, rows in (await _rows_examined(conn, sql, args)).items():
+                    seen[cost] = max(seen[cost], rows)
+            return await real(conn, sql, *args, **kwargs)
+
+        return call
+
+    for name in _METHODS:
+        monkeypatch.setattr(asyncpg.Connection, name, measured(name))
+    return work
+
+
+# ─── the long session ────────────────────────────────────────────────────────
+
+
+async def _backfill_history(pool: asyncpg.Pool[Any], session_id: str) -> None:
+    """Give a freshly idle session a long, fully settled past.
+
+    Every tool call has its result, every request its response, and every
+    stimulus was reacted to, so nothing in here is work for the next turn.
+    """
+    async with pool.acquire() as conn:
+        base = await conn.fetchrow(
+            "SELECT s.last_event_seq AS seq, e.* FROM sessions s CROSS JOIN LATERAL ("
+            "  SELECT cumulative_tokens AS tokens, cumulative_messages AS messages,"
+            "         cumulative_text_mass AS text, cumulative_tool_use_mass AS tool_use,"
+            "         cumulative_tool_result_mass AS tool_result"
+            "    FROM events WHERE session_id = s.id AND cumulative_tokens IS NOT NULL"
+            "   ORDER BY seq DESC LIMIT 1) e WHERE s.id = $1",
+            session_id,
+        )
+        assert base is not None
+        await conn.execute(
+            """
+            INSERT INTO events (
+                id, session_id, account_id, seq, kind, role, data, created_at,
+                cumulative_tokens, cumulative_messages, cumulative_text_mass,
+                cumulative_tool_use_mass, cumulative_tool_result_mass, cumulative_thinking_mass)
+            SELECT 'evt_hist_' || lpad((b * 10 + k)::text, 12, '0'), $1, $2,
+                   $3::bigint + b * 10 + k + 1,
+                   CASE WHEN k < 3 THEN 'message' WHEN k = 3 THEN 'lifecycle' ELSE 'span' END,
+                   CASE k WHEN 0 THEN 'user' WHEN 1 THEN 'assistant' WHEN 2 THEN 'tool' END,
+                   CASE
+                     WHEN k = 0 THEN jsonb_build_object('role', 'user', 'content', 'u' || b,
+                                                        'metadata', jsonb_build_object('n', b))
+                     WHEN k = 1 THEN jsonb_build_object(
+                          'role', 'assistant', 'content', '', 'reacting_to', $3::bigint + b * 10 + 1,
+                          'tool_calls', jsonb_build_array(jsonb_build_object(
+                              'id', 'old_' || b, 'type', 'function',
+                              'function', jsonb_build_object('name', 'lookup', 'arguments', '{}'))))
+                     WHEN k = 2 THEN jsonb_build_object('role', 'tool', 'name', 'lookup',
+                                                        'tool_call_id', 'old_' || b, 'content', 'ok')
+                     WHEN k = 3 AND b % $4::int = 0 THEN jsonb_build_object(
+                          'event', 'request_opened', 'request_id', 'req_' || b / $4::int,
+                          'awaited', true, 'caller', jsonb_build_object('kind', 'run', 'id', 'wfr_x'))
+                     WHEN k = 3 AND b % $4::int = 1 THEN jsonb_build_object(
+                          'event', 'request_response', 'request_id', 'req_' || b / $4::int,
+                          'is_error', false, 'result', 'ok')
+                     WHEN k = 3 THEN jsonb_build_object('event', 'turn_ended')
+                     WHEN k = 4 THEN jsonb_build_object('event', 'step_start')
+                     WHEN k = 5 THEN jsonb_build_object('event', 'tool_execute_start',
+                                                        'tool_call_id', 'old_' || b)
+                     WHEN k = 9 THEN jsonb_build_object('event', 'step_end')
+                     ELSE jsonb_build_object('event', 'sweep_start')
+                   END,
+                   now() - interval '30 days',
+                   CASE WHEN k < 3 THEN $5::bigint + $10::bigint * (b * 3 + k + 1) END,
+                   CASE WHEN k < 3 THEN $6::bigint + b * 2 + LEAST(k + 1, 2) END,
+                   CASE WHEN k < 3 THEN $7::bigint + $10::bigint * (b + 1) END,
+                   CASE WHEN k < 3 THEN $8::bigint + $10::bigint * (b + LEAST(k, 1)) END,
+                   CASE WHEN k < 3 THEN $9::bigint + $10::bigint * (b + k / 2) END,
+                   CASE WHEN k < 3 THEN 0 END
+              FROM generate_series(0, $11::int - 1) b, generate_series(0, 9) k
+            """,
+            session_id,
+            _ACCOUNT,
+            base["seq"],
+            _BLOCKS_PER_REQUEST,
+            base["tokens"],
+            base["messages"],
+            base["text"],
+            base["tool_use"],
+            base["tool_result"],
+            _TOKENS,
+            _BLOCKS,
+        )
+        end = base["seq"] + _HISTORY
+        await conn.execute(
+            "UPDATE sessions SET last_event_seq = $2::bigint, last_reacted_seq = $2::bigint, "
+            "       last_user_seq = $2::bigint - 9, last_stimulus_seq = $2::bigint - 7, "
+            "       open_tool_call_floor_seq = $2::bigint - 9, open_request_scan_floor = $2::bigint - 9 "
+            " WHERE id = $1",
+            session_id,
+            end,
+        )
+        await conn.execute(
+            "INSERT INTO sessions (id, agent_id, environment_id, workspace_volume_path, "
+            "                      account_id, last_event_seq, last_reacted_seq) "
+            "SELECT 'sess_small_' || g, s.agent_id, s.environment_id, '/tmp/ws_small', "
+            "       s.account_id, $2::bigint, $2::bigint "
+            "  FROM sessions s, generate_series(1, $3::int) g WHERE s.id = $1",
+            session_id,
+            _SMALL_EVENTS,
+            _SMALL_SESSIONS,
+        )
+        await conn.execute(
+            "INSERT INTO events (id, session_id, account_id, seq, kind, role, data) "
+            "SELECT 'evt_small_' || g || '_' || q, 'sess_small_' || g, $1, q, "
+            "       CASE WHEN q % 3 = 0 THEN 'message' ELSE 'span' END, "
+            "       CASE WHEN q % 3 = 0 THEN 'user' END, "
+            '       CASE WHEN q % 3 = 0 THEN \'{"role": "user", "content": "hi"}\'::jsonb '
+            '            ELSE \'{"event": "step_start"}\'::jsonb END '
+            "  FROM generate_series(1, $2::int) g, generate_series(1, $3::int) q",
+            _ACCOUNT,
+            _SMALL_SESSIONS,
+            _SMALL_EVENTS,
+        )
+        await conn.execute("ANALYZE events")
+        await conn.execute("ANALYZE sessions")
+
+
+@pytest.fixture
+async def long_session(harness: Harness) -> AsyncIterator[str]:
+    async def lookup(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    harness.register_tool("lookup", lookup)
+    harness.script_model([assistant("hello")])
+    session = await harness.start(
+        "hi",
+        tool_specs=[
+            ToolSpec(
+                type="custom",
+                name="client_tool",
+                description="run by the client",
+                input_schema={"type": "object", "properties": {}},
+            ),
+        ],
+        preempt_policy="preempt",
+    )
+    await harness.run_until_idle(session.id)
+    await _backfill_history(runtime.require_pool(), session.id)
+    yield session.id
+
+
+# ─── the gate ────────────────────────────────────────────────────────────────
+
+
+@needs_docker
+class TestTurnPathReadsAreBounded:
+    async def test_every_statement_of_a_turn(
+        self,
+        harness: Harness,
+        long_session: str,
+        events_work: EventsWork,
+        open_procrastinate_app: None,
+    ) -> None:
+        """A user message, a lone tool call, a parallel batch, then a call left
+        open for the client; plus the sweeps and wake lookups around them. The
+        procrastinate app is open, so tail sweeps enqueue their real wakes."""
+        pool = runtime.require_pool()
+        registry = runtime.require_inflight_tool_registry()
+        harness.script_model(
+            [
+                assistant(tool_calls=[tool_call("lookup", call_id="new_1")]),
+                assistant(
+                    tool_calls=[
+                        tool_call("lookup", call_id="new_2"),
+                        tool_call("lookup", call_id="new_3"),
+                    ]
+                ),
+                assistant(tool_calls=[tool_call("client_tool", call_id="new_4")]),
+            ]
+        )
+        with events_work.record():
+            await harness.inject_message(long_session, "do some work")
+            # What the preempt watcher asks when this lands mid-inference.
+            assert await find_sessions_needing_inference(
+                pool, registry, session_id=long_session, reacted_floor=1
+            ) == {long_session}
+            await harness.run_until_idle(long_session)
+            # Parked on the client: the periodic sweep's open-call branch.
+            await wake_sessions_needing_inference(pool, registry)
+
+        assert harness._response_idx == 3, "the scripted turn did not run to the end"
+        # Not vacuous: the reads that took production down all ran.
+        ran = events_work.worst.keys()
+        for sql in (
+            UNREACTED_ROWS_SQL,
+            UNREACTED_ROWS_FLOORED_SQL,
+            GHOST_RESULT_ROWS_SQL,
+            GHOST_LIFECYCLE_SQL,
+            OPEN_CANDIDATES_ASST_SQL,
+            _PREEMPT_STARVATION_COUNT_SQL,
+            _WAKE_PRIORITY_CONTEXT_SQL,
+            UNHARVESTED_MODEL_DISPATCH_PARKS_SQL.format(scope_clause="AND ev.session_id = $1"),
+        ):
+            assert sql in ran, f"never executed: {sql}"
+        assert not events_work.over_budget(), _report(events_work)
+
+    async def test_confirmed_tool_dispatch(
+        self, harness: Harness, long_session: str, events_work: EventsWork
+    ) -> None:
+        """Every step asks which confirmed calls still need dispatching. Both
+        answers are bounded: "none", and finding the parent turn of the one."""
+        pool = runtime.require_pool()
+        with events_work.record():
+            assert (
+                await list_confirmed_unresolved_tool_calls(pool, long_session, account_id=_ACCOUNT)
+                == []
+            )
+            harness.script_model([assistant(tool_calls=[tool_call("client_tool", call_id="ask")])])
+            await harness.inject_message(long_session, "ask first")
+            await harness.run_until_idle(long_session)
+            async with pool.acquire() as conn:
+                await append_event(
+                    conn,
+                    account_id=_ACCOUNT,
+                    session_id=long_session,
+                    kind="lifecycle",
+                    data={"event": "tool_confirmed", "tool_call_id": "ask", "result": "allow"},
+                )
+            calls = await list_confirmed_unresolved_tool_calls(
+                pool, long_session, account_id=_ACCOUNT
+            )
+        assert [c["id"] for c in calls] == ["ask"]
+        assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
+        assert not events_work.over_budget(), _report(events_work)
+
+
+# ─── the removed forms ───────────────────────────────────────────────────────
+#
+# The SQL production ran on 2026-12-25, verbatim. Each replacement returns the
+# same answer, and each original blows the budget above, so the gate would have
+# caught it.
+
+_REMOVED_PREEMPT_COUNT = """
+    SELECT count(*)
+      FROM events
+     WHERE session_id = $1
+       AND account_id = $2
+       AND kind = 'span'
+       AND data->>'event' = 'step_preempted'
+       AND seq > COALESCE((
+           SELECT max(a.seq)
+             FROM events a
+            WHERE a.session_id = $1
+              AND a.account_id = $2
+              AND a.kind = 'message'
+              AND a.role = 'assistant'
+       ), 0)
+"""
+
+_REMOVED_GHOST_RESULTS = """
+    SELECT e.session_id, e.data->>'tool_call_id' AS tool_call_id
+      FROM events e
+      JOIN sessions s ON s.id = e.session_id
+     WHERE e.session_id = ANY($1::text[])
+       AND e.kind = 'message'
+       AND e.role = 'tool'
+       AND e.seq >= s.open_tool_call_floor_seq
+"""
+
+_REMOVED_GHOST_ASST = f"""
+    SELECT e.session_id, e.seq, e.data->'tool_calls' AS tool_calls, e.created_at
+      FROM events e
+      JOIN sessions s ON s.id = e.session_id
+     WHERE s.archived_at IS NULL
+       AND s.open_tool_call_count > 0
+       AND NOT {session_errored_predicate("s")}
+       AND e.kind = 'message'
+       AND e.role = 'assistant'
+       AND jsonb_array_length(COALESCE(NULLIF(e.data->'tool_calls', 'null'::jsonb), '[]'::jsonb)) > 0
+       AND e.seq >= s.open_tool_call_floor_seq
+       AND e.session_id = $1
+"""
+
+_REMOVED_WAKE_PRIORITY = """
+    SELECT s.account_id,
+           COALESCE((
+             SELECT CASE req.data->'caller'->>'kind'
+                      WHEN 'run' THEN TRUE
+                      WHEN 'session' THEN (
+                        SELECT caller_s.origin = 'background' FROM sessions caller_s
+                         WHERE caller_s.id = req.data->'caller'->>'id')
+                      ELSE FALSE
+                    END
+               FROM events req
+              WHERE req.session_id = s.id AND req.account_id = s.account_id
+                AND req.kind = 'lifecycle' AND req.data->>'event' = 'request_opened'
+                AND req.data->>'request_id' IS NOT NULL
+                AND NOT EXISTS (
+                      SELECT 1 FROM events resp
+                       WHERE resp.session_id = s.id AND resp.account_id = s.account_id
+                         AND resp.kind = 'lifecycle'
+                         AND resp.data->>'event' = 'request_response'
+                         AND resp.data->>'request_id' = req.data->>'request_id')
+              ORDER BY req.seq DESC LIMIT 1
+           ), FALSE) AS is_background
+      FROM sessions s WHERE s.id = $1
+"""
+
+
+@needs_docker
+class TestRemovedFormsAgreeAndWouldBeCaught:
+    @pytest.mark.parametrize(
+        ("removed", "current", "by_account", "as_array"),
+        [
+            pytest.param(
+                _REMOVED_PREEMPT_COUNT, _PREEMPT_STARVATION_COUNT_SQL, True, False, id="preempt"
+            ),
+            pytest.param(
+                _REMOVED_GHOST_RESULTS, GHOST_RESULT_ROWS_SQL, False, True, id="ghost_results"
+            ),
+            pytest.param(
+                _REMOVED_GHOST_ASST,
+                GHOST_ASST_SQL.format(scope_clause="AND s.id = $1"),
+                False,
+                False,
+                id="ghost_asst",
+            ),
+            pytest.param(
+                _REMOVED_WAKE_PRIORITY, _WAKE_PRIORITY_CONTEXT_SQL, False, False, id="wake_priority"
+            ),
+        ],
+    )
+    async def test_same_answer_unbounded_work(
+        self,
+        harness: Harness,
+        long_session: str,
+        removed: str,
+        current: str,
+        by_account: bool,
+        as_array: bool,
+    ) -> None:
+        # A live tail: preempted twice since the last reply, one call still open.
+        pool = runtime.require_pool()
+        harness.script_model(
+            [
+                assistant(
+                    tool_calls=[
+                        tool_call("lookup", call_id="done"),
+                        tool_call("client_tool", call_id="open"),
+                    ]
+                )
+            ]
+        )
+        await harness.inject_message(long_session, "go")
+        await harness.run_until_idle(long_session)
+        args: tuple[Any, ...] = ([long_session] if as_array else long_session,)
+        if by_account:
+            args = (*args, _ACCOUNT)
+        async with pool.acquire() as conn:
+            for _ in range(2):
+                await append_event(
+                    conn,
+                    account_id=_ACCOUNT,
+                    session_id=long_session,
+                    kind="span",
+                    data={"event": "step_preempted"},
+                )
+            before = [dict(r) for r in await conn.fetch(removed, *args)]
+            after = [dict(r) for r in await conn.fetch(current, *args)]
+            old_work = await _rows_examined(conn, removed, args)
+            new_work = await _rows_examined(conn, current, args)
+        assert after == before
+        assert after, "nothing to compare"
+        assert max(new_work.values()) <= _BUDGET, new_work
+        assert max(old_work.values()) > _BUDGET, old_work
+
+
+def _report(work: EventsWork) -> str:
+    lines = [f"statements examining more than {_BUDGET} events rows of a {_HISTORY}-row history:"]
+    for sql, worst in sorted(work.over_budget().items(), key=lambda kv: -max(kv[1].values())):
+        lines.append(f"  {worst} (by random_page_cost) :: {' '.join(sql.split())[:400]}")
+    return "\n".join(lines)

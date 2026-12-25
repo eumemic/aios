@@ -20,7 +20,7 @@ issues, driven through a fake connection (no docker):
 
 Since #1710, a session with an EMPTY unreacted set and no in-flight task is no
 longer decided from the unreacted query alone: it is routed to the
-dispatch-narrowing branch (``OPEN_CANDIDATES_ASST_SQL`` + ``ALL_RESULT_ROWS_SQL``
+dispatch-narrowing branch (``OPEN_CANDIDATES_ASST_SQL`` + ``GHOST_RESULT_ROWS_SQL``
 + ``AGENT_SURFACE_SQL`` + ``GHOST_LIFECYCLE_SQL``, all scoped to just that
 handful of sids) so a session parked purely on externally-executed work is not
 re-woken every sweep. That narrowing's own bounded-fetch contract is covered by
@@ -116,7 +116,7 @@ async def test_no_unreacted_events_with_no_open_calls_not_admitted() -> None:
     conn = _dispatching_conn(
         [
             ("s.last_reacted_seq", []),  # UNREACTED_ROWS_SQL
-            ("role = 'tool'", []),  # ALL_RESULT_ROWS_SQL
+            ("role = 'tool'", []),  # GHOST_RESULT_ROWS_SQL
             ("s.open_tool_call_count > 0", []),  # OPEN_CANDIDATES_ASST_SQL
             ("av.tools", []),  # AGENT_SURFACE_SQL
             ("tool_confirmed", []),  # GHOST_LIFECYCLE_SQL
@@ -172,11 +172,11 @@ async def test_user_message_bypasses_batch_fetch() -> None:
 
 
 async def test_removed_unbounded_constants_are_gone() -> None:
-    """The two unbounded lifetime scans the batch filter used are removed from
-    its query surface. ``ALL_RESULT_ROWS_SQL`` survives ONLY for ghost repair
-    (bounded upstream by ``open_tool_call_count > 0``); ``ALL_ASST_ROWS_SQL`` —
-    the 126 MB payload fetch — is deleted outright."""
+    """The two unbounded lifetime scans the batch filter used are deleted
+    outright: ``ALL_ASST_ROWS_SQL`` (the 126 MB payload fetch) and
+    ``ALL_RESULT_ROWS_SQL`` (every tool result the session ever produced)."""
     assert not hasattr(sweep, "ALL_ASST_ROWS_SQL")
+    assert not hasattr(sweep, "ALL_RESULT_ROWS_SQL")
     # New bounded queries exist and carry their bounds.
     assert "@> ANY" in sweep.REFERENCED_ASST_BATCH_SQL
     assert "jsonb_path_query_array" in sweep.REFERENCED_ASST_BATCH_SQL

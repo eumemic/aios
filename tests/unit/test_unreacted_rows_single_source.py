@@ -18,7 +18,11 @@ from __future__ import annotations
 
 import re
 
-from aios.harness.sweep import UNREACTED_ROWS_SQL, _group_unreacted_rows
+from aios.harness.sweep import (
+    UNREACTED_ROWS_FLOORED_SQL,
+    UNREACTED_ROWS_SQL,
+    _group_unreacted_rows,
+)
 
 
 def test_unreacted_rows_does_not_redefine_the_watermark() -> None:
@@ -48,9 +52,9 @@ def test_unreacted_rows_joins_the_maintained_scalar() -> None:
     JOIN sessions and filter ``e.seq > s.last_reacted_seq``."""
     sql = UNREACTED_ROWS_SQL.lower()
 
-    assert "join sessions" in sql, (
-        "UNREACTED_ROWS_SQL must JOIN sessions to read the maintained "
-        "last_reacted_seq watermark (#1080)."
+    assert re.search(r"from\s+sessions\s+s\b", sql), (
+        "UNREACTED_ROWS_SQL must read the maintained last_reacted_seq watermark "
+        "off the sessions row (#1080), driving from sessions (#2625)."
     )
     assert "last_reacted_seq" in sql, (
         "UNREACTED_ROWS_SQL must filter on the maintained last_reacted_seq scalar (#1080)."
@@ -108,3 +112,22 @@ def test_group_unreacted_rows_groups_by_session_and_handles_none_tcid() -> None:
         "s1": [("user", None), ("tool", "tc1")],
         "s2": [("tool", "tc2")],
     }
+
+
+def test_unreacted_rows_bounds_each_session_by_seq_before_json_filtering() -> None:
+    """#2625: the pre-fix ``events JOIN sessions`` shape let PG scan a session's
+    whole message history (2.3M-event session → ~222k rows), evaluating the JSONB
+    metadata exclusion on every row before applying ``seq > last_reacted_seq``
+    — statement timeout. The query must drive from the requested sessions and
+    read events through a correlated LATERAL bounded by BOTH ``session_id`` and
+    ``seq``, with an ``OFFSET 0`` barrier so the planner cannot flatten it back,
+    and the JSONB exclusion must sit OUTSIDE that barrier."""
+    for sql in (UNREACTED_ROWS_SQL.lower(), UNREACTED_ROWS_FLOORED_SQL.lower()):
+        assert "cross join lateral" in sql
+        assert re.search(r"where\s+s\.id\s*=\s*any\(\$1::text\[\]\)", sql)
+        lateral = sql[sql.index("lateral") : sql.index("offset 0")]
+        assert re.search(r"e\.session_id\s*=\s*s\.id", lateral)
+        assert re.search(r"e\.seq\s*>", lateral)
+        assert "kind = 'message'" in lateral
+        assert "metadata" not in lateral, "JSONB exclusion must run after the seq bound"
+        assert "metadata" in sql[sql.index("offset 0") :]

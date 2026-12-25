@@ -306,7 +306,9 @@ def open_request_anti_join(
         ever proven (by the advance function) against the *awaited* open set;
         floor-bounding the ``awaited_only=False`` reader (wake-priority
         demotion, which must see an unawaited ``Tell`` edge regardless of the
-        awaited-floor's position) would be unsound.
+        awaited-floor's position) would be unsound. That reader applies the
+        floor itself and looks below it separately
+        (``sessions._WAKE_PRIORITY_CONTEXT_SQL``).
       * ``floor_bounded`` requires a **scalar** ``sid`` expression. The bound
         is emitted as a scalar subquery ``(SELECT ... WHERE id = {sid})``; if
         ``sid`` is a batch/array form (e.g. ``ANY($1::text[])``, used by
@@ -319,6 +321,12 @@ def open_request_anti_join(
         list-sessions obligations view in production.
 
     Both guards ``raise ValueError`` — a comment is not a guard.
+
+    The ``OFFSET 0`` in the ``NOT EXISTS`` keeps it a per-edge probe of
+    ``events_request_response_idx`` on ``(session_id, request_id)``. Without it
+    Postgres turns the anti-join into a nested loop, estimates one row either
+    way, and may match ``request_id`` as a join filter over every response in
+    the session: quadratic in requests served (3.2 s at 250 requests).
     """
     if floor_bounded and not awaited_only:
         raise ValueError(
@@ -345,9 +353,10 @@ def open_request_anti_join(
         f"{awaited}"
         f"{floor}"
         "AND NOT EXISTS (SELECT 1 FROM events resp "
-        f"    WHERE resp.session_id = {sid} AND resp.account_id = {acct} "
+        "    WHERE resp.session_id = req.session_id AND resp.account_id = req.account_id "
         "    AND resp.kind = 'lifecycle' AND resp.data->>'event' = 'request_response' "
-        "    AND resp.data->>'request_id' = req.data->>'request_id') "
+        "    AND resp.data->>'request_id' = req.data->>'request_id' "
+        "    OFFSET 0) "
     )
 
 

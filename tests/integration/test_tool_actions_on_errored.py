@@ -178,7 +178,7 @@ async def test_ghost_asst_sql_excludes_errored_session(
 
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            GHOST_ASST_SQL.format(scope_clause="AND e.session_id = $1"),
+            GHOST_ASST_SQL.format(scope_clause="AND s.id = $1"),
             session_id,
         )
     assert rows == [], (
@@ -248,7 +248,7 @@ async def test_ghost_repair_handles_healthy_session_with_open_call(
     # The session's assistant-with-tool_calls row must survive the scan.
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            GHOST_ASST_SQL.format(scope_clause="AND e.session_id = $1"),
+            GHOST_ASST_SQL.format(scope_clause="AND s.id = $1"),
             session_id,
         )
     assert len(rows) == 1, (

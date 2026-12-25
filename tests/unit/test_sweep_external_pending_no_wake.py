@@ -16,8 +16,8 @@ session. Cases (3)-(5) pin those.
 
 These tests drive ``_filter_incomplete_batches`` directly with a stubbed pool +
 ``InflightToolRegistry`` (the existing sweep-test pattern). The filter issues
-five batched fetches in order: ``UNREACTED_ROWS_SQL``, ``ALL_RESULT_ROWS_SQL``,
-``ALL_ASST_ROWS_SQL``, ``AGENT_SURFACE_SQL``, ``GHOST_LIFECYCLE_SQL``.
+five batched fetches in order: ``UNREACTED_ROWS_SQL``, ``GHOST_RESULT_ROWS_SQL``,
+``OPEN_CANDIDATES_ASST_SQL``, ``AGENT_SURFACE_SQL``, ``GHOST_LIFECYCLE_SQL``.
 """
 
 from __future__ import annotations
@@ -35,16 +35,13 @@ _SID = "sess_a"
 def _asst_row(tool_name: str, *, call_id: str, arguments: Any = "{}") -> dict[str, Any]:
     return {
         "session_id": _SID,
-        "data": {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": tool_name, "arguments": arguments},
-                }
-            ],
-        },
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": tool_name, "arguments": arguments},
+            }
+        ],
     }
 
 
@@ -61,14 +58,14 @@ def _pool_for(
 ) -> Any:
     """Stub a pool whose connection returns the filter's five fetches in order:
     UNREACTED (always empty here — the sessions are parked with no new stimulus),
-    ALL_RESULT, ALL_ASST, AGENT_SURFACE, GHOST_LIFECYCLE.
+    GHOST_RESULT, OPEN_CANDIDATES_ASST, AGENT_SURFACE, GHOST_LIFECYCLE.
     """
     conn = MagicMock()
     conn.fetch = AsyncMock(
         side_effect=[
             [],  # UNREACTED_ROWS_SQL — no unreacted stimulus (parked)
-            result_rows or [],  # ALL_RESULT_ROWS_SQL
-            asst_rows,  # ALL_ASST_ROWS_SQL
+            result_rows or [],  # GHOST_RESULT_ROWS_SQL
+            asst_rows,  # OPEN_CANDIDATES_ASST_SQL
             agent_rows if agent_rows is not None else [_agent_row([])],  # AGENT_SURFACE_SQL
             lifecycle_rows or [],  # GHOST_LIFECYCLE_SQL
         ]
