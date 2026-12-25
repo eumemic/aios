@@ -31,7 +31,10 @@ import asyncio
 import contextlib
 import fcntl
 import hashlib
+import os
 import shutil
+import stat
+import uuid
 from pathlib import Path
 
 from aios.config import get_settings
@@ -41,9 +44,9 @@ from aios.sandbox.volumes import (
     ensure_owned_dir,
     github_repo_cache_dir,
     github_repo_cache_lock_path,
-    github_repos_cache_root,
     session_repo_working_tree_dir,
     session_repos_root,
+    unresolved_github_repos_cache_root,
 )
 
 log = get_logger("aios.sandbox.github_clone")
@@ -168,6 +171,35 @@ def _raise_redacted_git_error(stderr: bytes, *, message: str, token: str) -> Non
     raise GithubCloneError(f"{message}: {redacted}")
 
 
+def _is_own_directory(path: Path) -> bool:
+    """Whether ``path`` is a directory of this process's user, and not a link to one."""
+    try:
+        found = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid()
+
+
+async def _own_cache_root() -> None:
+    """Make sure the directory the caches are in is this process's own.
+
+    git runs what a repository's config and hooks say as this process, so nobody else
+    may be able to put a repository there. One that belongs to another user, or a link,
+    is moved aside in one step and removed with everything in it.
+    """
+    root = unresolved_github_repos_cache_root()
+    if _is_own_directory(root):
+        return
+    aside = root.with_name(f"{root.name}.{uuid.uuid4().hex}")
+    with contextlib.suppress(FileNotFoundError):
+        root.rename(aside)
+    root.mkdir(parents=True)
+    if aside.is_symlink():
+        aside.unlink()
+    elif aside.exists():
+        await asyncio.to_thread(shutil.rmtree, aside, ignore_errors=True)
+
+
 async def ensure_cache_clone(repo_url: str, token: str) -> Path:
     """Ensure ``<cache_root>/<url_hash>`` is a populated bare clone.
 
@@ -180,19 +212,19 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
     and continues.
     """
     settings = get_settings()
-    ensure_owned_dir(github_repos_cache_root())
+    await _own_cache_root()
     url_key = url_hash(repo_url)
     cache_dir = github_repo_cache_dir(url_key)
     lock_path = github_repo_cache_lock_path(url_key)
 
     auth_url = _build_auth_url(repo_url, token)
 
-    def _exists() -> bool:
+    def _usable() -> bool:
         # Bare clone has HEAD at the root, not under .git/.
-        return cache_dir.exists() and (cache_dir / "HEAD").exists()
+        return _is_own_directory(cache_dir) and (cache_dir / "HEAD").exists()
 
     # Fast path: cache exists, just fetch (best-effort) and return.
-    if _exists():
+    if _usable():
         await _fetch_cache(cache_dir, auth_url, repo_url)
         return cache_dir
 
@@ -202,13 +234,14 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
             None, fcntl.flock, lock_file.fileno(), fcntl.LOCK_EX
         )
         try:
-            if _exists():
+            if _usable():
                 await _fetch_cache(cache_dir, auth_url, repo_url)
                 return cache_dir
-            # Clean any partial dir left by a crashed prior attempt.
-            if cache_dir.exists():
+            # Clean any partial dir left by a crashed prior attempt, or not our own.
+            if cache_dir.is_symlink():
+                cache_dir.unlink()
+            elif cache_dir.exists():
                 shutil.rmtree(cache_dir)
-            ensure_owned_dir(cache_dir.parent)
             rc, _stdout, stderr = await _run_git(
                 ["clone", "--bare", auth_url, str(cache_dir)],
                 op="clone --bare",
@@ -225,7 +258,7 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
             # per-session working trees alternate against. Part of cache
             # initialization — must share the cache budget so a timeout
             # here doesn't leave a bare-clone dir behind with gc.auto
-            # still enabled (the next call's _exists() fast path would
+            # still enabled (the next call's _usable() fast path would
             # skip re-running this and the cache would silently reap
             # objects referenced by --reference --dissociate working
             # trees).
@@ -253,21 +286,26 @@ async def _fetch_cache(cache_dir: Path, auth_url: str, repo_url: str) -> None:
     push from the per-session clone is the same either way.
     """
     settings = get_settings()
-    # Use --quiet and a one-shot URL override (-c remote.origin.url=...)
-    # so we don't have to mutate the cache's stored config.
-    rc, _stdout, stderr = await _run_git(
-        [
-            "-c",
-            f"remote.origin.url={auth_url}",
-            "fetch",
-            "--quiet",
-            "--prune",
-            "origin",
-        ],
-        cwd=cache_dir,
-        op="fetch",
-        timeout_s=settings.github_clone_cache_timeout_seconds,
-    )
+    try:
+        rc, _stdout, stderr = await _run_git(
+            [
+                # A one-shot URL, so the token never enters the cache's stored config.
+                "-c",
+                f"remote.origin.url={auth_url}",
+                "fetch",
+                "--quiet",
+                "--prune",
+                "origin",
+                # A bare clone maps no branches. Without this the new commits arrive
+                # under none, and a clone that references the cache downloads them again.
+                "+refs/heads/*:refs/heads/*",
+            ],
+            cwd=cache_dir,
+            op="fetch",
+            timeout_s=settings.github_clone_cache_timeout_seconds,
+        )
+    except GithubCloneError as err:  # timed out
+        rc, stderr = -1, str(err).encode()
     if rc != 0:
         log.warning(
             "github_clone.cache_fetch_failed",

@@ -41,7 +41,6 @@ _SHARED_ROOTS = frozenset(
         _UPLOADS_ROOT,
         _ATTACHMENTS_ROOT,
         _MEMORY_STORES_ROOT,
-        _GITHUB_REPOS_ROOT,
         _SESSION_REPOS_ROOT,
     }
 )
@@ -100,6 +99,10 @@ def repair_workspace_ownership() -> int:
         log.warning("workspace.ownership_scan_failed", path=str(root), error=str(e))
         return count
     for entry in entries:
+        # The repository cache is not shared: only the worker uses it, and git works
+        # only in a repository owned by the user running it.
+        if entry.name == _GITHUB_REPOS_ROOT:
+            continue
         if _repair_one(entry):
             count += 1
         # Descend exactly one level into shared roots and account/legacy dirs.

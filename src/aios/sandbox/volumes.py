@@ -421,6 +421,11 @@ def github_repos_cache_root() -> Path:
     return (get_settings().workspace_root / _GITHUB_REPOS_ROOT).resolve()
 
 
+def unresolved_github_repos_cache_root() -> Path:
+    """:func:`github_repos_cache_root` before following a link that may be there."""
+    return get_settings().workspace_root.resolve() / _GITHUB_REPOS_ROOT
+
+
 def github_repo_cache_dir(url_hash: str) -> Path:
     """Bare-clone host dir for a given repo-url hash. Pure — see
     :mod:`aios.sandbox.github_clone` for materialization."""
