@@ -18,10 +18,12 @@ turn path tomorrow is covered without anyone registering it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 import asyncpg
@@ -46,6 +48,7 @@ from aios.harness.sweep import (
     GHOST_ASST_SQL,
     GHOST_LIFECYCLE_SQL,
     GHOST_RESULT_ROWS_SQL,
+    GHOST_SPAN_START_SQL,
     OPEN_CANDIDATES_ASST_SQL,
     UNREACTED_ROWS_FLOORED_SQL,
     UNREACTED_ROWS_SQL,
@@ -55,6 +58,7 @@ from aios.harness.sweep import (
 from aios.harness.tokens import TOKEN_BASELINE_CURRENT
 from aios.models.agents import ToolSpec
 from aios.services.sessions import get_session_event_stats, list_confirmed_unresolved_tool_calls
+from aios.tools.registry import registry
 from aios.tools.search_events import MAX_ROWS
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant, tool_call
@@ -392,6 +396,36 @@ class TestTurnPathReadsAreBounded:
             )
         assert [c["id"] for c in calls] == ["ask"]
         assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
+        assert not events_work.over_budget(), _report(events_work)
+
+    async def test_recovering_a_lost_call(
+        self,
+        harness: Harness,
+        long_session: str,
+        events_work: EventsWork,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Telling "it never ran" from "it may have" means looking for the call's
+        start among the spans, and most of a session's history is spans."""
+        running = asyncio.Event()
+
+        async def hang(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            running.set()
+            await asyncio.Event().wait()
+            return {}
+
+        monkeypatch.setitem(
+            registry._tools, "lookup", replace(registry.get("lookup"), handler=hang)
+        )
+        harness.script_model([assistant(tool_calls=[tool_call("lookup", call_id="lost")])])
+        await harness.inject_message(long_session, "look it up")
+        await harness.run_step(long_session)
+        await asyncio.wait_for(running.wait(), timeout=5)
+        await harness.simulate_sigkill(long_session)
+
+        with events_work.record():
+            assert await harness.run_ghost_repair() == [(long_session, "lost")]
+        assert GHOST_SPAN_START_SQL in events_work.worst
         assert not events_work.over_budget(), _report(events_work)
 
 
