@@ -454,7 +454,8 @@ class TestSearchEventsHandler:
             pytest.raises(ToolBail) as excinfo,
         ):
             await search_events_handler("sess_01TEST", {"query": "SELECT * FROM events_search"})
-        assert "timed out" in excinfo.value.message.lower()
+        assert "timed out after 30s" in excinfo.value.message
+        assert "created_at" in excinfo.value.message  # says how to narrow the next try
 
     async def test_row_limit_exact_max_no_truncation(self) -> None:
         rows = [_FakeRecord({"id": f"evt_{i}"}) for i in range(MAX_ROWS)]

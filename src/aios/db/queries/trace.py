@@ -25,6 +25,8 @@ import asyncpg
 
 from aios.db.queries import open_request_anti_join
 from aios.db.queries.workflows import call_started_labels
+from aios.models.tasks import OpenTask
+from aios.models.workflows import TERMINAL_RUN_STATUSES
 
 NodeKind = Literal["run", "session"]
 
@@ -236,95 +238,55 @@ async def find_parked_servicer(
     return None
 
 
-@dataclass(frozen=True)
-class CallerTask:
-    """One ``call_*`` task a session launched, located by its caller edge (#1428).
-
-    The set-returning sibling of :func:`find_parked_servicer`: a servicer edge whose ``caller``
-    names this session and carries a ``tool_call_id`` (so it was a model-launched ``call_*``
-    park). ``request_id`` is the session-servicer's request id (``None`` for a run, which parks
-    on its terminal row). Liveness — open vs answered — is NOT decided here; the service layer
-    resolves it under one MVCC snapshot via the #1126 derive resolvers. ``opened_at`` is the
-    edge's ``created_at``.
-    """
-
-    tool_call_id: str
-    servicer_kind: NodeKind
-    servicer_id: str
-    request_id: str | None
-    opened_at: Any
-
-
-async def list_caller_tasks(
+async def list_open_caller_tasks(
     conn: asyncpg.Connection[Any],
     *,
     caller_session_id: str,
     account_id: str,
-) -> list[CallerTask]:
-    """Every ``call_*`` task a session launched — its outbound roster (#1428).
+) -> list[OpenTask]:
+    """The ``call_*`` tasks a session launched that are still **open**, oldest first (#1428).
 
-    The set-returning sibling of :func:`find_parked_servicer`, on the same 0103 reverse-caller
-    indexes (``events_request_opened_caller_idx`` / ``wf_runs_caller_idx``: ``(account_id,
-    caller.kind, caller.id)``). One row per servicer edge whose ``caller`` is
-    ``{kind:'session', id:<this session>}`` AND carries a ``tool_call_id`` — both servicer
-    kinds (events ``request_opened`` + ``wf_runs.caller``).
+    The set-returning sibling of :func:`find_parked_servicer`: every servicer edge whose
+    ``caller`` is ``{kind:'session', id:<this session>}`` AND carries a ``tool_call_id``, of
+    both servicer kinds (events ``request_opened`` + ``wf_runs.caller``). The ``tool_call_id``
+    filter also subsumes an ``awaited`` filter: only the awaited ``call_*`` parks and
+    ``create_goal``'s reflexive self-edge (#1516) stamp one. Edge-only by construction, never
+    the broader :func:`children_of` FK union, which would surface detached launches that carry
+    no park to list or stop.
 
-    The ``tool_call_id`` filter is the SAME discriminant :func:`find_parked_servicer` keys on,
-    so the point and set locators agree by construction. It also subsumes an ``awaited`` filter:
-    only the awaited ``call_*`` parks and ``create_goal``'s reflexive self-edge (#1516) stamp a
-    ``tool_call_id`` (the detached ``create_run``/``Tell`` launches write none), so an unawaited
-    edge can never appear here.
-    Edge-only by construction — never the broader ``children_of`` FK union, which would surface
-    detached launches that carry no park to list or stop.
+    Open means what the #1126 resolvers call pending: a session servicer that is neither gone
+    nor has written a ``request_response`` (``derive_response``), or a run that is neither
+    terminal nor archived (``derive_run_response``). It is decided here, in one statement,
+    because the edges are append-only: a session keeps every call it ever made, and resolving
+    them one at a time took 2,860 queries for a session with 2,859 past calls.
 
-    This is the pure locator: it returns BOTH open and already-answered edges (events are
-    append-only). The caller (``services.tasks.list_open_tasks``) resolves liveness
-    under one snapshot and keeps only the open ones. Ordered oldest-first (``opened_at`` then
-    ``tool_call_id`` as a stable tiebreak when two share a transaction timestamp).
+    The fenced (``OFFSET 0``) subquery drops the servicers that are gone before anything reads
+    the edges' JSON, which for old calls is nearly all of them.
     """
-    sess_rows = await conn.fetch(
-        "SELECT e.data->'caller'->>'tool_call_id' AS tool_call_id, "
-        "e.session_id AS servicer_id, e.data->>'request_id' AS request_id, "
-        "e.created_at AS opened_at FROM events e "
-        "WHERE e.account_id = $1 AND e.kind = 'lifecycle' "
-        "AND e.data->>'event' = 'request_opened' "
-        "AND e.data->'caller'->>'kind' = 'session' AND e.data->'caller'->>'id' = $2 "
-        "AND e.data->'caller'->>'tool_call_id' IS NOT NULL",
+    rows = await conn.fetch(
+        "SELECT tool_call_id, kind, target, opened_at FROM ("
+        "  SELECT req.data->'caller'->>'tool_call_id' AS tool_call_id, 'session' AS kind, "
+        "         req.session_id AS target, req.created_at AS opened_at "
+        "  FROM (SELECT e.session_id, e.account_id, e.kind, e.data, e.created_at "
+        "        FROM events e JOIN sessions s ON s.id = e.session_id "
+        "        WHERE e.account_id = $1 AND e.kind = 'lifecycle' "
+        "        AND e.data->>'event' = 'request_opened' "
+        "        AND e.data->'caller'->>'kind' = 'session' AND e.data->'caller'->>'id' = $2 "
+        "        AND s.archived_at IS NULL OFFSET 0) req "
+        "  WHERE req.data->'caller'->>'tool_call_id' IS NOT NULL AND "
+        + open_request_anti_join(sid="req.session_id", acct="$1", awaited_only=False)
+        + "  UNION ALL "
+        "  SELECT r.caller->>'tool_call_id', 'run', r.id, r.created_at FROM wf_runs r "
+        "  WHERE r.account_id = $1 "
+        "  AND r.caller->>'kind' = 'session' AND r.caller->>'id' = $2 "
+        "  AND r.caller->>'tool_call_id' IS NOT NULL "
+        "  AND r.status <> ALL($3::text[]) AND r.archived_at IS NULL"
+        ") open_calls ORDER BY opened_at, tool_call_id",
         account_id,
         caller_session_id,
+        list(TERMINAL_RUN_STATUSES),
     )
-    out: list[CallerTask] = [
-        CallerTask(
-            tool_call_id=r["tool_call_id"],
-            servicer_kind="session",
-            servicer_id=r["servicer_id"],
-            request_id=r["request_id"],
-            opened_at=r["opened_at"],
-        )
-        for r in sess_rows
-    ]
-
-    run_rows = await conn.fetch(
-        "SELECT r.caller->>'tool_call_id' AS tool_call_id, r.id AS servicer_id, "
-        "r.created_at AS opened_at FROM wf_runs r "
-        "WHERE r.account_id = $1 "
-        "AND r.caller->>'kind' = 'session' AND r.caller->>'id' = $2 "
-        "AND r.caller->>'tool_call_id' IS NOT NULL",
-        account_id,
-        caller_session_id,
-    )
-    out.extend(
-        CallerTask(
-            tool_call_id=r["tool_call_id"],
-            servicer_kind="run",
-            servicer_id=r["servicer_id"],
-            request_id=None,
-            opened_at=r["opened_at"],
-        )
-        for r in run_rows
-    )
-    out.sort(key=lambda c: (c.opened_at, c.tool_call_id))
-    return out
+    return [OpenTask(**row) for row in rows]
 
 
 async def read_session_meta_batched(
