@@ -34,6 +34,7 @@ import hashlib
 import os
 import shutil
 import stat
+import uuid
 from pathlib import Path
 
 from aios.config import get_settings
@@ -43,9 +44,9 @@ from aios.sandbox.volumes import (
     ensure_owned_dir,
     github_repo_cache_dir,
     github_repo_cache_lock_path,
-    github_repos_cache_root,
     session_repo_working_tree_dir,
     session_repos_root,
+    unresolved_github_repos_cache_root,
 )
 
 log = get_logger("aios.sandbox.github_clone")
@@ -170,6 +171,35 @@ def _raise_redacted_git_error(stderr: bytes, *, message: str, token: str) -> Non
     raise GithubCloneError(f"{message}: {redacted}")
 
 
+def _is_own_directory(path: Path) -> bool:
+    """Whether ``path`` is a directory of this process's user, and not a link to one."""
+    try:
+        found = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid()
+
+
+async def _own_cache_root() -> None:
+    """Make sure the directory the caches are in is this process's own.
+
+    git runs what a repository's config and hooks say as this process, so nobody else
+    may be able to put a repository there. One that belongs to another user, or a link,
+    is moved aside in one step and removed with everything in it.
+    """
+    root = unresolved_github_repos_cache_root()
+    if _is_own_directory(root):
+        return
+    aside = root.with_name(f"{root.name}.{uuid.uuid4().hex}")
+    with contextlib.suppress(FileNotFoundError):
+        root.rename(aside)
+    root.mkdir(parents=True)
+    if aside.is_symlink():
+        aside.unlink()
+    elif aside.exists():
+        await asyncio.to_thread(shutil.rmtree, aside, ignore_errors=True)
+
+
 async def ensure_cache_clone(repo_url: str, token: str) -> Path:
     """Ensure ``<cache_root>/<url_hash>`` is a populated bare clone.
 
@@ -182,7 +212,7 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
     and continues.
     """
     settings = get_settings()
-    github_repos_cache_root().mkdir(parents=True, exist_ok=True)
+    await _own_cache_root()
     url_key = url_hash(repo_url)
     cache_dir = github_repo_cache_dir(url_key)
     lock_path = github_repo_cache_lock_path(url_key)
@@ -190,16 +220,8 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
     auth_url = _build_auth_url(repo_url, token)
 
     def _usable() -> bool:
-        # One that another user owns is cloned afresh: git would run whatever that user
-        # put in its config and hooks as this process, which is why it refuses such a
-        # repository. lstat, or a link planted there would show its target's owner.
-        try:
-            found = cache_dir.lstat()
-        except FileNotFoundError:
-            return False
-        own_directory = stat.S_ISDIR(found.st_mode) and found.st_uid == os.geteuid()
         # Bare clone has HEAD at the root, not under .git/.
-        return own_directory and (cache_dir / "HEAD").exists()
+        return _is_own_directory(cache_dir) and (cache_dir / "HEAD").exists()
 
     # Fast path: cache exists, just fetch (best-effort) and return.
     if _usable():
@@ -215,7 +237,7 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
             if _usable():
                 await _fetch_cache(cache_dir, auth_url, repo_url)
                 return cache_dir
-            # Clean any partial dir left by a crashed prior attempt, or another user's.
+            # Clean any partial dir left by a crashed prior attempt, or not our own.
             if cache_dir.is_symlink():
                 cache_dir.unlink()
             elif cache_dir.exists():

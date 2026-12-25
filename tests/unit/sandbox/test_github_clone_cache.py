@@ -90,6 +90,29 @@ async def test_a_link_in_place_of_the_cache_is_not_followed(upstream: Path, tmp_
     assert (elsewhere / "HEAD").exists()
 
 
+@pytest.mark.parametrize("linked", [True, False], ids=["a-link", "another-users"])
+async def test_a_cache_directory_that_is_not_ours_is_replaced(
+    upstream: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: bool
+) -> None:
+    """Whoever controls the directory above could put any repository of ours in it."""
+    cache = await ensure_cache_clone(_URL, "token")
+    (cache / "hooks" / "planted").write_text("")
+    root = cache.parent
+    if linked:
+        root.rename(tmp_path / "elsewhere")
+        root.symlink_to(tmp_path / "elsewhere")
+    else:
+        monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+
+    assert await ensure_cache_clone(_URL, "token") == cache
+
+    assert not root.is_symlink()
+    assert not (cache / "hooks" / "planted").exists()
+    assert [entry.name for entry in root.parent.iterdir()] == [root.name]
+    if linked:
+        assert (tmp_path / "elsewhere" / cache.name / "HEAD").exists()
+
+
 async def test_a_refresh_that_times_out_leaves_the_cache_usable(
     upstream: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
