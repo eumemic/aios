@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from aios.config import get_settings
 from aios.harness import runtime
 from aios.sandbox.backends.base import CommandResult, SandboxHandle
 from aios.tools.bash import BashArgumentError, bash_handler
@@ -114,6 +115,54 @@ class TestArguments:
                 "sess_01TEST",
                 {"command": "true", "timeout_seconds": -1},
             )
+
+
+class TestWhyKilled:
+    """A killed command says who killed it and what would help."""
+
+    async def _stderr(
+        self, stub: _StubRegistry, arguments: dict[str, Any], *, exit_code: int, timed_out: bool
+    ) -> str:
+        stub.exec.return_value = CommandResult(
+            exit_code=exit_code, stdout="", stderr="partial", timed_out=timed_out, truncated=False
+        )
+        result = await bash_handler("sess_01TEST", {"command": "make", **arguments})
+        assert result["stderr"].startswith("partial")
+        return str(result["stderr"])
+
+    async def test_asked_for_more_than_the_session_allows(
+        self, stub_registry: _StubRegistry
+    ) -> None:
+        stderr = await self._stderr(
+            stub_registry, {"timeout_seconds": 900}, exit_code=137, timed_out=True
+        )
+        assert "Stopped at 120 s, the longest this session allows (900 s was asked for)" in stderr
+        assert "in the background" in stderr
+
+    async def test_ran_into_the_limit_without_asking(self, stub_registry: _StubRegistry) -> None:
+        stderr = await self._stderr(stub_registry, {}, exit_code=137, timed_out=True)
+        assert "Stopped at 120 s, the longest this session allows. " in stderr
+
+    async def test_own_shorter_deadline_needs_no_explaining(
+        self, stub_registry: _StubRegistry
+    ) -> None:
+        stderr = await self._stderr(
+            stub_registry, {"timeout_seconds": 60}, exit_code=137, timed_out=True
+        )
+        assert stderr == "partial"
+
+    async def test_killed_before_the_deadline(
+        self, stub_registry: _StubRegistry, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings = get_settings().model_copy(update={"sandbox_memory_bytes": 2 * 1024**3})
+        monkeypatch.setattr("aios.tools.bash.get_settings", lambda: settings)
+        stderr = await self._stderr(stub_registry, {}, exit_code=137, timed_out=False)
+        assert "[killed]" in stderr
+        assert "memory limit (2 GiB)" in stderr
+        assert "[timeout]" not in stderr
+
+    async def test_ordinary_failure_is_left_alone(self, stub_registry: _StubRegistry) -> None:
+        assert await self._stderr(stub_registry, {}, exit_code=1, timed_out=False) == "partial"
 
 
 class TestResultShape:
