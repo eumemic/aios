@@ -342,7 +342,8 @@ async def _unpacked(packed: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
                 if unpacker is None:
                     # 16: expect a gzip header
                     unpacker = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)
-                yield unpacker.decompress(data, _UNPACKED_PIECE_BYTES)
+                if piece := unpacker.decompress(data, _UNPACKED_PIECE_BYTES):
+                    yield piece
                 if unpacker.eof:
                     data, unpacker = unpacker.unused_data, None
                 else:
