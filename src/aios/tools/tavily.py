@@ -39,7 +39,8 @@ async def tavily_request(endpoint: str, payload: dict[str, Any]) -> dict[str, An
                 raise ToolBail(f"Tavily {endpoint} returned a non-JSON response") from exc
             return result
     except httpx.HTTPStatusError as exc:
-        raise ToolBail(f"HTTP {exc.response.status_code}: {exc.response.text[:200]}") from exc
+        # Room for the reason, which comes after the URL it is about.
+        raise ToolBail(f"HTTP {exc.response.status_code}: {exc.response.text[:2000]}") from exc
     except httpx.TimeoutException as exc:
         raise ToolBail(f"Tavily {endpoint} request timed out") from exc
     except httpx.HTTPError as exc:

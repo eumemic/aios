@@ -32,7 +32,7 @@ from aios.errors import AiosError
 from aios.tools.invoke import ToolBail
 from aios.tools.registry import registry
 from aios.tools.tavily import tavily_request
-from aios.tools.url_safety import is_safe_url
+from aios.tools.url_safety import why_unsafe
 
 
 class WebFetchArgumentError(AiosError):
@@ -79,32 +79,40 @@ async def web_fetch_handler(session_id: str, arguments: dict[str, Any]) -> dict[
     if not isinstance(url, str) or not url.strip():
         raise WebFetchArgumentError("web_fetch tool requires a non-empty 'url' string")
 
-    # is_safe_url does a blocking getaddrinfo; offload it so the SSRF pre-flight
+    # why_unsafe does a blocking getaddrinfo; offload it so the SSRF pre-flight
     # never stalls the event loop (matches services/vault_oauth._guard_url).
-    if not await asyncio.to_thread(is_safe_url, url):
-        raise ToolBail("Blocked: URL targets a private/internal address")
+    if reason := await asyncio.to_thread(why_unsafe, url):
+        raise ToolBail(f"Blocked: {reason}")
 
-    try:
-        response = await tavily_request("extract", {"urls": [url]})
-        result = response["results"][0]
-        # /extract returns only ``raw_content`` (markdown); there is no ``title``
-        # or ``content`` field to read (those are /search fields), so derive the
-        # title from the markdown's first heading.
-        raw = result.get("raw_content") or ""
-        content = raw[:_MAX_CONTENT_CHARS]
-        out: dict[str, Any] = {
-            "url": url,
-            "title": _title_from_markdown(content),
-            "content": content,
-        }
-        # Signal a cut page explicitly, opt-in like ``http_request`` (aios#1294):
-        # the flag is present ONLY when truncated, so the model can branch on its
-        # mere presence. ``>`` strictly — exactly-100k is complete, not cut.
-        if len(raw) > _MAX_CONTENT_CHARS:
-            out["truncated"] = True
-        return out
-    except (KeyError, IndexError) as exc:
-        raise ToolBail("No content returned for URL") from exc
+    # "advanced" also reads many pages that turn away a plain request or are put
+    # together in the browser. It takes seconds longer, so it comes second.
+    reason = "no reason given"
+    for depth in ("basic", "advanced"):
+        response = await tavily_request("extract", {"urls": [url], "extract_depth": depth})
+        if response.get("results"):
+            return _page(url, response["results"][0])
+        for failed in response.get("failed_results") or ():
+            reason = failed.get("error") or reason
+    raise ToolBail(f"No content returned for URL: {reason}")
+
+
+def _page(url: str, result: dict[str, Any]) -> dict[str, Any]:
+    # /extract returns only ``raw_content`` (markdown); there is no ``title``
+    # or ``content`` field to read (those are /search fields), so derive the
+    # title from the markdown's first heading.
+    raw = result.get("raw_content") or ""
+    content = raw[:_MAX_CONTENT_CHARS]
+    out: dict[str, Any] = {
+        "url": url,
+        "title": _title_from_markdown(content),
+        "content": content,
+    }
+    # Signal a cut page explicitly, opt-in like ``http_request`` (aios#1294):
+    # the flag is present ONLY when truncated, so the model can branch on its
+    # mere presence. ``>`` strictly — exactly-100k is complete, not cut.
+    if len(raw) > _MAX_CONTENT_CHARS:
+        out["truncated"] = True
+    return out
 
 
 def _register() -> None:
