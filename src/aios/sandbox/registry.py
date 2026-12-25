@@ -69,6 +69,7 @@ from aios.sandbox.backends.base import (
     SandboxBackend,
     SandboxBackendError,
     SandboxCapacityError,
+    SandboxGoneError,
     SandboxHandle,
     SandboxSnapshotTimeoutError,
     SandboxSpec,
@@ -1483,6 +1484,16 @@ class SandboxRegistry:
                 empty_floor_bytes=settings.sandbox_snapshot_empty_floor_bytes,
                 flatten_if_unique_bytes_over=disk_limit_bytes,
             )
+        except SandboxGoneError:
+            # Already saved and removed. The cleanup tick lists containers before it
+            # takes a session's lock, and the session's next provision can get there
+            # first.
+            log.info(
+                "sandbox.snapshot_container_gone",
+                session_id=session_id,
+                container_id=sandbox_id[:12],
+            )
+            return True
         except Exception as err:
             cause = str(err)
             self._last_snapshot_failure[sandbox_id] = cause
@@ -1743,24 +1754,29 @@ class SandboxRegistry:
 
         Closes the window where a commit succeeded but its pointer write
         crashed (and the container was already removed), leaving a tag with a
-        NULL pointer that resolution would otherwise miss. Idempotent — a
-        no-op when the pointer already matches. ``snapshot_bytes`` is set to
-        the full image size here (reporting-only; the next real commit writes
-        the accurate unique figure).
+        NULL pointer that resolution would otherwise miss. A no-op when the
+        pointer already matches: this runs at every provision, after the save
+        that recorded ``snapshot_bytes``, and must not replace that figure.
         """
         if not isinstance(self._store, LocalDaemonStore):
             return
         tag = snapshot_tag(get_settings().instance_id, session_id)
+        pointer = await self._read_snapshot_pointer(session_id)
+        if pointer is not None and pointer[0] == tag:
+            return
         try:
-            if not await self._store.exists(tag):
+            labels = await self._backend.image_labels(tag)
+            if labels is None:
                 return
-            size = await self._store.size(tag)
+            view = await self._store.size(tag)
+            image = ManagedImage(tag, (tag,), parent_id=None, size_bytes=view, labels=labels)
+            unique_bytes = await self._unique_bytes_for_image(image, {})
         except SandboxBackendError as err:
             log.warning(
                 "sandbox.pointer_reconcile_probe_failed", session_id=session_id, error=str(err)
             )
             return
-        await self._write_snapshot_pointer(session_id, tag, size)
+        await self._write_snapshot_pointer(session_id, tag, unique_bytes)
 
     async def _migrate_legacy_snapshot(self, session_id: str, legacy_ref: str) -> str:
         """Backfill a Docker-only pointer without ever making Docker disposable early."""

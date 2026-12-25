@@ -215,11 +215,15 @@ async def test_pipeline_consumer_backpressure_trips_write_deadline(
     producer = _pipe_proc()
     producer.stdout.read = AsyncMock(return_value=b"x" * (1024 * 1024))  # never EOF
     consumer = _pipe_proc()
+    drains = 0
 
-    async def _never_drains() -> None:
-        await asyncio.sleep(3600)
+    async def _drains_twice() -> None:
+        nonlocal drains
+        drains += 1
+        if drains > 2:
+            await asyncio.sleep(3600)
 
-    consumer.stdin.drain = AsyncMock(side_effect=_never_drains)
+    consumer.stdin.drain = AsyncMock(side_effect=_drains_twice)
     _spawn_pair(monkeypatch, producer, consumer)
 
     with pytest.raises(SandboxBackendError) as excinfo:
@@ -233,7 +237,9 @@ async def test_pipeline_consumer_backpressure_trips_write_deadline(
             timeout=5.0,
         )
 
-    assert "write stalled" in str(excinfo.value)
+    # How far it got, not a constant: three failures with the same text are taken for
+    # one that will never succeed, and the sandbox is given up on.
+    assert f"write stalled; {3 * 1024 * 1024} bytes moved" in str(excinfo.value)
     # Both children SIGKILLed on the timeout unwind.
     assert producer._transport.kill.called
     assert consumer._transport.kill.called

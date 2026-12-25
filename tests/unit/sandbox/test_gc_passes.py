@@ -15,12 +15,18 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from structlog.testing import capture_logs
 
 from aios.config import get_settings
 from aios.errors import NotFoundError
 from aios.harness import runtime
 from aios.ids import make_id
-from aios.sandbox.backends.base import ImageGcFacts, ManagedImage, ManagedSandboxRef
+from aios.sandbox.backends.base import (
+    ImageGcFacts,
+    ManagedImage,
+    ManagedSandboxRef,
+    SandboxGoneError,
+)
 from aios.sandbox.registry import GcImageVerdict, SandboxRegistry, SessionSnapshotState
 from aios.sandbox.snapshot_store import TarballStore
 from aios.sandbox.spec import snapshot_tag
@@ -96,6 +102,31 @@ async def test_corpse_pass_salvages_session_that_woke_since_tick_start(
     assert any(c[0] == "snapshot" for c in backend.calls), (
         "a session that woke since the tick-start load must have its corpse salvaged"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_container_that_was_already_saved_is_not_a_failed_save(
+    fake_pool: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session's own provision saved and removed it after this tick listed it."""
+    backend = FakeBackend()
+    monkeypatch.setattr(backend, "snapshot", AsyncMock(side_effect=SandboxGoneError("gone")))
+    registry = SandboxRegistry(backend=backend)
+    _patch_fresh_read(monkeypatch, dormant=False)
+
+    with capture_logs() as logs:
+        await registry._gc_corpse_pass(
+            [ManagedSandboxRef(sandbox_id="cid", session_id="sess_x", running=False)],
+            {"sess_x": _state("sess_x", dormant=False)},
+            _NOW,
+            get_settings(),
+            get_settings().instance_id,
+        )
+
+    assert [(entry["event"], entry["log_level"]) for entry in logs] == [
+        ("sandbox.snapshot_container_gone", "info")
+    ]
+    assert registry._last_snapshot_failure == {}
 
 
 @pytest.mark.asyncio

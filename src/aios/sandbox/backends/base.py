@@ -400,6 +400,10 @@ class SandboxSnapshotTimeoutError(SandboxBackendError):
     """Size-dependent snapshot work exceeded its deadline."""
 
 
+class SandboxGoneError(SandboxBackendError):
+    """The container to snapshot does not exist: a verified absence, not a failed read."""
+
+
 class SandboxTornDownError(SandboxBackendError):
     """An exec was refused because the owner's sandbox is mid-teardown.
 

@@ -169,13 +169,38 @@ async def test_salvage_preamble_heals_null_pointer(
 
     tag = snapshot_tag(get_settings().instance_id, "sess_x")
     backend.image_labels_by_ref[tag] = {}  # tag exists locally
-    backend.image_sizes_by_ref[tag] = 500_000
+    backend.image_sizes_by_ref[tag] = 500_000  # ``.Size``, which is compressed
+    backend.image_chain_bytes_by_ref[tag] = 1_100_000
 
     await registry._reconcile_pointer_from_local("sess_x")
 
-    pointer_sets = [t for t in timeline if t[0] == "pointer_set"]
-    assert pointer_sets, "the heal must set the pointer when the canonical tag exists"
-    assert pointer_sets[0][1] == tag
+    # Sized the way a save sizes it, by what its layers occupy.
+    assert [t for t in timeline if t[0] == "pointer_set"] == [("pointer_set", tag, 1_100_000)]
+
+
+@pytest.mark.asyncio
+async def test_a_pointer_that_already_matches_is_left_alone(
+    harness: tuple[SandboxRegistry, FakeBackend, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every provision runs the heal, just after the save that recorded the size.
+    Rewriting it recorded the compressed size, about half, for as long as the sandbox
+    ran, so each save of one over its limit looked like the first to cross it."""
+    registry, backend, timeline = harness
+    from aios.config import get_settings
+    from aios.sandbox.spec import snapshot_tag
+
+    tag = snapshot_tag(get_settings().instance_id, "sess_x")
+    backend.image_labels_by_ref[tag] = {}
+    backend.image_sizes_by_ref[tag] = 500_000
+    monkeypatch.setattr(
+        "aios.sandbox.registry.queries.unscoped_get_session_snapshot_pointer",
+        AsyncMock(return_value=(tag, None)),
+    )
+
+    await registry._reconcile_pointer_from_local("sess_x")
+
+    assert timeline == []
 
 
 @pytest.mark.asyncio
