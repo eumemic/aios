@@ -90,6 +90,44 @@ class TestNetworkingEnforcement:
         # example.com returns a simple HTML page with "Example Domain"
         assert "Example Domain" in content
 
+    @pytest.mark.netns_sidecar_egress
+    async def test_limited_pins_names_and_refuses_the_rest_at_once(
+        self, docker_harness: Harness
+    ) -> None:
+        """An allowed name keeps the address the rules admit. Anything else is refused
+        (curl exits 7) rather than left to time out (28)."""
+        docker_harness.script_model(
+            [
+                assistant(
+                    tool_calls=[
+                        bash(
+                            "pin=$(awk '$2==\"example.com\" {print $1}' /etc/hosts); "
+                            "used=$(curl -s -o /dev/null -w '%{remote_ip}' https://example.com); "
+                            '[ -n "$pin" ] && [ "$pin" = "$used" ] && echo pinned; '
+                            "curl -s --connect-timeout 20 http://192.0.2.1/; echo curl=$?"
+                        )
+                    ],
+                ),
+                assistant("Done."),
+            ]
+        )
+        session = await docker_harness.start(
+            "test",
+            tools=["bash"],
+            environment_config=EnvironmentConfig(
+                networking=LimitedNetworking(type="limited", allowed_hosts=["example.com"]),
+            ),
+        )
+        await docker_harness.run_until_idle(session.id)
+
+        events = await docker_harness.events(session.id)
+        tool_result = next(
+            e for e in events if e.kind == "message" and e.data.get("role") == "tool"
+        )
+        content = tool_result.data.get("content", "")
+        assert "pinned" in content
+        assert "curl=7" in content
+
     # NOT a netns-sidecar failure. An Unrestricted environment with no env-var
     # credentials never invokes the sidecar at all (registry.py _apply_egress_rules
     # falls through to the no-op branch), and the job log confirms this session

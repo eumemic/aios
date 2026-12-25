@@ -47,7 +47,6 @@ import ipaddress
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
 from types import MappingProxyType
 
 from aios.config import get_settings
@@ -131,6 +130,12 @@ PACKAGE_REGISTRY_HOSTS: frozenset[str] = frozenset(
         "objects.githubusercontent.com",
     }
 )
+
+
+def limited_hosts(networking: LimitedNetworking) -> set[str]:
+    """Every host a Limited environment allows."""
+    hosts = set(networking.allowed_hosts)
+    return hosts | PACKAGE_REGISTRY_HOSTS if networking.allow_package_managers else hosts
 
 
 async def install_egress_ca(backend: SandboxBackend, handle: SandboxHandle) -> None:
@@ -434,11 +439,11 @@ _NSLOOKUP_CMD = (
 #     sandbox's ``--add-host`` line. Hosts-first is inert there; the alias is
 #     invisible to DNS too.
 #
-# Both gaps close the same way: the worker resolves the operator-supplied
-# alias itself (:func:`aios.sandbox.network.resolve_host_gateway`) and bakes
-# the answer into the script as ``_operator_ipv4``, consulted BEFORE anything
-# inside the netns. The provision arm still reads the hosts file after that
-# (operator input, no tenant process yet). The refresh arm does not.
+# Both gaps close the same way: the worker resolves the names itself
+# (:func:`aios.sandbox.network.resolve_host_gateway` for the alias,
+# :func:`aios.sandbox.network.pin_hosts` for the allowed hosts) and bakes the
+# answers into the script as ``_operator_ipv4``, consulted BEFORE anything inside
+# the netns.
 #
 # NOT a return to ``getent``, which stays banned (pinned by
 # ``test_no_script_touches_resolv_conf_or_getent``). glibc reads the hosts file
@@ -455,21 +460,10 @@ _NSLOOKUP_CMD = (
 # argument, and being static it needs no dynamic loader -- so the runsc
 # preamble can bind it directly instead of through the operator image's ld.so.
 #
-# TENANT-WRITABLE INPUT -- AND WHY AN OPERATOR TABLE COMES FIRST. On the runc
-# shape the file above is the SANDBOX's, and root inside the sandbox can write
-# it. A tenant entry cannot introduce a NAME (only operator-configured hosts are
-# ever looked up) but it can choose the ADDRESS an allowed name resolves to, and
-# therefore the address a rule is installed for. Provision-time applies are out
-# of reach -- the lockdown lands before any tenant code runs -- but the refresh
-# tick runs once the tenant owns the container, so an entry written there would
-# have widened the Limited allow-list's ADDRESSES on the next tick.
-#
-# Both halves of that are now closed by ONE primitive: a name table computed on
-# the WORKER and baked into the script (``_operator_ipv4``), consulted BEFORE
-# anything inside the netns, plus a :class:`ResolveScope` that decides whether
-# the netns's own hosts file is consulted at all. The refresh arm does not read
-# it; the provision arm still does, because that is where a legitimate
-# ``--add-host`` alias lives and no tenant process exists yet.
+# TENANT-WRITABLE INPUT. On the runc shape the file above is the SANDBOX's, and
+# root inside the sandbox can write it. So these scripts run only at provision,
+# before any tenant process exists. Run later, one could install a rule for an
+# address the tenant chose.
 #
 # Why IPv4-only: every rule emitted by these scripts is an IPv4 ``iptables``
 # command, and the secret-egress proxy binds the IPv4 ``WORKER_NETWORK_ALIAS``
@@ -487,35 +481,6 @@ _NSLOOKUP_CMD = (
 # bypass. Both steps are pipelines ending in ``sort -u``, so neither a missing
 # hosts file nor an nslookup failure can return nonzero and abort the caller's
 # ``set -e`` script.
-class ResolveScope(StrEnum):
-    """Which name sources the emitted ``resolve_ipv4`` may consult.
-
-    The operator table is consulted FIRST on both arms. The arms differ only in
-    whether the netns's own :data:`_HOSTS_FILE` is read before falling through
-    to Docker's embedded DNS -- i.e. in whether a file the tenant can write is
-    allowed to decide an address a rule gets installed for.
-
-    ``PROVISION``
-        operator table -> netns ``/etc/hosts`` -> embedded DNS. The apply
-        scripts and the provision-time stamp resolve run BEFORE any tenant
-        process exists, so the hosts file is still exactly what Docker wrote
-        from ``--add-host``: reading it IS reading operator input, and it is
-        the only way a ``--add-host`` alias resolves at all on a daemon whose
-        embedded DNS never learns it.
-
-    ``REFRESH``
-        operator table -> embedded DNS. The periodic refresh resolve runs while
-        the tenant owns the container, where root can rewrite the hosts file
-        and point an already-allowed name at an address of their choosing --
-        which the next tick would have installed an ACCEPT for. This arm simply
-        never reads it. Nothing legitimate is lost: the only ``--add-host``
-        entry this subsystem depends on is the worker alias, and the operator
-        table supplies that by construction.
-    """
-
-    PROVISION = "provision"
-    REFRESH = "refresh"
-
 
 # A hostname as it may appear in a generated script. Operator-configured hosts
 # are already validated at the model layer; the operator table additionally
@@ -567,31 +532,23 @@ def _operator_ipv4_fn(operator_hosts: Mapping[str, str]) -> str:
     return "\n".join(["_operator_ipv4() {", *body, "}"])
 
 
-def build_resolve_ipv4_fn(
-    *,
-    scope: ResolveScope,
-    operator_hosts: Mapping[str, str] = NO_OPERATOR_HOSTS,
-) -> str:
-    """Emit ``_operator_ipv4()`` + ``resolve_ipv4()`` for ``scope``.
+def build_resolve_ipv4_fn(*, operator_hosts: Mapping[str, str] = NO_OPERATOR_HOSTS) -> str:
+    """Emit ``_operator_ipv4()`` + ``resolve_ipv4()``.
 
-    See the comment block above for every invariant the emitted resolver holds,
-    and :class:`ResolveScope` for what the two arms differ in.
+    See the comment block above for every invariant the emitted resolver holds.
     """
-    lines = [
-        _operator_ipv4_fn(operator_hosts),
-        "resolve_ipv4() {",
-        '  _operator_ips=$(_operator_ipv4 "$1")',
-        '  if [ -n "$_operator_ips" ]; then printf \'%s\\n\' "$_operator_ips"; return 0; fi',
-    ]
-    if scope is ResolveScope.PROVISION:
-        lines.extend(
-            [
-                f"  _hosts_ips=$({_HOSTS_LOOKUP_CMD})",
-                '  if [ -n "$_hosts_ips" ]; then printf \'%s\\n\' "$_hosts_ips"; return 0; fi',
-            ]
-        )
-    lines.extend([f"  {_NSLOOKUP_CMD}", "}"])
-    return "\n".join(lines)
+    return "\n".join(
+        [
+            _operator_ipv4_fn(operator_hosts),
+            "resolve_ipv4() {",
+            '  _operator_ips=$(_operator_ipv4 "$1")',
+            '  if [ -n "$_operator_ips" ]; then printf \'%s\\n\' "$_operator_ips"; return 0; fi',
+            f"  _hosts_ips=$({_HOSTS_LOOKUP_CMD})",
+            '  if [ -n "$_hosts_ips" ]; then printf \'%s\\n\' "$_hosts_ips"; return 0; fi',
+            f"  {_NSLOOKUP_CMD}",
+            "}",
+        ]
+    )
 
 
 # NAME-BASED credential-host interception (eumemic/aios#2042).
@@ -776,201 +733,22 @@ def _nat_dnat_lines(
     return lines
 
 
-def build_egress_resolve_script(
-    hosts: Sequence[str] | set[str],
-    *,
-    scope: ResolveScope,
-    operator_hosts: Mapping[str, str] = NO_OPERATOR_HOSTS,
-) -> str:
-    """Resolve hosts inside the sandbox netns, one machine-readable row per IP.
+def build_egress_readback_script(hosts: Sequence[str]) -> str:
+    """Print what each host resolves to in the sandbox netns, one ``<host> <ip>``
+    row per address, then the live nat OUTPUT rules.
 
-    ``scope`` is REQUIRED and is the whole security content of this function,
-    because its two call sites sit on opposite sides of the tenant.
-
-    * :attr:`ResolveScope.PROVISION` — the stamp-time resolve, which runs in
-      the same window as the apply it attributes rules to, before any tenant
-      process exists. It must see what the apply script saw, ``--add-host``
-      alias included, or ``pinned`` disagrees with the installed rules.
-    * :attr:`ResolveScope.REFRESH` — the periodic tick, which runs while the
-      tenant owns the container. On the runc shape the sidecar reads the
-      SANDBOX's ``/etc/hosts``, writable by root in there, and whatever this
-      script prints becomes the address of a refreshed ACCEPT/DNAT rule. The
-      exposure was never the allow-list's NAMES (only operator-configured hosts
-      are ever looked up) but its ADDRESSES: a tenant could point an
-      already-allowed name at an address of their choosing and have the next
-      tick install an ACCEPT for it — a widened Limited egress allow-list. The
-      refresh arm therefore resolves from the operator table and DNS only, and
-      never reads that file.
-
-    ``operator_hosts`` is the worker-computed table consulted before either, so
-    the names the operator really did supply (the ``--add-host`` worker alias)
-    still resolve on both arms without any tenant-writable file in the path.
-    """
-    lines = ["set -e", build_resolve_ipv4_fn(operator_hosts=operator_hosts, scope=scope)]
-    for host in sorted(set(hosts)):
-        lines.append(f"for ip in $(resolve_ipv4 {host}); do printf '%s %s\\n' {host} \"$ip\"; done")
-    return "\n".join(lines)
-
-
-def egress_unread_hosts(
-    *,
-    new_ips: dict[str, set[str]],
-    credential_hosts: set[str],
-    limited_hosts: set[str],
-) -> list[str]:
-    """In-scope hosts ABSENT from ``new_ips`` — i.e. hosts whose IPs were not read.
-
-    Absence and presence-with-an-empty-set are DIFFERENT facts: the first is
-    "could not be read", the second is "read, and this host genuinely owns
-    nothing". Only the second may drive a deletion.
-
-    Exposed (rather than inlined into :func:`build_egress_refresh_script`) so
-    the CALLER can act on the same signal the builder acts on. The builder can
-    only decline to emit deletes; it cannot stop the caller from advancing its
-    ``pinned`` bookkeeping past IPs whose rules were deliberately left
-    installed. Both layers must read the identical predicate or the two
-    disagree — which is how a refusal to delete silently becomes "the rule is
-    installed and nothing remembers it exists".
-
-    NOTE ON REACHABILITY (measured, not assumed): with today's sole in-tree
-    caller this returns ``[]`` unconditionally — ``_seed_pinned_from_installed``
-    writes a key for EVERY in-scope host and ``_merge_egress_resolutions`` only
-    ever copies/``setdefault``s that dict, never deletes a key, and carries an
-    unread host forward at its last-good pins (``if not fresh: continue``). A
-    20k-tick randomized simulation of the merge (resolve failures, empty
-    resolves, rotations, whole-sidecar failure) produced zero non-empty
-    results. **Keep-last-good upstream is the actual live protection**; this
-    predicate is defence-in-depth on a public helper whose contract would
-    otherwise turn a missing key into a delete.
-    """
-    return sorted((credential_hosts | limited_hosts) - set(new_ips))
-
-
-def build_egress_refresh_script(
-    *,
-    old_ips: dict[str, set[str]],
-    new_ips: dict[str, set[str]],
-    credential_hosts: set[str],
-    limited_hosts: set[str],
-    dnat_target: tuple[str, int],
-) -> str:
-    """Atomically refresh generated egress rules without flushing Docker's tables.
-
-    New rules are appended before superseded rules are deleted.  Every delete is
-    the exact inverse of a rule this subsystem owns; no table restore/flush can
-    disturb Docker's embedded-DNS chains or unrelated policy.
-
-    Every operation is **idempotent** so a retried old→new delta never wedges
-    under ``set -e`` and never accumulates duplicate rules: adds are guarded by
-    an ``iptables -C`` existence check (append only when absent), and deletes
-    tolerate an already-absent rule (``-D … || true``). A genuine ``-A``
-    failure still aborts the script loudly (nonzero exit) so the caller keeps
-    its last-good ``pinned`` state and retries the same delta next tick.
-
-    **Credential hosts no longer take part in this sweep (#2042).** They used
-    to get one nat DNAT per newly-sampled address, and lose it again when the
-    address aged out — the sampling machinery that made an unsampled address
-    fail open in the first place. Interception is now keyed on the NAME (the
-    single sentinel address every credential name resolves to inside the
-    sandbox), so there is nothing per-address left to refresh, and re-adding
-    per-address DNATs here would quietly restore an IP-keyed variant of the
-    exact defect. ``credential_hosts`` is still accepted so callers keep their
-    contract and so a host that is BOTH a credential host and an allowed
-    Limited host still gets its filter ACCEPTs refreshed via ``limited_hosts``.
-    """
-
-    def _add(table_flag: str, rule: str) -> str:
-        # Append-if-absent: -C exits 0 when the rule exists (skip the -A),
-        # nonzero otherwise (2>/dev/null silences its "Bad rule" noise).
-        return f'"$IPT"{table_flag} -C OUTPUT {rule} 2>/dev/null || "$IPT"{table_flag} -A OUTPUT {rule}'
-
-    def _delete(table_flag: str, rule: str) -> str:
-        # Delete-if-present: an already-absent rule must never abort the
-        # script (set -e) — the delta may be a retry of a partial apply.
-        return f'"$IPT"{table_flag} -D OUTPUT {rule} 2>/dev/null || true'
-
-    proxy_ip, proxy_port = dnat_target
-    # Legacy per-address credential DNAT shape, kept ONLY as a delete target
-    # (#2042): a session provisioned before name-based interception — or a
-    # snapshot resumed across the upgrade — can still carry these, so the sweep
-    # retires them as they age out. Byte-identical to the shape those sessions
-    # installed so -D matches exactly. Nothing here ever ADDS one.
-    legacy_dnat_tail = f"-p tcp --dport 443 -j DNAT --to-destination {proxy_ip}:{proxy_port}"
-
-    def _category_ips(host_ips: dict[str, set[str]], hosts: set[str]) -> set[str]:
-        return set().union(*(host_ips.get(host, set()) for host in hosts))
-
-    # FAIL CLOSED on an incomplete inventory. An in-scope host ABSENT from
-    # ``new_ips`` is a host whose IPs could not be READ; a host present with an
-    # empty set is a host that genuinely owns NONE. Those are different facts,
-    # and conflating them (``.get(host, set())``) drops the unread host's live
-    # IPs into the ``old - new`` difference — so one transient/partial resolve
-    # would DELETE firewall rules that are still in force. Deletions are
-    # therefore refused entirely while any in-scope host is unread; adds are
-    # unaffected because an add only ever widens what is already permitted.
-    #
-    # The SAME predicate is read by the caller (``_merge_egress_resolutions``),
-    # which must also hold its ``pinned`` bookkeeping when it fires — see
-    # :func:`egress_unread_hosts`.
-    unread_hosts = egress_unread_hosts(
-        new_ips=new_ips, credential_hosts=credential_hosts, limited_hosts=limited_hosts
-    )
-
-    old_credential_ips = _category_ips(old_ips, credential_hosts)
-    new_credential_ips = _category_ips(new_ips, credential_hosts)
-    old_limited_ips = _category_ips(old_ips, limited_hosts)
-    new_limited_ips = _category_ips(new_ips, limited_hosts)
-
-    lines = ["set -e", _IPTABLES_BACKEND_SELECT]
-    for ip in sorted(new_limited_ips - old_limited_ips):
-        lines.append(_add("", f"-d {ip} -p tcp --dport 80 -j ACCEPT"))
-        lines.append(_add("", f"-d {ip} -p tcp --dport 443 -j ACCEPT"))
-    # No credential DNAT add. Per-address DNAT churn — one rule per newly
-    # sampled IP, dropped again when the address ages out — IS the sampling
-    # machinery that let an unsampled address fail open (#2042). Interception
-    # is keyed on the name now (one sentinel rule installed at provision), so
-    # re-adding these here would quietly restore an IP-keyed variant of it.
-    if unread_hosts:
-        # Surfaced, not silent: the emitted script itself records why no
-        # delete pass ran, so an operator reading the sidecar script sees the
-        # refusal rather than an unexplained absence of deletions.
-        lines.append(
-            "# egress refresh: deletions REFUSED — incomplete host inventory "
-            f"(unread: {' '.join(unread_hosts)})"
-        )
-        return "\n".join(lines)
-    # The sentinel is NEVER a delete target. Inside the sandbox every
-    # credential name resolves to it, so the stamp's read-back attributes the
-    # one provisioned sentinel DNAT to the credential hosts and it lands in
-    # ``pinned`` like any other address — and ``legacy_dnat_tail`` is
-    # byte-identical to that rule, so a single tick whose resolve came back
-    # without it would age the chokepoint out and delete it, with nothing here
-    # ever adding it back. Excluding it by construction means no sweep can
-    # retire name-based interception (#2042).
-    for ip in sorted(old_credential_ips - new_credential_ips - {CREDENTIAL_SENTINEL_IP}):
-        lines.append(_delete(" -t nat", f"-d {ip} {legacy_dnat_tail}"))
-    for ip in sorted(old_limited_ips - new_limited_ips):
-        lines.append(_delete("", f"-d {ip} -p tcp --dport 80 -j ACCEPT"))
-        lines.append(_delete("", f"-d {ip} -p tcp --dport 443 -j ACCEPT"))
-    return "\n".join(lines)
-
-
-def build_egress_dump_script() -> str:
-    """Dump the netns's live OUTPUT rules (filter + nat) with section markers.
-
-    Run at provision time, AFTER the apply sidecar, so the refresh state's
-    ``pinned`` set can be seeded from the rules **actually installed** rather
-    than from a second DNS resolve that may diverge from the apply script's
-    own in-script ``resolve_ipv4`` (short-TTL/round-robin DNS). Read-only —
-    never mutates the tables.
+    Runs right after the apply script, before any tenant process exists, so it
+    resolves the names as the sandbox's own clients will. Read-only.
     """
     return "\n".join(
         [
             "set -e",
             _IPTABLES_BACKEND_SELECT,
-            "echo '=filter='",
-            '"$IPT" -S OUTPUT',
-            "echo '=nat='",
+            build_resolve_ipv4_fn(),
+            *(
+                f"for ip in $(resolve_ipv4 {host}); do printf '%s %s\\n' {host} \"$ip\"; done"
+                for host in sorted(set(hosts))
+            ),
             '"$IPT" -t nat -S OUTPUT',
         ]
     )
@@ -990,7 +768,7 @@ def build_iptables_script(
     The script allows: loopback, established connections, DNS (port 53),
     HTTP/HTTPS (ports 80/443) to the resolved IPs of each allowed host,
     and any additional ``(host, port)`` pairs in ``extra_host_ports``.
-    Everything else is dropped.
+    Everything else is refused at once, with a DROP policy behind that.
 
     As a belt-and-suspenders measure (#1207) the script ALSO denies all IPv6
     egress: it flushes the ``ip6tables`` OUTPUT chain, allows v6 loopback, and
@@ -1024,11 +802,12 @@ def build_iptables_script(
     ``-P OUTPUT DROP`` instead of leaving un-proxied with the placeholder.
 
     ``operator_hosts`` is the worker-computed name table baked into the emitted
-    ``resolve_ipv4`` (:func:`build_resolve_ipv4_fn`). It carries the
-    ``--add-host`` worker alias, which is the one name this script MUST resolve
-    (``$PROXY_IP``, a hard ``exit 1`` on a miss) and the one the runsc shape
-    cannot look up inside the netns at all -- the exec chroots into the
-    operator image, whose ``/etc/hosts`` never carried the alias.
+    ``resolve_ipv4`` (:func:`build_resolve_ipv4_fn`). It carries the addresses
+    the allowed hosts are pinned to in the sandbox, so the rules admit exactly
+    those, and the ``--add-host`` worker alias, which is the one name this script
+    MUST resolve (``$PROXY_IP``, a hard ``exit 1`` on a miss) and the one the
+    runsc shape cannot look up inside the netns at all -- the exec chroots into
+    the operator image, whose ``/etc/hosts`` never carried the alias.
 
     Hostnames are validated at the model layer (alphanumerics, dots, hyphens
     only) so embedding them in the script is safe; ``proxy_port`` is an int.
@@ -1039,7 +818,7 @@ def build_iptables_script(
         _IPTABLES_BACKEND_SELECT,
         "",
         "# Resolve hosts IPv4-only so AAAA records never reach the IPv4 rules (#978)",
-        build_resolve_ipv4_fn(operator_hosts=operator_hosts, scope=ResolveScope.PROVISION),
+        build_resolve_ipv4_fn(operator_hosts=operator_hosts),
         "",
         "# Flush existing OUTPUT rules (filter + nat) for idempotent re-apply",
         '"$IPT" -F OUTPUT',
@@ -1077,12 +856,15 @@ def build_iptables_script(
     # co-tenanted on it remains un-proxied. Closing that needs the proxy to
     # carry the Limited allow-set so all :443 can be routed through it, which
     # is a proxy-side change, not a ruleset one.
+    #
+    # Compared without case, as names are: ``allowed_hosts`` and a credential may spell
+    # one host differently.
     credential_hosts = (
-        set(dnat_hosts)
+        {host.lower() for host in dnat_hosts}
         if dnat_target is not None and dnat_hosts and dns_port is not None
         else set()
     )
-    for host in sorted(allowed_hosts - credential_hosts):
+    for host in sorted(h for h in allowed_hosts if h.lower() not in credential_hosts):
         lines.append("")
         lines.append(f"# Allow {host}")
         lines.append(f"ips=$(resolve_ipv4 {host})")
@@ -1111,7 +893,9 @@ def build_iptables_script(
         lines.extend(_nat_dnat_lines(dnat_hosts, dnat_target, dns_port, filter_accepts=True))
 
     lines.append("")
-    lines.append("# Drop everything else")
+    lines.append("# Refuse everything else. The DROP policy alone would leave a blocked")
+    lines.append("# connection to time out, which takes over two minutes.")
+    lines.append('"$IPT" -A OUTPUT -j REJECT --reject-with icmp-port-unreachable')
     lines.append('"$IPT" -P OUTPUT DROP')
 
     # Belt-and-suspenders: mirror the v4 DROP on IPv6 so the IPv4-only lockdown
@@ -1205,7 +989,7 @@ def build_secret_egress_dnat_script(
             _IPTABLES_BACKEND_SELECT,
             "",
             "# Resolve hosts IPv4-only so AAAA records never reach the IPv4 rules (#978)",
-            build_resolve_ipv4_fn(operator_hosts=operator_hosts, scope=ResolveScope.PROVISION),
+            build_resolve_ipv4_fn(operator_hosts=operator_hosts),
             "",
             "# Flush nat OUTPUT for idempotent re-apply (do NOT touch filter OUTPUT:",
             "# under Unrestricted it carries the operator's / Docker's own rules).",
@@ -1501,10 +1285,10 @@ async def apply_network_lockdown(
     reads ambient config.
 
     ``operator_hosts`` is the worker-computed name table baked into the emitted
-    ``resolve_ipv4`` (:func:`build_resolve_ipv4_fn`) — the ``--add-host`` worker
-    alias, resolved on the worker rather than looked up in the netns, so the
-    proxy-alias lookup lands even on the runsc shape whose operator chroot never
-    sees the sandbox's hosts file.
+    ``resolve_ipv4`` (:func:`build_resolve_ipv4_fn`) — the pinned allowed hosts
+    and the ``--add-host`` worker alias, resolved on the worker rather than looked
+    up in the netns, so both lookups land even on the runsc shape whose operator
+    chroot never sees the sandbox's hosts file.
 
     ``dnat_hosts`` + ``dnat_target`` + ``dns_port`` are threaded into
     :func:`build_iptables_script` to install the name-based credential
@@ -1534,10 +1318,7 @@ async def apply_network_lockdown(
     (:meth:`SandboxRegistry._provision`) tears the sandbox down and aborts the
     provision rather than handing back an open box.
     """
-    allowed: set[str] = set(networking.allowed_hosts)
-    if networking.allow_package_managers:
-        allowed |= PACKAGE_REGISTRY_HOSTS
-
+    allowed = limited_hosts(networking)
     iptables_script = build_iptables_script(
         allowed,
         extra_host_ports=extra_host_ports,

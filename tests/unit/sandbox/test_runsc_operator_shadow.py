@@ -189,20 +189,7 @@ def _scripts() -> dict[str, str]:
             assert_drop=False,
             assert_https_catch_all=True,
         ),
-        "egress_dump": setup.build_egress_dump_script(),
-        "egress_resolve_provision": setup.build_egress_resolve_script(
-            ["example.com"], scope=setup.ResolveScope.PROVISION, operator_hosts=operator_hosts
-        ),
-        "egress_resolve_refresh": setup.build_egress_resolve_script(
-            ["example.com"], scope=setup.ResolveScope.REFRESH, operator_hosts=operator_hosts
-        ),
-        "egress_refresh": setup.build_egress_refresh_script(
-            old_ips={"api.secret.com": {"198.51.100.1"}, "example.com": {"198.51.100.2"}},
-            new_ips={"api.secret.com": {"203.0.113.1"}, "example.com": {"203.0.113.2"}},
-            credential_hosts={"api.secret.com"},
-            limited_hosts={"example.com"},
-            dnat_target=("10.0.0.9", 49152),
-        ),
+        "egress_readback": setup.build_egress_readback_script(["example.com"]),
         "browser_deny_internal": setup.build_browser_deny_internal_script(),
         "browser_deny_internal_verify": setup.build_browser_deny_internal_verify_script(),
     }

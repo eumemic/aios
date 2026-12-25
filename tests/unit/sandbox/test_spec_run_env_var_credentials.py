@@ -266,3 +266,18 @@ async def test_shared_run_invalid_workspace_pointer_is_clean_boundary_error() ->
     validate.assert_called_once_with(
         shared_run.workspace_path, _ACC, session_id=shared_run.launcher_session_id
     )
+
+
+async def test_a_run_pins_what_its_environment_allows() -> None:
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_run_spec_deps(env_config=limited_env("a.example")):
+            stack.enter_context(ctx)
+        stack.enter_context(
+            patch(
+                "aios.sandbox.spec.pin_hosts",
+                AsyncMock(side_effect=lambda hosts: dict.fromkeys(hosts, "203.0.113.7")),
+            )
+        )
+        plan = await build_spec_from_run(_RUN_ID)
+
+    assert plan.spec.pinned_hosts == {"a.example": "203.0.113.7"}
