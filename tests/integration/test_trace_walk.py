@@ -277,7 +277,7 @@ async def test_journals_are_cut_down_in_the_database(
     assert ("gate", "gate resumed") in shown
 
 
-async def test_long_inputs_and_annotations_are_cut(
+async def test_long_texts_are_cut(
     pool_env: tuple[asyncpg.Pool[Any], str, str],
 ) -> None:
     """They are shown, so they are fetched, but a line has no use for all of it."""
@@ -290,6 +290,11 @@ async def test_long_inputs_and_annotations_are_cut(
             ("k2", "call_started", {"capability": "tool", "tool_name": "t", "input": [long_text]}),
             ("k3", "call_started", {"capability": "tool", "tool_name": "t", "input": {"a": 1}}),
             ("k4", "annotation", {"text": long_text}),
+            (
+                "k5",
+                "run_completed",
+                {"is_error": True, "error": {"kind": "boom", "message": long_text, "more": 1}},
+            ),
         ):
             await wf_queries.append_run_event(
                 conn,
@@ -317,6 +322,8 @@ async def test_long_inputs_and_annotations_are_cut(
     assert lines[1].startswith('t: ["yyy')
     assert lines[2] == "t: {'a': 1}"
     assert lines[3].startswith("yyy") and len(lines[3]) == 2_000
+    [failed] = [e for e in resp.entries if e.kind == "error"]
+    assert (failed.summary, failed.error_kind) == ("run errored: boom", "boom")
 
 
 @pytest.mark.parametrize("too_long", ["the root", "a child", "all together"])

@@ -459,21 +459,27 @@ async def count_events(
     return int(total)
 
 
-# How much of an annotation's text or a tool call's input a trace line can use.
+# How much of a text somebody else wrote a trace line can use.
 _FREE_TEXT_CHARS = 2_000
 
 
 def _only(column: str, fields_param: str) -> str:
     """SQL for the JSON object in ``column`` cut down to the keys in ``fields_param``.
 
-    ``text`` and ``input`` hold whatever an author or a model wrote, of any
-    length. Past :data:`_FREE_TEXT_CHARS` they come back as the start of their text.
+    An annotation's ``text``, a tool call's ``input`` and an ``error`` message can
+    be of any length. Past :data:`_FREE_TEXT_CHARS` they come back as the start
+    of their text. An ``error`` object keeps its ``kind`` and ``message``.
     """
+    text = "f.value #>> '{}'"
     return (
         f"CASE WHEN jsonb_typeof({column}) = 'object' THEN "
-        "(SELECT jsonb_object_agg(f.key, "
-        f"   CASE WHEN f.key IN ('text', 'input') AND length(f.value #>> '{{}}') > {_FREE_TEXT_CHARS} "
-        f"        THEN to_jsonb(left(f.value #>> '{{}}', {_FREE_TEXT_CHARS})) ELSE f.value END) "
+        "(SELECT jsonb_object_agg(f.key, CASE "
+        "   WHEN f.key = 'error' AND jsonb_typeof(f.value) = 'object' THEN jsonb_build_object("
+        "     'kind', f.value->'kind', "
+        f"    'message', left(f.value->>'message', {_FREE_TEXT_CHARS})) "
+        f"  WHEN f.key IN ('text', 'input', 'error') AND length({text}) > {_FREE_TEXT_CHARS} "
+        f"    THEN to_jsonb(left({text}, {_FREE_TEXT_CHARS})) "
+        "   ELSE f.value END) "
         f" FROM jsonb_each({column}) f WHERE f.key = ANY({fields_param}::text[])) END"
     )
 
