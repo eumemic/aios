@@ -33,6 +33,7 @@ from aios.models.environments import (
     UnrestrictedNetworking,
 )
 from aios.models.vaults import RESERVED_SANDBOX_ENV_KEYS
+from aios.sandbox.setup import PACKAGE_REGISTRY_HOSTS
 from aios.sandbox.spec import _proxy_networking_mode, build_spec_from_session
 from aios.services.vaults import ResolvedEnvVarCredential, mint_secret_placeholder
 from tests.helpers.sandbox import limited_env, patch_build_spec_deps
@@ -651,3 +652,41 @@ async def test_route_localnet_tracks_env_var_credentials() -> None:
             stack.enter_context(ctx)
         no_creds = await build_spec_from_session("sess_01TEST")
     assert no_creds.spec.route_localnet is False
+
+
+# --- pinned hosts ------------------------------------------------------------
+
+
+async def _pinned(
+    env_config: EnvironmentConfig | None, creds: tuple[ResolvedEnvVarCredential, ...] = ()
+) -> dict[str, str]:
+    """The names a session's sandbox is pinned on, with a stand-in address each."""
+
+    async def pin(hosts: Iterable[str]) -> dict[str, str]:
+        return dict.fromkeys(hosts, "203.0.113.7")
+
+    with patch("aios.sandbox.spec.pin_hosts", pin):
+        plan = await _build_with(env_config=env_config, creds=creds)
+    return dict(plan.spec.pinned_hosts)  # type: ignore[attr-defined]
+
+
+async def test_every_host_a_limited_environment_allows_is_pinned() -> None:
+    env = EnvironmentConfig(
+        networking=LimitedNetworking(
+            type="limited", allowed_hosts=["a.example"], allow_package_managers=True
+        )
+    )
+    assert set(await _pinned(env)) == {"a.example"} | PACKAGE_REGISTRY_HOSTS
+
+
+async def test_a_credential_host_is_never_pinned() -> None:
+    """Its name must keep resolving to the sentinel. A real address in the sandbox's
+    hosts file would send the request around the proxy that swaps the secret in.
+    Names compare without case, as the sandbox's own lookups do."""
+    env = limited_env("API.example.com", "a.example", "api.example.com")
+    assert set(await _pinned(env, (_cred(["api.example.com/repos"]),))) == {"a.example"}
+
+
+async def test_nothing_is_pinned_when_egress_is_open() -> None:
+    assert await _pinned(EnvironmentConfig(networking=UnrestrictedNetworking())) == {}
+    assert await _pinned(None) == {}

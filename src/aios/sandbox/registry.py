@@ -35,7 +35,7 @@ import dataclasses
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, assert_never
@@ -79,17 +79,11 @@ from aios.sandbox.backends.base import (
 from aios.sandbox.git_proxy import GitProxy
 from aios.sandbox.network import WORKER_NETWORK_ALIAS, resolve_host_gateway
 from aios.sandbox.setup import (
-    NO_OPERATOR_HOSTS,
-    PACKAGE_REGISTRY_HOSTS,
     EgressProvisionResult,
-    ResolveScope,
     apply_browser_deny_internal,
     apply_network_lockdown,
     apply_secret_egress_dnat,
-    build_egress_dump_script,
-    build_egress_refresh_script,
-    build_egress_resolve_script,
-    egress_unread_hosts,
+    build_egress_readback_script,
     install_egress_ca,
     install_packages,
 )
@@ -150,36 +144,12 @@ _ABSENCE_RECONCILE_MIN_AGE = timedelta(minutes=15)
 # hours AND the cold-provision admission gate is frozen on an increasingly
 # stale pressure figure, which is an operator-actionable outage.
 _GC_FAILURE_ALARM_TICKS = 3
-_EGRESS_REFRESH_INTERVAL_SECONDS = 30.0
-_EGRESS_EVICT_AFTER_SUCCESSES = 3
 
-
-@dataclass(slots=True)
-class EgressRefreshState:
-    """Provision-stamped inputs and bounded keep-last-good DNS state."""
-
-    credential_hosts: frozenset[str]
-    limited_hosts: frozenset[str]
-    proxy_port: int
-    proxy_ip: str
-    runtime: str | None
-    pinned: dict[str, dict[str, int]]
-    # The operator-supplied name table stamped at provision, carried so the
-    # refresh tick can resolve WITHOUT the tenant-writable hosts file it
-    # deliberately stops reading (``ResolveScope.REFRESH``).
-    operator_hosts: Mapping[str, str] = NO_OPERATOR_HOSTS
-
-
-# Parses one ``iptables -S OUTPUT`` rule line into the fields the refresh
-# subsystem owns. Matches ONLY the per-host shapes this subsystem installs and
-# refreshes — a single ``-d <ip>`` (iptables normalizes to ``/32``), tcp, and
-# an ACCEPT (filter allow, dport 80/443) or DNAT (nat swap, dport 443 with a
-# ``--to-destination``) verdict. Loopback/conntrack/DNS/policy lines and the
-# extra-host-port proxy ACCEPTs (non-80/443 dports) don't match.
-_EGRESS_RULE_RE = re.compile(
+# One nat-OUTPUT :443 DNAT as ``iptables -S OUTPUT`` prints it: a single address
+# comes back with ``/32``, and ``--dport`` with its match module spelled out.
+_DNAT_RULE_RE = re.compile(
     r"^-A OUTPUT -d (?P<ip>\d{1,3}(?:\.\d{1,3}){3})(?:/32)? -p tcp(?: -m tcp)? "
-    r"--dport (?P<port>\d+) -j (?P<verdict>ACCEPT|DNAT)"
-    r"(?: --to-destination (?P<target_ip>\d{1,3}(?:\.\d{1,3}){3}):(?P<target_port>\d+))?\s*$"
+    r"--dport 443 -j DNAT --to-destination (?P<target>\S+)$"
 )
 
 
@@ -373,9 +343,7 @@ class SandboxRegistry:
         self._locks: dict[str, asyncio.Lock] = {}
         self._reaper_task: asyncio.Task[None] | None = None
         self._gc_task: asyncio.Task[None] | None = None
-        self._egress_refresh_task: asyncio.Task[None] | None = None
         self._egress_provision_results: dict[str, EgressProvisionResult] = {}
-        self._egress_states: dict[str, EgressRefreshState] = {}
         self._provisioning_pressure = GcPressureResult()
         # GC liveness published to the worker production-watchdog state
         # (aios#2343) so a dead reclaimer alarms without reading logs.
@@ -874,10 +842,6 @@ class SandboxRegistry:
         Used by the partial-failure cleanup and the dead-handle recycle. Destroy
         errors are warnings (a teardown hiccup must never mask a primary error or
         block a recycle)."""
-        # The run's netns (and its rules) dies with the container — drop the
-        # egress-refresh stamp too, or the 30s sweep lock-cycles a ghost entry
-        # forever and the dict grows unbounded under run churn.
-        self._egress_states.pop(run_id, None)
         secret_proxy = self._secret_proxies.pop(run_id, None)
         if secret_proxy is not None:
             await self._stop_proxy_silently(secret_proxy, run_id, kind="secret_proxy")
@@ -899,14 +863,13 @@ class SandboxRegistry:
         durable rootfs, no proxies, and no pointer — so this is a bare
         ``backend.destroy`` + cache eviction + broker-secret drop, none of the
         session snapshot/pointer/proxy machinery. Pops
-        ``_handles``/``_last_used``/``_egress_states`` but (like ``release``)
+        ``_handles``/``_last_used`` but (like ``release``)
         NOT ``_locks`` — a concurrent
         :meth:`get_or_provision_run` holding the per-owner lock must keep finding it
         in the dict; the bounded one-lock-per-owner leak clears on worker restart.
         """
         handle = self._handles.pop(run_id, None)
         self._last_used.pop(run_id, None)
-        self._egress_states.pop(run_id, None)
         if handle is None:
             secret_proxy = self._secret_proxies.pop(run_id, None)
             if secret_proxy is not None:
@@ -1063,8 +1026,8 @@ class SandboxRegistry:
 
         The host list no longer generates per-address rules (#2042) — the netns
         chokepoint is keyed on the sentinel that the worker-controlled resolver
-        returns for these NAMES. It still drives the interception's presence,
-        the resolver's host set, and the refresh state.
+        returns for these NAMES. It still drives the interception's presence and
+        the resolver's host set.
 
         Each credential's ``allowed_hosts`` holds canonical entries (a bare host
         or a ``host/path-prefix``); the DNAT keys on the bare host only, de-dup'd.
@@ -1192,175 +1155,90 @@ class SandboxRegistry:
             # instead — the tombstone says "not observable", which is true.
             await self._invalidate_session_egress_by_id(handle.owner_id, reason="no_credentials")
         else:
-            limited_hosts: set[str] = set()
-            if isinstance(networking, LimitedNetworking):
-                limited_hosts.update(networking.allowed_hosts)
-                if networking.allow_package_managers:
-                    limited_hosts.update(PACKAGE_REGISTRY_HOSTS)
-            await self._stamp_egress_state(
+            await self._publish_intercepted_hosts(
                 handle,
-                credential_hosts=frozenset(dnat_hosts),
-                limited_hosts=frozenset(limited_hosts),
-                fallback_proxy_port=dnat_target[1],
-                operator_hosts=operator_hosts,
+                credential_hosts=dnat_hosts,
                 runtime=plan.spec.runtime,
                 credentials=plan.env_var_credentials,
             )
         return outcome
 
     async def _operator_hosts(self, plan: ProvisioningPlan) -> Mapping[str, str]:
-        """The operator-supplied name table baked into this sandbox's egress scripts.
+        """The name table baked into this sandbox's egress scripts.
 
         Exactly the ``--add-host`` entries :meth:`SandboxBackend.create` passes
-        for this spec, resolved to addresses HERE, on the worker, so that the
-        generated scripts never have to look an operator-supplied name up
-        through anything the tenant can write
-        (:class:`aios.sandbox.setup.ResolveScope`) or through a netns view the
-        runsc operator chroot does not have.
+        for this spec, so the rules admit the addresses the sandbox's own clients
+        use. They are resolved HERE, on the worker: the generated scripts never
+        look one of these names up through anything the tenant can write, or
+        through a netns view the runsc operator chroot does not have.
 
         ``host_gateway_alias is None`` is the worker-in-container shape: Docker's
-        embedded DNS already knows every name these scripts resolve — so the
-        table is empty and the resolver falls straight through to it. (A runsc
-        sandbox in that shape gets one ``--add-host`` for the worker alias so
-        the TENANT can reach the broker without the embedded DNS its Sentry
-        cannot see; it is deliberately not mirrored here, because under runsc
-        these scripts read the operator image's hosts file rather than the
-        sandbox's. The embedded DNS is equally invisible to them, so Limited
-        networking in the runsc + worker-in-container shape still has no name
-        source (#923).)
+        embedded DNS already knows the worker's alias, so it is not in the table.
+        (A runsc sandbox in that shape gets an ``--add-host`` for the alias so the
+        TENANT can reach the broker without the embedded DNS its Sentry cannot
+        see; it is deliberately not mirrored here, because under runsc these
+        scripts read the operator image's hosts file rather than the sandbox's.
+        The embedded DNS is equally invisible to them (#923).)
         """
+        hosts = dict(plan.spec.pinned_hosts)
         alias = plan.spec.host_gateway_alias
-        if alias is None:
-            return NO_OPERATOR_HOSTS
-        return {alias: await resolve_host_gateway()}
+        if alias is not None:
+            hosts[alias] = await resolve_host_gateway()
+        return hosts
 
-    async def _stamp_egress_state(
+    async def _publish_intercepted_hosts(
         self,
         handle: SandboxHandle,
         *,
-        credential_hosts: frozenset[str],
-        limited_hosts: frozenset[str],
-        fallback_proxy_port: int,
-        operator_hosts: Mapping[str, str] = NO_OPERATOR_HOSTS,
+        credential_hosts: Sequence[str],
         runtime: str | None,
-        credentials: tuple[ResolvedEnvVarCredential, ...] = (),
+        credentials: tuple[ResolvedEnvVarCredential, ...],
     ) -> None:
-        """Seed the refresh state from the egress rules ACTUALLY installed.
+        """Publish which credential hosts this sandbox's LIVE rules intercept.
 
-        The apply scripts resolve their hosts in-script (``resolve_ipv4``), so
-        a second stamp-time resolve can diverge from the installed rules under
-        short-TTL/round-robin DNS — leaving ``pinned`` disagreeing with the
-        table: an installed-but-untracked rule that eviction can never remove.
-        So the stamp reads the live rules back (``iptables -S`` / ``-t nat
-        -S``) and seeds ``pinned`` — and the DNAT ``--to-destination`` used
-        for future deletes — from them. A fresh resolve is still taken, but
-        only to ATTRIBUTE installed IPs to hosts; IPs it returns that have no
-        installed rule are NOT seeded (the first sweep tick installs them
-        through the refresh script instead).
+        A configured host is reported intercepted only when an address its name
+        resolves to in the netns carries an installed DNAT rule. The list is
+        published even when empty: the row must describe THIS provisioning, and a
+        fully un-intercepted one is a real observation, not a reason to leave the
+        previous one standing.
 
-        Fail-closed: if the rules can't be read back (or the DNAT target is
-        ambiguous), the session is left UNSWEPT and a warning names it —
-        never a state stamped from unverified data.
-
-        Every one of those unswept returns ALSO invalidates the persisted
-        intercept set (``_invalidate_session_egress_by_id``). The published state
-        must never outlive the provisioning it describes: this provision
-        succeeded, so the previous generation's row now describes a sandbox
-        that is gone. Leaving it would make GET answer "is this host
-        intercepted?" from a dead sandbox's configuration. Invalidation is a
-        DELETE, not an empty stamp — an empty host list is an affirmative
-        "nothing is intercepted", which is the false all-clear this endpoint
-        exists to prevent, whereas an absent row reports "I could not observe
-        it" via the same ``NotFoundError`` contract as unreadable state.
+        When the live rules cannot be read, or do not say where credential traffic
+        goes, the persisted set is invalidated instead. The previous generation's
+        row describes a sandbox that is gone, and an absent row says "I could not
+        observe it", where an empty list would say "nothing is intercepted".
         """
-        # PROVISION scope: this resolve must see exactly what the apply script
-        # saw (``--add-host`` alias included) or ``pinned`` disagrees with the
-        # rules it is attributing. It runs in the same pre-tenant window, so the
-        # netns hosts file is still operator input. The refresh tick that comes
-        # later does NOT get that arm — see ``_refresh_egress_once``.
-        resolved = await self._resolve_egress_hosts(
-            handle,
-            set(credential_hosts) | set(limited_hosts),
-            runtime,
-            scope=ResolveScope.PROVISION,
-            operator_hosts=operator_hosts,
-        )
-        installed = await self._read_installed_egress_rules(handle, runtime)
-        if installed is None:
-            log.warning(
-                "sandbox.egress_refresh_unswept",
-                owner_id=handle.owner_id,
-                reason="rule_readback_failed",
-            )
-            await self._invalidate_session_egress_by_id(
-                handle.owner_id, reason="rule_readback_failed"
-            )
-            return
-        dnat_ips, accept_ips, proxy_targets = installed
-        if len(proxy_targets) == 1:
-            proxy_ip, proxy_port = next(iter(proxy_targets))
-        elif proxy_targets:
-            # Multiple distinct --to-destination targets: the refresh deletes
-            # could only ever match one of them. Refuse to stamp (loudly)
-            # rather than track rules we cannot evict.
-            log.warning(
-                "sandbox.egress_refresh_unswept",
-                owner_id=handle.owner_id,
-                reason="ambiguous_dnat_target",
-                targets=sorted(f"{ip}:{port}" for ip, port in proxy_targets),
-            )
-            await self._invalidate_session_egress_by_id(
-                handle.owner_id, reason="ambiguous_dnat_target"
-            )
-            return
-        elif credential_hosts:
-            # Credential hosts but no installed DNAT rule: the provision
-            # verify (#984) should have failed before we got here. Leave the
-            # session unswept rather than stamp a proxy target we never saw.
-            log.warning(
-                "sandbox.egress_refresh_unswept",
-                owner_id=handle.owner_id,
-                reason="no_installed_dnat",
-            )
-            await self._invalidate_session_egress_by_id(handle.owner_id, reason="no_installed_dnat")
-            return
-        else:
-            # No credential hosts → no DNAT rules to read the proxy from (and
-            # none to refresh). Resolve the alias so limited-host ACCEPT
-            # refresh still runs; on a miss, leave the session unswept.
-            proxy_ips = await self._resolve_egress_hosts(
-                handle,
-                {WORKER_NETWORK_ALIAS},
-                runtime,
-                scope=ResolveScope.PROVISION,
-                operator_hosts=operator_hosts,
-            )
-            if not proxy_ips.get(WORKER_NETWORK_ALIAS):
-                log.warning(
-                    "sandbox.egress_refresh_unswept",
-                    owner_id=handle.owner_id,
-                    reason="proxy_alias_resolve_miss",
-                )
-                await self._invalidate_session_egress_by_id(
-                    handle.owner_id, reason="proxy_alias_resolve_miss"
-                )
-                return
-            proxy_ip = sorted(proxy_ips[WORKER_NETWORK_ALIAS])[0]
-            proxy_port = fallback_proxy_port
         from aios.models.vaults import parse_allowed_host_entry
 
-        # The observed intercept set, derived from the LIVE read-back. A
-        # configured host is reported intercepted only when at least one of its
-        # currently resolved IPs carries an installed DNAT rule. This publishes
-        # unconditionally — including the empty list when `credentials` is
-        # empty — because the row must describe THIS provisioning, and a
-        # credential-free (or fully un-intercepted) provisioning is a real
-        # observation, not a reason to leave the previous one standing.
+        settings = get_settings()
+        result = await self._backend.run_netns_sidecar(
+            handle.sandbox_id,
+            image=settings.docker_image,
+            script=build_egress_readback_script(credential_hosts),
+            timeout_seconds=15,
+            max_output_bytes=settings.bash_max_output_bytes,
+            runtime=runtime,
+        )
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        rules = [rule for rule in map(_DNAT_RULE_RE.match, lines) if rule is not None]
+        if result.exit_code != 0:
+            unobserved = "rule_readback_failed"
+        elif not rules:
+            unobserved = "no_installed_dnat"
+        elif len({rule.group("target") for rule in rules}) > 1:
+            unobserved = "ambiguous_dnat_target"
+        else:
+            unobserved = None
+        if unobserved is not None:
+            await self._invalidate_session_egress_by_id(handle.owner_id, reason=unobserved)
+            return
+        redirected = {rule.group("ip") for rule in rules}
+        resolved = (line.partition(" ") for line in lines)
+        intercepted = {host for host, _, address in resolved if address in redirected}
         hosts = []
         for credential in credentials:
             for entry in credential.allowed_hosts:
                 host, _prefix = parse_allowed_host_entry(entry)
-                if resolved.get(host, set()) & dnat_ips:
+                if host in intercepted:
                     hosts.append(
                         {
                             "host": host,
@@ -1370,22 +1248,6 @@ class SandboxRegistry:
                         }
                     )
         await self._publish_session_egress(handle, hosts)
-
-        self._egress_states[handle.owner_id] = EgressRefreshState(
-            credential_hosts=credential_hosts,
-            limited_hosts=limited_hosts,
-            proxy_port=proxy_port,
-            proxy_ip=proxy_ip,
-            runtime=runtime,
-            pinned=self._seed_pinned_from_installed(
-                resolved,
-                credential_hosts=credential_hosts,
-                limited_hosts=limited_hosts,
-                dnat_ips=dnat_ips,
-                accept_ips=accept_ips,
-            ),
-            operator_hosts=operator_hosts,
-        )
 
     @staticmethod
     async def _publish_session_egress(
@@ -1453,244 +1315,6 @@ class SandboxRegistry:
                 reason=reason,
                 error=str(err),
             )
-
-    async def _read_installed_egress_rules(
-        self, handle: SandboxHandle, runtime: str | None
-    ) -> tuple[set[str], set[str], set[tuple[str, int]]] | None:
-        """Read back the per-host egress rules live in the sandbox netns.
-
-        Returns ``(dnat_ips, accept_ips, proxy_targets)`` — the destination
-        IPs carrying a nat-OUTPUT :443 DNAT, the destination IPs carrying a
-        filter-OUTPUT :80/:443 ACCEPT, and the set of distinct DNAT
-        ``--to-destination`` endpoints — or ``None`` when the read-back
-        sidecar itself failed (the caller leaves the session unswept).
-        """
-        settings = get_settings()
-        result = await self._backend.run_netns_sidecar(
-            handle.sandbox_id,
-            image=settings.docker_image,
-            script=build_egress_dump_script(),
-            timeout_seconds=15,
-            max_output_bytes=settings.bash_max_output_bytes,
-            runtime=runtime,
-        )
-        if result.exit_code != 0:
-            return None
-        dnat_ips: set[str] = set()
-        accept_ips: set[str] = set()
-        proxy_targets: set[tuple[str, int]] = set()
-        section = ""
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if line in ("=filter=", "=nat="):
-                section = line
-                continue
-            match = _EGRESS_RULE_RE.match(line)
-            if match is None:
-                continue
-            port = int(match.group("port"))
-            if (
-                section == "=nat="
-                and match.group("verdict") == "DNAT"
-                and port == 443
-                and match.group("target_ip") is not None
-            ):
-                dnat_ips.add(match.group("ip"))
-                proxy_targets.add((match.group("target_ip"), int(match.group("target_port"))))
-            elif section == "=filter=" and match.group("verdict") == "ACCEPT" and port in (80, 443):
-                accept_ips.add(match.group("ip"))
-        return dnat_ips, accept_ips, proxy_targets
-
-    @staticmethod
-    def _seed_pinned_from_installed(
-        resolved: dict[str, set[str]],
-        *,
-        credential_hosts: frozenset[str],
-        limited_hosts: frozenset[str],
-        dnat_ips: set[str],
-        accept_ips: set[str],
-    ) -> dict[str, dict[str, int]]:
-        """Attribute the installed rule IPs to hosts, seeding ``pinned``.
-
-        An installed IP is attributed to a host when that host's stamp-time
-        resolution returned it (and the rule shape matches the host's
-        category). Installed IPs NO host's resolution claims (the apply's
-        in-script resolve diverged from the stamp-time one) are attributed to
-        EVERY host of the matching category, so aging can still evict them —
-        the refresh script's idempotent deletes make any over-attributed
-        extra ``-D`` a harmless no-op.
-        """
-        pinned: dict[str, dict[str, int]] = {}
-        claimed_dnat: set[str] = set()
-        claimed_accept: set[str] = set()
-        for host in sorted(credential_hosts | limited_hosts):
-            ips: set[str] = set()
-            fresh = resolved.get(host, set())
-            if host in credential_hosts:
-                hit = fresh & dnat_ips
-                claimed_dnat |= hit
-                ips |= hit
-            if host in limited_hosts:
-                hit = fresh & accept_ips
-                claimed_accept |= hit
-                ips |= hit
-            pinned[host] = dict.fromkeys(sorted(ips), 0)
-        for host, ages in pinned.items():
-            if host in credential_hosts:
-                for ip in sorted(dnat_ips - claimed_dnat):
-                    ages.setdefault(ip, 0)
-            if host in limited_hosts:
-                for ip in sorted(accept_ips - claimed_accept):
-                    ages.setdefault(ip, 0)
-        return pinned
-
-    async def _resolve_egress_hosts(
-        self,
-        handle: SandboxHandle,
-        hosts: set[str],
-        runtime: str | None,
-        *,
-        scope: ResolveScope,
-        operator_hosts: Mapping[str, str],
-    ) -> dict[str, set[str]]:
-        settings = get_settings()
-        result = await self._backend.run_netns_sidecar(
-            handle.sandbox_id,
-            image=settings.docker_image,
-            script=build_egress_resolve_script(hosts, scope=scope, operator_hosts=operator_hosts),
-            timeout_seconds=15,
-            max_output_bytes=settings.bash_max_output_bytes,
-            runtime=runtime,
-        )
-        if result.exit_code != 0:
-            return {}
-        resolved: dict[str, set[str]] = {host: set() for host in hosts}
-        for line in result.stdout.splitlines():
-            host, separator, ip = line.partition(" ")
-            if separator and host in resolved:
-                resolved[host].add(ip)
-        return resolved
-
-    async def _merge_egress_resolutions(
-        self, session_id: str, resolved: dict[str, set[str]]
-    ) -> None:
-        state = self._egress_states[session_id]
-        old = {host: set(ips) for host, ips in state.pinned.items()}
-        candidate = {host: dict(ips) for host, ips in state.pinned.items()}
-        for host, fresh in resolved.items():
-            if not fresh:
-                continue
-            ages = candidate.setdefault(host, {})
-            for ip in list(ages):
-                ages[ip] = 0 if ip in fresh else ages[ip] + 1
-                if ages[ip] >= _EGRESS_EVICT_AFTER_SUCCESSES:
-                    del ages[ip]
-            for ip in fresh:
-                ages[ip] = 0
-        new = {host: set(ips) for host, ips in candidate.items()}
-        if new == old:
-            state.pinned = candidate
-            return
-        handle = self._handles.get(session_id)
-        if handle is None:
-            return
-        # The SAME predicate the builder refuses deletions on, read here too.
-        # The refusal script exits 0, so advancing ``pinned`` on that success
-        # would FORGET IPs whose rules were deliberately left installed —
-        # permanently untracked and un-evictable, which inverts the discipline
-        # the nonzero-exit path below establishes. Hold ``pinned`` and warn
-        # instead, so the next tick retries the same delta once the inventory
-        # is complete. That is the refusal's escalation path: it is a retry
-        # with an operator signal, never a terminal state.
-        unread = egress_unread_hosts(
-            new_ips=new,
-            credential_hosts=set(state.credential_hosts),
-            limited_hosts=set(state.limited_hosts),
-        )
-        settings = get_settings()
-        result = await self._backend.run_netns_sidecar(
-            handle.sandbox_id,
-            image=settings.docker_image,
-            script=build_egress_refresh_script(
-                old_ips=old,
-                new_ips=new,
-                credential_hosts=set(state.credential_hosts),
-                limited_hosts=set(state.limited_hosts),
-                dnat_target=(state.proxy_ip, state.proxy_port),
-            ),
-            timeout_seconds=15,
-            max_output_bytes=settings.bash_max_output_bytes,
-            runtime=state.runtime,
-        )
-        if result.exit_code == 0 and not unread:
-            state.pinned = candidate
-        elif unread:
-            # Deletions were refused (incomplete inventory). The adds DID
-            # apply, but ``pinned`` must not advance past the IPs whose
-            # deletes were withheld, or their rules stay installed with
-            # nothing tracking them.
-            log.warning(
-                "sandbox.egress_refresh_deletes_refused",
-                session_id=session_id,
-                unread_hosts=unread,
-            )
-        else:
-            # Loud, not silent: `pinned` is deliberately NOT advanced, so the
-            # next tick retries the SAME old→new delta (the refresh script's
-            # idempotent adds/deletes make the retry safe). A repeating
-            # warning here is the operator signal that a session's egress
-            # refresh is wedged.
-            log.warning(
-                "sandbox.egress_refresh_apply_failed",
-                session_id=session_id,
-                exit_code=result.exit_code,
-                stderr=result.stderr[:500],
-            )
-
-    async def _refresh_egress_once(self) -> None:
-        for session_id, state in list(self._egress_states.items()):
-            lock = self._lock_for(session_id)
-            if lock.locked():
-                continue
-            await lock.acquire()
-            try:
-                handle = self._handles.get(session_id)
-                if handle is not None:
-                    # REFRESH scope: the tenant has owned this container since
-                    # the provision stamp, so its ``/etc/hosts`` is no longer
-                    # operator input and is not read. An allowed name resolves
-                    # from the operator table or from DNS, never from a file a
-                    # tenant could point at an address of their choosing to
-                    # widen the ACCEPTs this tick installs (#2410).
-                    resolved = await self._resolve_egress_hosts(
-                        handle,
-                        set(state.credential_hosts) | set(state.limited_hosts),
-                        state.runtime,
-                        scope=ResolveScope.REFRESH,
-                        operator_hosts=state.operator_hosts,
-                    )
-                    await self._merge_egress_resolutions(session_id, resolved)
-            except Exception as err:
-                log.warning("sandbox.egress_refresh_skipped", session_id=session_id, error=str(err))
-            finally:
-                lock.release()
-
-    async def _egress_refresh_loop(self) -> None:
-        while True:
-            await asyncio.sleep(_EGRESS_REFRESH_INTERVAL_SECONDS)
-            await self._refresh_egress_once()
-
-    def start_egress_refresh(self) -> asyncio.Task[None]:
-        if self._egress_refresh_task is None:
-            self._egress_refresh_task = asyncio.create_task(
-                self._egress_refresh_loop(), name="sandbox-egress-refresh"
-            )
-        return self._egress_refresh_task
-
-    def stop_egress_refresh(self) -> None:
-        if self._egress_refresh_task is not None:
-            self._egress_refresh_task.cancel()
-            self._egress_refresh_task = None
 
     async def _stop_proxy_silently(
         self, proxy: GitProxy | SecretEgressProxy, session_id: str, *, kind: str
@@ -2599,7 +2223,6 @@ class SandboxRegistry:
 
         handle = self._handles.pop(session_id, None)
         self._last_used.pop(session_id, None)
-        self._egress_states.pop(session_id, None)
         # The sandbox this session's persisted intercept set describes is being
         # destroyed. Without this, GET keeps serving a DEAD sandbox's hosts as
         # the current live intercept set — the same "state outliving the
@@ -2727,7 +2350,6 @@ class SandboxRegistry:
         from aios.harness import runtime
 
         self._last_used.pop(session_id, None)
-        self._egress_states.pop(session_id, None)
         # The sandbox is dead or is being recycled, so its persisted intercept
         # set no longer describes anything live. ``evict`` is sync and
         # on a retry path, so the tombstone is fire-and-forget like the proxy
@@ -2795,7 +2417,6 @@ class SandboxRegistry:
             await self._invalidate_session_egress_by_id(h.owner_id, reason="worker_shutdown")
         self._handles.clear()
         self._last_used.clear()
-        self._egress_states.clear()
         self._locks.clear()
         self._git_proxies.clear()
         self._secret_proxies.clear()

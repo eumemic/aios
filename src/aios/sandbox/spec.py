@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -42,6 +42,7 @@ from aios.models.environments import (
 )
 from aios.models.github_repositories import GithubRepositoryResourceEcho
 from aios.models.memory_stores import MemoryStoreResourceEcho
+from aios.models.vaults import parse_allowed_host_entry
 from aios.sandbox.backends.base import (
     BASE_IMAGE_LABEL_KEY,
     ENV_KEYS_LABEL_KEY,
@@ -71,8 +72,9 @@ from aios.sandbox.network import (
     BROWSER_NETWORK_NAME,
     WORKER_NETWORK_ALIAS,
     is_running_in_container,
+    pin_hosts,
 )
-from aios.sandbox.setup import WORKSPACE_RUNTIME_ENV
+from aios.sandbox.setup import WORKSPACE_RUNTIME_ENV, limited_hosts
 from aios.services import sessions as sessions_service
 from aios.services.vaults import (
     ResolvedEnvVarCredential,
@@ -651,6 +653,28 @@ def _warn_if_creds_under_open_egress(
     )
 
 
+async def _pin_allowed_hosts(
+    env_config: EnvironmentConfig | None,
+    env_var_credentials: Sequence[ResolvedEnvVarCredential],
+) -> dict[str, str]:
+    """The addresses a Limited environment's hosts are pinned to; empty otherwise.
+
+    Never a credential host. Inside the sandbox those names must keep resolving to
+    the sentinel, whose only route out is the secret-egress proxy.
+    """
+    networking = env_config.networking if env_config else None
+    if not isinstance(networking, LimitedNetworking):
+        return {}
+    credential_hosts = {
+        parse_allowed_host_entry(entry)[0].lower()
+        for credential in env_var_credentials
+        for entry in credential.allowed_hosts
+    }
+    return await pin_hosts(
+        host for host in limited_hosts(networking) if host.lower() not in credential_hosts
+    )
+
+
 def _proxy_networking_mode(
     env_config: EnvironmentConfig | None,
 ) -> Literal["limited", "unrestricted"]:
@@ -777,6 +801,7 @@ async def build_spec_from_session(session_id: str) -> ProvisioningPlan:
     # egress trades away exfil-containment (the operator's CMA-faithful choice);
     # log the operator-facing warning. No-op for Limited or no-creds.
     _warn_if_creds_under_open_egress(session_id, env_config, env_var_credentials)
+    pinned_hosts = await _pin_allowed_hosts(env_config, env_var_credentials)
 
     tool_broker = runtime.require_tool_broker()
     tool_socket_host_path = settings.tool_broker_socket_path
@@ -858,6 +883,7 @@ async def build_spec_from_session(session_id: str) -> ProvisioningPlan:
             spec_version=spec_version,
             env_var_credentials=env_var_credentials,
             secret_proxy=secret_proxy,
+            pinned_hosts=pinned_hosts,
         )
     except BaseException:
         # Every host resource allocated above holds worker-process state
@@ -931,6 +957,7 @@ async def build_spec_from_run(run_id: str) -> ProvisioningPlan:
     # Permit-with-warning (#1153): same operator-facing warning as the session
     # path when a credentialed run provisions under non-Limited egress.
     _warn_if_creds_under_open_egress(run_id, env_config, env_var_credentials)
+    pinned_hosts = await _pin_allowed_hosts(env_config, env_var_credentials)
 
     run_workspace_path = getattr(run, "workspace_path", None)
     if run_workspace_path is not None:
@@ -984,6 +1011,7 @@ async def build_spec_from_run(run_id: str) -> ProvisioningPlan:
             spec_version=0,
             env_var_credentials=env_var_credentials,
             secret_proxy=secret_proxy,
+            pinned_hosts=pinned_hosts,
         )
     except BaseException:
         # Drop every worker-side allocation made before a plan is returned.
@@ -1021,6 +1049,7 @@ def _assemble_plan(
     spec_version: int = 0,
     env_var_credentials: tuple[ResolvedEnvVarCredential, ...] = (),
     secret_proxy: SecretEgressProxy | None = None,
+    pinned_hosts: Mapping[str, str] | None = None,
 ) -> ProvisioningPlan:
     """Pure assembly of the plan from already-materialized inputs.
 
@@ -1247,6 +1276,7 @@ def _assemble_plan(
         labels=labels,
         network_policy=env_config.networking if env_config else None,
         host_gateway_alias=None if is_running_in_container() else WORKER_NETWORK_ALIAS,
+        pinned_hosts=pinned_hosts or {},
         image=image,
         # Resume source (durable session sandboxes): the raw DB snapshot
         # pointer. The registry's provision path resolves it through the store

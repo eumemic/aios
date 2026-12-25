@@ -607,6 +607,8 @@ class DockerBackend:
 
         if spec.host_gateway_alias is not None:
             argv.extend(["--add-host", f"{spec.host_gateway_alias}:host-gateway"])
+        for name, address in sorted(spec.pinned_hosts.items()):
+            argv.extend(["--add-host", f"{name}:{address}"])
 
         # Per-sandbox resource caps (#367 PR 9). All three are best-effort:
         # when unset (None) we leave Docker's host-default behavior in
