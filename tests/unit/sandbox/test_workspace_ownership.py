@@ -203,6 +203,21 @@ class TestRepairWorkspaceOwnership:
         assert str(_owner / "acc_x" / "sess_b" / "deep") not in chowned
         assert count == len(expected)
 
+    def test_repair_leaves_the_repository_cache_to_the_worker(
+        self, _owner: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Given to the api's user, git (running as root) would refuse to work in it."""
+        lchowns = _record_lchowns(monkeypatch)
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        (_owner / "_github_repos" / "abc123").mkdir(parents=True)
+        (_owner / "_session_repos").mkdir()
+
+        repair_workspace_ownership()
+
+        paths = {path for path, _uid, _gid in lchowns}
+        assert str(_owner / "_session_repos") in paths
+        assert not [path for path in paths if "_github_repos" in path]
+
     def test_repair_already_correct_owner_zero_chowns(
         self, _owner: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

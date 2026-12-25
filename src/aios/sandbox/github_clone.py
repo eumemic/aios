@@ -31,6 +31,7 @@ import asyncio
 import contextlib
 import fcntl
 import hashlib
+import os
 import shutil
 from pathlib import Path
 
@@ -180,19 +181,21 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
     and continues.
     """
     settings = get_settings()
-    ensure_owned_dir(github_repos_cache_root())
+    github_repos_cache_root().mkdir(parents=True, exist_ok=True)
     url_key = url_hash(repo_url)
     cache_dir = github_repo_cache_dir(url_key)
     lock_path = github_repo_cache_lock_path(url_key)
 
     auth_url = _build_auth_url(repo_url, token)
 
-    def _exists() -> bool:
-        # Bare clone has HEAD at the root, not under .git/.
-        return cache_dir.exists() and (cache_dir / "HEAD").exists()
+    def _usable() -> bool:
+        # Bare clone has HEAD at the root, not under .git/. One that another user owns
+        # is cloned afresh: git would run whatever that user put in its config and
+        # hooks as this process, which is why it refuses such a repository.
+        return (cache_dir / "HEAD").exists() and cache_dir.stat().st_uid == os.geteuid()
 
     # Fast path: cache exists, just fetch (best-effort) and return.
-    if _exists():
+    if _usable():
         await _fetch_cache(cache_dir, auth_url, repo_url)
         return cache_dir
 
@@ -202,13 +205,12 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
             None, fcntl.flock, lock_file.fileno(), fcntl.LOCK_EX
         )
         try:
-            if _exists():
+            if _usable():
                 await _fetch_cache(cache_dir, auth_url, repo_url)
                 return cache_dir
-            # Clean any partial dir left by a crashed prior attempt.
+            # Clean any partial dir left by a crashed prior attempt, or another user's.
             if cache_dir.exists():
                 shutil.rmtree(cache_dir)
-            ensure_owned_dir(cache_dir.parent)
             rc, _stdout, stderr = await _run_git(
                 ["clone", "--bare", auth_url, str(cache_dir)],
                 op="clone --bare",
@@ -225,7 +227,7 @@ async def ensure_cache_clone(repo_url: str, token: str) -> Path:
             # per-session working trees alternate against. Part of cache
             # initialization — must share the cache budget so a timeout
             # here doesn't leave a bare-clone dir behind with gc.auto
-            # still enabled (the next call's _exists() fast path would
+            # still enabled (the next call's _usable() fast path would
             # skip re-running this and the cache would silently reap
             # objects referenced by --reference --dissociate working
             # trees).
@@ -253,21 +255,26 @@ async def _fetch_cache(cache_dir: Path, auth_url: str, repo_url: str) -> None:
     push from the per-session clone is the same either way.
     """
     settings = get_settings()
-    # Use --quiet and a one-shot URL override (-c remote.origin.url=...)
-    # so we don't have to mutate the cache's stored config.
-    rc, _stdout, stderr = await _run_git(
-        [
-            "-c",
-            f"remote.origin.url={auth_url}",
-            "fetch",
-            "--quiet",
-            "--prune",
-            "origin",
-        ],
-        cwd=cache_dir,
-        op="fetch",
-        timeout_s=settings.github_clone_cache_timeout_seconds,
-    )
+    try:
+        rc, _stdout, stderr = await _run_git(
+            [
+                # A one-shot URL, so the token never enters the cache's stored config.
+                "-c",
+                f"remote.origin.url={auth_url}",
+                "fetch",
+                "--quiet",
+                "--prune",
+                "origin",
+                # A bare clone maps no branches. Without this the new commits arrive
+                # under none, and a clone that references the cache downloads them again.
+                "+refs/heads/*:refs/heads/*",
+            ],
+            cwd=cache_dir,
+            op="fetch",
+            timeout_s=settings.github_clone_cache_timeout_seconds,
+        )
+    except GithubCloneError as err:  # timed out
+        rc, stderr = -1, str(err).encode()
     if rc != 0:
         log.warning(
             "github_clone.cache_fetch_failed",

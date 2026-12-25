@@ -129,6 +129,8 @@ PACKAGE_REGISTRY_HOSTS: frozenset[str] = frozenset(
         # Common CDN used by package managers
         "github.com",
         "objects.githubusercontent.com",
+        # Where github.com redirects release downloads
+        "release-assets.githubusercontent.com",
     }
 )
 
