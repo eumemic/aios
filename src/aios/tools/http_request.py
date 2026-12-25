@@ -332,17 +332,23 @@ async def _read_body(response: httpx.Response) -> tuple[str, bool]:
 async def _unpacked(packed: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     """The contents of a gzip stream in small pieces.
 
-    ``httpx`` unpacks each chunk it receives in one go, and 64 KB can hold 64 MB.
+    ``httpx`` unpacks each chunk it receives in one go, and 64 KB can hold 64 MB. It also
+    says nothing when the stream breaks off, or has a second part after the first.
     """
-    unpacker = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)  # 16: expect a gzip header
+    unpacker = None
     try:
         async for data in packed:
-            while data and not unpacker.eof:
+            while data:
+                if unpacker is None:
+                    # 16: expect a gzip header
+                    unpacker = zlib.decompressobj(wbits=zlib.MAX_WBITS | 16)
                 yield unpacker.decompress(data, _UNPACKED_PIECE_BYTES)
-                data = unpacker.unconsumed_tail
-            if unpacker.eof:
-                return
-        yield unpacker.flush()
+                if unpacker.eof:
+                    data, unpacker = unpacker.unused_data, None
+                else:
+                    data = unpacker.unconsumed_tail
+        if unpacker is not None:
+            raise zlib.error("the gzip data ends too early")
     except zlib.error as exc:
         raise httpx.DecodingError(str(exc)) from exc
 

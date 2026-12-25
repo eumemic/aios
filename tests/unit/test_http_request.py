@@ -328,8 +328,23 @@ class TestReadBody:
     async def test_unpacks_gzip(self) -> None:
         text = "Grüße, " * 50_000
         assert await _read_body(packed("gzip", gzip.compress(text.encode()))) == (text, False)
+        # In parts, as logs often are.
+        parts = b"".join(gzip.compress(part) for part in (b"one, ", b"", b"two"))
+        assert await _read_body(packed("gzip", parts)) == ("one, two", False)
         # What a server says about the body it leaves out, as after a HEAD request.
         assert await _read_body(packed("gzip", b"")) == ("", False)
+
+    async def test_unpacks_gzip_however_it_arrives(self) -> None:
+        text = "".join(chr(65 + i * i % 57) * (i % 400) for i in range(1500))
+        body = gzip.compress(text.encode()) * 2
+        for size in (1, 7, 1000):
+
+            async def chunks(size: int = size) -> AsyncIterator[bytes]:
+                for start in range(0, len(body), size):
+                    yield body[start : start + size]
+
+            r = httpx.Response(200, headers={"content-encoding": "gzip"}, content=chunks())
+            assert await _read_body(r) == (text * 2, False)
 
     async def test_a_small_body_cannot_fill_the_memory(self) -> None:
         body = gzip.compress(bytes(200_000_000))
@@ -349,8 +364,9 @@ class TestReadBody:
                 f"<content with encoding {packing!r}, 6 bytes — refused>",
                 False,
             )
-        with pytest.raises(httpx.DecodingError):
-            await _read_body(packed("gzip", b"not packed at all"))
+        for body in (b"not packed at all", gzip.compress(b"cut short" * 100)[:-1]):
+            with pytest.raises(httpx.DecodingError):
+                await _read_body(packed("gzip", body))
 
 
 # ── http_request_handler ────────────────────────────────────────────────────
