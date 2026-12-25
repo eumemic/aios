@@ -2634,16 +2634,18 @@ async def replace_event_data(
 async def get_session_event_stats(
     conn: asyncpg.Connection[Any], session_id: str, *, account_id: str
 ) -> tuple[int, datetime | None]:
-    """How many events a session has, and when the newest one was written.
+    """How many events a session has had, and when the newest one was written.
 
-    Sequence numbers are gapless from 1 and events are never deleted, so the
-    newest one *is* the count. Counting the rows instead read a session's whole
-    history on every ``GET /v1/sessions/{id}``, and timed out on the longest.
+    The total is the last sequence number handed out. Sequences are gapless as
+    written, so that is the row count too, except on sessions old enough to have
+    had duplicate tool results deleted by migration 0097, where it is higher by
+    the number deleted. Counting rows instead read a session's whole history on
+    every ``GET /v1/sessions/{id}``, and timed out on the longest.
     """
     row = await conn.fetchrow(
         "SELECT s.last_event_seq AS total, "
         "       (SELECT e.created_at FROM events e "
-        "         WHERE e.session_id = s.id AND e.seq = s.last_event_seq) AS last_at "
+        "         WHERE e.session_id = s.id ORDER BY e.seq DESC LIMIT 1) AS last_at "
         "  FROM sessions s WHERE s.id = $1 AND s.account_id = $2",
         session_id,
         account_id,

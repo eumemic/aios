@@ -411,9 +411,17 @@ class TestSessionViewIsBounded:
                 "SELECT created_at FROM events WHERE session_id = $1 ORDER BY seq DESC LIMIT 1",
                 long_session,
             )
+            # Migration 0097 deleted rows, so the last sequence number may have none.
+            await conn.execute(
+                "DELETE FROM events e USING sessions s "
+                " WHERE s.id = $1 AND e.session_id = s.id AND e.seq = s.last_event_seq",
+                long_session,
+            )
         assert count > _HISTORY
         assert stats == (count, newest)
         assert events_work.worst and not events_work.over_budget(), _report(events_work)
+        total, last_at = await get_session_event_stats(pool, long_session, account_id=_ACCOUNT)
+        assert total == count and last_at is not None
 
 
 @needs_docker
