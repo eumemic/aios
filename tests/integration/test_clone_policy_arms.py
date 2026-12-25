@@ -75,9 +75,10 @@ async def test_clone_copies_authority_and_class_mass_and_resets_run_child(
     async with pool.acquire() as conn:
         await register_jsonb_codec(conn)
         agent_id, env_id = await _seed_agent_env(conn)
+        await conn.execute("INSERT INTO wf_scripts (sha, script) VALUES ('sha', 's')")
         await conn.execute(
-            "INSERT INTO wf_runs (id, account_id, script, script_sha, environment_id, "
-            "host_semantics_epoch) VALUES ('run_p', $1, 's', 'sha', $2, 0)",
+            "INSERT INTO wf_runs (id, account_id, script_sha, environment_id, "
+            "host_semantics_epoch) VALUES ('run_p', $1, 'sha', $2, 0)",
             ACCOUNT,
             env_id,
         )

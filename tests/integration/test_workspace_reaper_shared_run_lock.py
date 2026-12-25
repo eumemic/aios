@@ -42,6 +42,9 @@ async def _seed(conn: asyncpg.Connection[Any]) -> None:
         "INSERT INTO workflows (id, account_id, name, script) VALUES "
         "('wf_reaper', 'acc_reaper', 'reaper', 'async def main(input): return input')"
     )
+    await conn.execute(
+        "INSERT INTO wf_scripts (sha, script) VALUES ('sha', 'async def main(input): return input')"
+    )
 
 
 async def _insert_run(
@@ -56,10 +59,9 @@ async def _insert_run(
     await conn.execute(
         """
         INSERT INTO wf_runs
-          (id, workflow_id, account_id, environment_id, script, script_sha,
+          (id, workflow_id, account_id, environment_id, script_sha,
            host_semantics_epoch, status, workspace_mode, workspace_path, archived_at)
-        VALUES ($1, 'wf_reaper', 'acc_reaper', 'env_reaper',
-                'async def main(input): return input', 'sha', $6, $2, $3, $4,
+        VALUES ($1, 'wf_reaper', 'acc_reaper', 'env_reaper', 'sha', $6, $2, $3, $4,
                 CASE WHEN $5 THEN now() ELSE NULL END)
         """,
         run_id,

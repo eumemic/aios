@@ -292,6 +292,7 @@ async def test_every_nodes_totals_match_a_walk_in_python(
     recent: dict[tuple[str, str], list[int]] = {}
     complete: dict[tuple[str, str], bool] = {}
     async with accounting_pool.acquire() as conn:
+        await conn.execute("INSERT INTO wf_scripts (sha, script) VALUES ('sha', '')")
         for n in range(80):
             kind = rng.choice(["session", "run"])
             node = (kind, f"{kind}_{n:03d}")
@@ -313,9 +314,9 @@ async def test_every_nodes_totals_match_a_walk_in_python(
                 )
             else:
                 await conn.execute(
-                    "INSERT INTO wf_runs (id, account_id, environment_id, script, script_sha, "
+                    "INSERT INTO wf_runs (id, account_id, environment_id, script_sha, "
                     " host_semantics_epoch, status, creator_session_id, creator_run_id) "
-                    "VALUES ($1, $2, $3, '', '', $4, 'completed', $5, $6)",
+                    "VALUES ($1, $2, $3, 'sha', $4, 'completed', $5, $6)",
                     node[1],
                     ACCOUNT,
                     environment.id,
