@@ -22,18 +22,22 @@ from aios.sandbox.backends.docker import DockerBackend
 
 
 def _install_exec_capture(
-    monkeypatch: pytest.MonkeyPatch, *, rc: int = 0, timed_out: bool = False
+    monkeypatch: pytest.MonkeyPatch, *, rc: int = 0, timed_out: bool = False, ran_s: float = 0.1
 ) -> dict[str, object]:
     """Patch ``run_subprocess_with_timeout`` to record argv + timeout_s and
-    return a synthetic result tuple."""
+    return a synthetic result tuple, ``ran_s`` seconds later."""
     calls: dict[str, object] = {}
+    now = 1000.0
 
     async def fake_run(argv: list[str], *, timeout_s: float) -> tuple[int, bytes, bytes, bool]:
+        nonlocal now
         calls["argv"] = list(argv)
         calls["timeout_s"] = timeout_s
+        now += ran_s
         return rc, b"out", b"err", timed_out
 
     monkeypatch.setattr(docker_backend, "run_subprocess_with_timeout", fake_run)
+    monkeypatch.setattr(docker_backend, "monotonic", lambda: now)
     return calls
 
 
@@ -94,11 +98,22 @@ async def test_rc_137_maps_to_timed_out(monkeypatch: pytest.MonkeyPatch) -> None
     ``timeout -s KILL`` call produces on a timeout — is reported as
     ``timed_out`` even though the host backstop did not fire, and the exit code
     passes through unchanged."""
-    _install_exec_capture(monkeypatch, rc=137, timed_out=False)
+    _install_exec_capture(monkeypatch, rc=137, timed_out=False, ran_s=30.05)
     result = await DockerBackend().exec(
         _handle(), "sleep 999", timeout_seconds=30, max_output_bytes=1000
     )
     assert result.timed_out is True
+    assert result.exit_code == 137
+
+
+async def test_rc_137_before_the_deadline_is_not_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A command the kernel kills at the memory limit exits 137 too. Reported as a
+    timeout, it reads as "give it more time" when it needs less memory."""
+    _install_exec_capture(monkeypatch, rc=137, timed_out=False, ran_s=17.7)
+    result = await DockerBackend().exec(
+        _handle(), "python3 big.py", timeout_seconds=30, max_output_bytes=1000
+    )
+    assert result.timed_out is False
     assert result.exit_code == 137
 
 

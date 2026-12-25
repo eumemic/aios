@@ -53,9 +53,13 @@ from typing import Any
 from aios.config import get_settings
 from aios.errors import AiosError
 from aios.harness import runtime
+from aios.sandbox.backends.base import CommandResult
 from aios.sandbox.spec import resolve_bash_timeout_ceiling
 from aios.tools.bash_memory_reconcile import recorded_memory_writes
 from aios.tools.registry import registry
+
+# How a shell reports a command that died of SIGKILL: 128 + 9.
+_SIGKILL_EXIT_CODE = 137
 
 
 class BashArgumentError(AiosError):
@@ -75,10 +79,11 @@ BASH_DESCRIPTION = (
     "space or after long inactivity you are told, and can reinstall as needed. "
     "The working directory is /workspace, which holds the session's working "
     "data and is never reclaimed. Shell state (cd, export, functions) does NOT "
-    "persist between calls; chain commands with && or use absolute paths. The "
-    "default timeout is 120 seconds unless this session's environment raises "
-    "it. A nonzero exit code is reported in the result — not every nonzero "
-    "exit is a failure."
+    "persist between calls; chain commands with && or use absolute paths. A "
+    "command may run for 120 seconds unless this session's environment allows "
+    "more; asking for longer does not extend that. Run longer work in the "
+    "background and check on it. A nonzero exit code is reported in the result "
+    "— not every nonzero exit is a failure."
 )
 
 BASH_PARAMETERS_SCHEMA: dict[str, Any] = {
@@ -106,6 +111,32 @@ BASH_PARAMETERS_SCHEMA: dict[str, Any] = {
     "required": ["command"],
     "additionalProperties": False,
 }
+
+
+def _why_killed(
+    result: CommandResult, *, asked_seconds: int, allowed_seconds: int, limit_seconds: int
+) -> str | None:
+    """Say why a command was killed, when the result alone would not.
+
+    ``timed_out`` does not tell an agent that asked for more time that it never
+    had it, and exit code 137 does not say who sent the signal.
+    """
+    if result.timed_out:
+        if allowed_seconds < limit_seconds:
+            return None  # the agent chose this deadline itself
+        asked = f" ({asked_seconds} s was asked for)" if asked_seconds > limit_seconds else ""
+        return (
+            f"[timeout] Stopped at {limit_seconds} s, the longest this session allows{asked}. "
+            "Run longer work in the background and check on it."
+        )
+    if result.exit_code == _SIGKILL_EXIT_CODE:
+        memory = get_settings().sandbox_memory_bytes
+        size = f" ({memory / 1024**3:.3g} GiB)" if memory is not None else ""
+        return (
+            "[killed] Stopped by SIGKILL before its deadline, usually for reaching the "
+            f"sandbox's memory limit{size}."
+        )
+    return None
 
 
 async def bash_handler(session_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -147,6 +178,10 @@ async def bash_handler(session_id: str, arguments: dict[str, Any]) -> dict[str, 
         )
 
     stderr = result.stderr
+    if why := _why_killed(
+        result, asked_seconds=raw_timeout, allowed_seconds=timeout, limit_seconds=max_timeout
+    ):
+        stderr = f"{stderr}\n{why}"
     if reconcile_warnings:
         suffix = "\n[memory-reconcile] " + "; ".join(reconcile_warnings)
         stderr = stderr + suffix
