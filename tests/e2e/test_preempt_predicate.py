@@ -13,16 +13,12 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-import pytest
-
 from aios.harness.sweep import find_sessions_needing_inference
 from aios.models.agents import ToolSpec
 from aios.models.events import EventKind
 from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant
-
-pytestmark = pytest.mark.docker
 
 _ACCOUNT_ID = "acc_test_stub"  # PR 3 scaffolding
 

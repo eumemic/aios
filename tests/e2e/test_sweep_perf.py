@@ -41,10 +41,10 @@ from aios.harness.sweep import (
     REFERENCED_ASST_BATCH_SQL,
     UNREACTED_ROWS_SQL,
 )
-from tests.conftest import needs_docker
+from tests.conftest import SeededDatabases, needs_docker
 from tests.support import find_seq_scans_over_events, find_subplans_over_events
 
-pytestmark = pytest.mark.docker
+pytestmark = pytest.mark.planner
 
 # ─── fixture: pathological session ───────────────────────────────────────────
 
@@ -404,15 +404,11 @@ async def _seed_pathological(pool: asyncpg.Pool[Any]) -> list[str]:
 
 
 @pytest.fixture
-async def seeded_pool(aios_env: dict[str, str]) -> AsyncIterator[asyncpg.Pool[Any]]:
-    from aios.db.pool import create_pool
-
-    pool = await create_pool(aios_env["AIOS_DB_URL"], min_size=1, max_size=4)
-    await _seed_pathological(pool)
-    try:
+async def seeded_pool(
+    aios_env: dict[str, str], seeded_databases: SeededDatabases
+) -> AsyncIterator[asyncpg.Pool[Any]]:
+    async with seeded_databases.copy(_seed_pathological) as (pool, _):
         yield pool
-    finally:
-        await pool.close()
 
 
 # ─── plan tree helpers ───────────────────────────────────────────────────────

@@ -66,6 +66,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
+import asyncpg
 import pytest
 import uvicorn
 
@@ -422,18 +423,27 @@ async def legacy_inference_env(
 @pytest.fixture
 async def harness(aios_env: dict[str, str], legacy_inference_env: None) -> AsyncIterator[Harness]:
     """Function-scoped harness: real Postgres, scripted model, no Docker."""
+    from aios.config import get_settings
+    from aios.db.pool import create_pool
+
+    pool = await create_pool(get_settings().db_url, min_size=1, max_size=4)
+    async with scripted_harness(pool) as h:
+        yield h
+    await pool.close()
+
+
+@contextlib.asynccontextmanager
+async def scripted_harness(pool: asyncpg.Pool[Any]) -> AsyncIterator[Harness]:
+    """A harness on ``pool``, installed as the runtime's globals."""
     import aios.tools  # noqa: F401  — register built-in tools
     from aios.config import get_settings
     from aios.crypto.vault import CryptoBox
-    from aios.db.pool import create_pool
     from aios.harness import runtime
     from aios.harness.inflight_tool_registry import InflightToolRegistry
     from aios.tools.registry import registry
     from aios_connectors.providers import SubsystemToolProvider
 
-    settings = get_settings()
-    pool = await create_pool(settings.db_url, min_size=1, max_size=4)
-    crypto_box = CryptoBox.from_base64(settings.vault_key.get_secret_value())
+    crypto_box = CryptoBox.from_base64(get_settings().vault_key.get_secret_value())
     inflight_reg = InflightToolRegistry()
 
     # Save runtime globals
@@ -495,7 +505,6 @@ async def harness(aios_env: dict[str, str], legacy_inference_env: None) -> Async
         runtime.tool_provider,
     ) = prev
     await inflight_reg.shutdown()
-    await pool.close()
 
 
 @pytest.fixture

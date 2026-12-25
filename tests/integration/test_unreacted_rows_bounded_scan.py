@@ -37,7 +37,7 @@ from aios.models.events import (
     QUIET_RESULT_METADATA_KEY,
     REMINDER_METADATA_KEY,
 )
-from tests.conftest import needs_docker
+from tests.conftest import SeededDatabases, needs_docker
 from tests.support import plan_nodes
 
 pytestmark = [pytest.mark.integration, needs_docker]
@@ -138,71 +138,71 @@ def _tail(sid: str, start: int) -> list[tuple[int, dict[str, Any], str]]:
     ]
 
 
+async def _seed(pool: asyncpg.Pool[Any]) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO agents (id, name, model, account_id) "
+            "VALUES ('agt_unr', 'unr', 'openrouter/x', $1)",
+            _ACCOUNT,
+        )
+        await conn.execute(
+            "INSERT INTO environments (id, name, account_id) VALUES ('env_unr', 'env_unr', $1)",
+            _ACCOUNT,
+        )
+        # Big session: huge reacted history of NON-assistant messages that
+        # all carry a JSONB metadata object (so the exclusion is real work
+        # if evaluated per row), then the tiny tail past the watermark.
+        await _insert_session(conn, _BIG, _WATERMARK)
+        await conn.execute(
+            """
+            INSERT INTO events (id, session_id, seq, kind, data, role, account_id)
+            SELECT 'ev_big_' || g, $1, g, 'message',
+                   jsonb_build_object(
+                       'role', CASE WHEN g % 3 = 0 THEN 'tool' ELSE 'user' END,
+                       'tool_call_id', 'old_' || g,
+                       'content', repeat('x', 200),
+                       'metadata', jsonb_build_object('n', g)),
+                   CASE WHEN g % 3 = 0 THEN 'tool' ELSE 'user' END,
+                   $2
+              FROM generate_series(1, $3::int) g
+            """,
+            _BIG,
+            _ACCOUNT,
+            _N_HISTORY,
+        )
+        for seq, data, kind in _tail(_BIG, _WATERMARK + 1):
+            await _insert_event(conn, _BIG, seq, data, kind)
+
+        # Exact boundary: an event AT the watermark is reacted; +1 is not.
+        await _insert_session(conn, "sess_unr_edge", 10)
+        await _insert_event(conn, "sess_unr_edge", 10, {"role": "user", "content": "at"})
+        await _insert_event(conn, "sess_unr_edge", 11, {"role": "user", "content": "past"})
+
+        # Empty tail: everything reacted. No events at all.
+        await _insert_session(conn, "sess_unr_reacted", 3)
+        for seq in (1, 2, 3):
+            await _insert_event(conn, "sess_unr_reacted", seq, {"role": "user", "content": "r"})
+        await _insert_session(conn, "sess_unr_empty", 0)
+
+        # Many small sessions, each with its own tail.
+        for i in range(_N_SMALL_SESSIONS):
+            sid = f"sess_unr_s{i:03d}"
+            await _insert_session(conn, sid, 5)
+            for seq in range(1, 6):
+                await _insert_event(conn, sid, seq, {"role": "user", "content": "h"})
+            for seq, data, kind in _tail(sid, 6):
+                await _insert_event(conn, sid, seq, data, kind)
+
+        await conn.execute("ANALYZE events")
+        await conn.execute("ANALYZE sessions")
+
+
 @pytest.fixture
-async def seeded(aios_env: dict[str, str]) -> AsyncIterator[asyncpg.Pool[Any]]:
-    from aios.db.pool import create_pool
-
-    pool = await create_pool(aios_env["AIOS_DB_URL"], min_size=1, max_size=2)
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO agents (id, name, model, account_id) "
-                "VALUES ('agt_unr', 'unr', 'openrouter/x', $1)",
-                _ACCOUNT,
-            )
-            await conn.execute(
-                "INSERT INTO environments (id, name, account_id) VALUES ('env_unr', 'env_unr', $1)",
-                _ACCOUNT,
-            )
-            # Big session: huge reacted history of NON-assistant messages that
-            # all carry a JSONB metadata object (so the exclusion is real work
-            # if evaluated per row), then the tiny tail past the watermark.
-            await _insert_session(conn, _BIG, _WATERMARK)
-            await conn.execute(
-                """
-                INSERT INTO events (id, session_id, seq, kind, data, role, account_id)
-                SELECT 'ev_big_' || g, $1, g, 'message',
-                       jsonb_build_object(
-                           'role', CASE WHEN g % 3 = 0 THEN 'tool' ELSE 'user' END,
-                           'tool_call_id', 'old_' || g,
-                           'content', repeat('x', 200),
-                           'metadata', jsonb_build_object('n', g)),
-                       CASE WHEN g % 3 = 0 THEN 'tool' ELSE 'user' END,
-                       $2
-                  FROM generate_series(1, $3::int) g
-                """,
-                _BIG,
-                _ACCOUNT,
-                _N_HISTORY,
-            )
-            for seq, data, kind in _tail(_BIG, _WATERMARK + 1):
-                await _insert_event(conn, _BIG, seq, data, kind)
-
-            # Exact boundary: an event AT the watermark is reacted; +1 is not.
-            await _insert_session(conn, "sess_unr_edge", 10)
-            await _insert_event(conn, "sess_unr_edge", 10, {"role": "user", "content": "at"})
-            await _insert_event(conn, "sess_unr_edge", 11, {"role": "user", "content": "past"})
-
-            # Empty tail: everything reacted. No events at all.
-            await _insert_session(conn, "sess_unr_reacted", 3)
-            for seq in (1, 2, 3):
-                await _insert_event(conn, "sess_unr_reacted", seq, {"role": "user", "content": "r"})
-            await _insert_session(conn, "sess_unr_empty", 0)
-
-            # Many small sessions, each with its own tail.
-            for i in range(_N_SMALL_SESSIONS):
-                sid = f"sess_unr_s{i:03d}"
-                await _insert_session(conn, sid, 5)
-                for seq in range(1, 6):
-                    await _insert_event(conn, sid, seq, {"role": "user", "content": "h"})
-                for seq, data, kind in _tail(sid, 6):
-                    await _insert_event(conn, sid, seq, data, kind)
-
-            await conn.execute("ANALYZE events")
-            await conn.execute("ANALYZE sessions")
+async def seeded(
+    aios_env: dict[str, str], seeded_databases: SeededDatabases
+) -> AsyncIterator[asyncpg.Pool[Any]]:
+    async with seeded_databases.copy(_seed) as (pool, _):
         yield pool
-    finally:
-        await pool.close()
 
 
 _ALL_SIDS = (

@@ -13,12 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
-
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant, msg_text
-
-pytestmark = pytest.mark.docker
 
 _TAIL_HEADER = "━━━ Channels ━━━"
 

@@ -362,12 +362,17 @@ jobs:
             "/tmp/${connector}-isolated/bin/python" -c "import ${spec#*:}"
           done
 
-  integration:
+  integration-part:
+    name: integration (${{ matrix.part }})
     timeout-minutes: 40
     needs: detect
     if: needs.detect.outputs.run_checks == 'true'
     runs-on: ubuntu-latest
     # Generous: covers the flake-retry path re-running the full suite.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
 
     env:
       # Parse-only: ``get_settings()`` must see a valid Postgres DSN at
@@ -403,41 +408,58 @@ jobs:
         # worker-local. Retry only pytest's recorded failures once so a
         # transient testcontainer startup cannot fail the entire suite; a real
         # regression fails both attempts and remains blocking.
+        # Every other file per part, so that a new one is picked up by itself.
+        env:
+          PART: ${{ matrix.part }}
         run: |
-          if ! uv run pytest tests/integration -q -n 4 --dist=loadfile --durations=25 -o faulthandler_timeout=120; then
+          mapfile -t files < <(git ls-files 'tests/integration/*test_*.py' |
+            awk -v i="${PART%/*}" -v n="${PART#*/}" 'NR % n == i % n')
+          if ! uv run pytest "${files[@]}" -q -n 4 --dist=loadfile --durations=25 -o faulthandler_timeout=120; then
             echo "::warning::FLAKE_RETRY integration"
             echo "FLAKE_RETRY integration" >> "$GITHUB_STEP_SUMMARY"
             echo "FLAKE_RETRY integration" >> flake-retry-integration.txt
-            uv run pytest tests/integration -q -n 4 --dist=loadfile --durations=25 -o faulthandler_timeout=120 --lf
+            uv run pytest "${files[@]}" -q -n 4 --dist=loadfile --durations=25 -o faulthandler_timeout=120 --lf
           fi
 
       - name: Upload integration flake-retry marker
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: flake-retry-integration
+          name: flake-retry-integration-${{ strategy.job-index }}
           path: flake-retry-integration.txt
           if-no-files-found: ignore
 
-  # E2E runs as a two-shard matrix.  Tests carrying ``pytest.mark.docker``
-  # (added at module scope on the 31 files that use the sandbox image)
-  # run in the ``docker`` shard; everything else in ``non-docker``.  The
-  # non-docker shard skips the sandbox-image step entirely (~30 s saved).
-  # ``fail-fast: false`` so one shard's failure doesn't abort the other.
+  # The required check. Reports when its parts have, and fails unless all passed or
+  # none were needed: a job that is skipped would count as passed.
+  integration:
+    timeout-minutes: 5
+    needs: [detect, integration-part]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every part passed
+        if: needs.detect.outputs.run_checks != 'false' && needs.integration-part.result != 'success'
+        run: exit 1
+
+  # E2E runs as a matrix.  Tests carrying ``pytest.mark.docker`` (they use the
+  # sandbox or browser image) run in the two ``docker`` shards, those with a
+  # browser in the first.  ``query plans`` has the tests marked ``planner`` or
+  # ``perf``, ``non-docker`` everything else; both skip the image steps.
+  # ``fail-fast: false`` so one shard's failure doesn't abort the others.
   e2e:
     needs: detect
     runs-on: ubuntu-latest
     # Docker shard: covers the image fallbacks — a sandbox rebuild plus,
     # worst case, the ~10 min local browser build when ``:smoked`` is
-    # missing or stale.  Non-docker shard keeps the original 30 (its worst
+    # missing or stale.  The others keep the original 30 (their worst
     # case is the full-suite flake retry); a wedge there should still fail
     # fast.
-    timeout-minutes: ${{ matrix.shard == 'docker' && 45 || 30 }}
+    timeout-minutes: ${{ startsWith(matrix.shard, 'docker') && 45 || 30 }}
 
     strategy:
       fail-fast: false
       matrix:
-        shard: [non-docker, docker]
+        shard: [non-docker, query plans, docker 1/2, docker 2/2]
 
     # Required to ``docker pull`` the sandbox/browser images from GHCR when
     # their inputs are unchanged.  Read-only; ``build-sandbox.yml`` and
@@ -465,7 +487,7 @@ jobs:
       - name: Skip (docs-only PR — no-op shard)
         if: needs.detect.outputs.run_checks != 'true'
         run: |
-          echo "run_checks=false: ${{ matrix.shard == 'docker' && 'e2e (docker)' || 'e2e (non-docker)' }} is a no-op; reporting success to satisfy branch protection."
+          echo "run_checks=false: e2e (${{ matrix.shard }}) is a no-op; reporting success to satisfy branch protection."
 
       - uses: actions/checkout@v4
         if: needs.detect.outputs.run_checks == 'true'
@@ -487,7 +509,7 @@ jobs:
         # Needed only for the ``docker pull`` paths below (sandbox and/or
         # browser image).  When both are being rebuilt locally this login is
         # unused but harmless.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker' && (needs.detect.outputs.sandbox_changed == 'false' || needs.detect.outputs.browser_changed == 'false')
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker') && (needs.detect.outputs.sandbox_changed == 'false' || needs.detect.outputs.browser_changed == 'false')
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -514,7 +536,7 @@ jobs:
         # build when this fails — GHCR outage, ``:smoked`` not yet
         # published, fork-PR token cannot read a private package.
         id: pull_sandbox
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker' && needs.detect.outputs.sandbox_changed == 'false'
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker') && needs.detect.outputs.sandbox_changed == 'false'
         continue-on-error: true
         run: |
           docker pull ghcr.io/eumemic/aios-sandbox:smoked
@@ -545,7 +567,7 @@ jobs:
         #
         # Fires when the Dockerfile/bin/tool inputs changed (so the pull
         # path was skipped) OR when the pull path attempted and failed.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker' && ( needs.detect.outputs.sandbox_changed == 'true' || steps.pull_sandbox.outcome == 'failure' )
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker') && ( needs.detect.outputs.sandbox_changed == 'true' || steps.pull_sandbox.outcome == 'failure' )
         run: |
           if [[ "${{ steps.pull_sandbox.outcome }}" == "failure" ]]; then
             echo "::warning::GHCR pull failed; falling back to local sandbox build"
@@ -588,7 +610,7 @@ jobs:
         # input — and it must EQUAL the digest of THIS checkout (#2570).  An
         # unlabeled (pre-#2570) or drifted image fails closed into the rebuild.
         id: pull_browser
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker' && needs.detect.outputs.browser_changed == 'false'
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker 1/2' && needs.detect.outputs.browser_changed == 'false'
         continue-on-error: true
         run: |
           docker pull ghcr.io/eumemic/aios-browser:smoked
@@ -627,7 +649,7 @@ jobs:
         # ``which tool`` here): a from-checkout build is protocol-identical
         # by construction, and the contract e2e re-asserts byte equality in
         # this same shard.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker' && ( needs.detect.outputs.browser_changed == 'true' || steps.pull_browser.outcome == 'failure' )
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker 1/2' && ( needs.detect.outputs.browser_changed == 'true' || steps.pull_browser.outcome == 'failure' )
         run: |
           if [[ "${{ steps.pull_browser.outcome }}" == "failure" ]]; then
             echo "::warning::GHCR pull failed; falling back to local browser build"
@@ -636,10 +658,9 @@ jobs:
           docker image inspect aios-browser:ci --format 'image registered: {{.Id}}'
 
       - name: E2E tests (non-docker shard)
-        # These tests are "non-docker" only in the sandbox-image sense: most
-        # still provision a Postgres testcontainer. Run serially so each stack
-        # is torn down before the next starts. If runner/container startup is
-        # transiently unhealthy, retry the complete serial shard: ``--lf``
+        # These tests are "non-docker" only in the sandbox-image sense: each of
+        # the two workers has its Postgres testcontainer. If runner/container
+        # startup is transiently unhealthy, retry the complete shard: ``--lf``
         # cannot reconstruct a failure during session fixture setup. A stable
         # regression remains blocking because it fails both attempts.
         if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'non-docker'
@@ -648,16 +669,27 @@ jobs:
           # tests/conftest.py, the one production runs.
           AIOS_TEST_POSTGRES_IMAGE: postgres:16-alpine
         run: |
-          if ! uv run pytest tests/e2e -q -m "not docker" -n 0 --durations=25; then
+          if ! uv run pytest tests/e2e -q -m "not docker and not planner" -n 2 --dist=loadfile --durations=25; then
             echo "::warning::FLAKE_RETRY e2e-non-docker"
             echo "FLAKE_RETRY e2e-non-docker" >> "$GITHUB_STEP_SUMMARY"
-            uv run pytest tests/e2e -q -m "not docker" -n 0 --durations=25
+            uv run pytest tests/e2e -q -m "not docker and not planner" -n 2 --dist=loadfile --durations=25
           fi
+
+      - name: E2E tests of query plans
+        # On the Postgres version production runs, whose planner will choose them.
+        # ``-m "planner and not perf"``: the ``perf`` mark is the ADVISORY
+        # wall-clock scaling backstop (#1661) — it is deliberately EXCLUDED
+        # from this gating run because shared-runner jitter can exceed its
+        # ratio threshold even for O(1) reads. The deterministic complexity
+        # gates (plan-shape, rows-returned, registry-completeness) run here as
+        # required checks, red like a correctness bug.
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'query plans'
+        run: uv run pytest tests/e2e -q -m "planner and not perf" -n 2 --dist=loadfile --durations=25
 
       - name: Load legacy netfilter modules
         # The runc lockdown sidecar uses iptables-legacy against the HOST kernel;
         # ubuntu-26.04 ships those modules unloaded. See the script.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker'
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker')
         run: ./scripts/ci-load-legacy-netfilter.sh
 
       - name: E2E tests (docker shard)
@@ -671,7 +703,7 @@ jobs:
         # ``loadfile`` is load-bearing: ``test_memory_cross_session_sync.py``
         # uses a module-scoped ``shared_docker_harness`` fixture which would be
         # torn down + rebuilt per test under the default ``load`` dist.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker'
+        if: needs.detect.outputs.run_checks == 'true' && startsWith(matrix.shard, 'docker')
         env:
           AIOS_DOCKER_IMAGE: aios-sandbox:ci
           # Points the three browser suites (image contract, driver behavior,
@@ -679,29 +711,38 @@ jobs:
           # CI-local image pulled/built above; those suites self-skip when
           # this is unset.
           AIOS_SANDBOX_BROWSER_IMAGE: aios-browser:ci
-        # ``-m "docker and not perf"``: the ``perf`` mark is the ADVISORY
-        # wall-clock scaling backstop (#1661) — it is deliberately EXCLUDED
-        # from this gating run because shared-runner jitter can exceed its
-        # ratio threshold even for O(1) reads. The deterministic complexity
-        # gates (plan-shape, rows-returned, registry-completeness) carry only
-        # ``docker`` and run here as required checks, red like a correctness
-        # bug. The advisory ``perf`` tests run in the separate non-blocking
-        # step below (same job, never a required check).
         # Fail directly: retrying all recorded failures made a genuinely red
         # required check indistinguishable from runner contention.
+        #
+        # The files named here take as long as all others together: they save and
+        # restore whole sandboxes, or run a browser. A new file joins the others.
         run: |
-          uv run pytest tests/e2e -q -m "docker and not perf" -n 2 --dist=loadfile --durations=25
+          slow=(tests/e2e/test_sandbox_persistence.py tests/e2e/test_sandbox_provision_path.py tests/e2e/test_browser_*.py)
+          if [ "${{ matrix.shard }}" = "docker 1/2" ]; then
+            files=("${slow[@]}")
+          else
+            files=(tests/e2e "${slow[@]/#/--ignore=}")
+          fi
+          uv run pytest "${files[@]}" -q -m docker -n 2 --dist=loadfile --durations=25
 
-      - name: E2E perf backstop (docker shard, ADVISORY — non-blocking)
+      - name: E2E perf backstop (ADVISORY — non-blocking)
         # The ``perf``-marked scaling backstops (#1661): loud advisory signal,
         # NEVER a required check. ``continue-on-error: true`` keeps a jitter-
-        # induced ratio breach from failing the required docker shard while
+        # induced ratio breach from failing the required shard while
         # still surfacing the result in the job log. Do NOT promote this step
         # to a required status context.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker'
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'query plans'
         continue-on-error: true
-        env:
-          AIOS_DOCKER_IMAGE: aios-sandbox:ci
-          AIOS_SANDBOX_BROWSER_IMAGE: aios-browser:ci
-        run: |
-          uv run pytest tests/e2e -q -m "docker and perf" -n 4 --dist=loadfile
+        run: uv run pytest tests/e2e -q -m perf -n 0
+
+  # The required check of all shards; see ``integration``.
+  e2e-docker:
+    name: e2e (docker)
+    timeout-minutes: 5
+    needs: e2e
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        if: needs.e2e.result != 'success'
+        run: exit 1

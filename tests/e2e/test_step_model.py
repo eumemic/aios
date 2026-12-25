@@ -25,8 +25,6 @@ from tests.e2e.harness import (
     tool_results,
 )
 
-pytestmark = pytest.mark.docker
-
 # ─── fast tier (no Docker) ───────────────────────────────────────────────────
 
 
@@ -1743,6 +1741,7 @@ class TestUsageTracking:
 # ─── full tier (needs Docker for containers + testcontainer) ────────────────
 
 
+@pytest.mark.docker
 class TestDockerIntegration:
     async def test_bash_real_container(self, docker_harness: Harness) -> None:
         """Real container, real docker exec."""

@@ -13,6 +13,6 @@ def test_docker_e2e_uses_bounded_parallelism_without_blanket_retry() -> None:
         "- name: E2E perf backstop", 1
     )[0]
 
-    assert '-m "docker and not perf" -n 2 --dist=loadfile' in docker_step
+    assert "-m docker -n 2 --dist=loadfile" in docker_step
     assert "--lf" not in docker_step
     assert "FLAKE_RETRY" not in docker_step

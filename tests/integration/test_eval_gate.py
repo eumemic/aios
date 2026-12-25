@@ -7,8 +7,8 @@ prefers the reply that names the code when the code is in the part of the
 conversation it is shown, and otherwise always picks the first reply it sees (a
 position bias), so its two orders disagree and every comparison is a tie.
 
-This checks the gate's acceptance criteria with real workflow runs, the real script
-host and the registered templates: R0 against the same model is PASS, a candidate
+This checks the gate's acceptance criteria with real workflow runs and the registered
+templates, whose scripts run in this process (``tests/helpers/script_host.py``): R0 against the same model is PASS, a candidate
 whose replies differ but are as good is PASS, a weaker model is FAIL, and a judge shown
 too little context is INVALID because the negative control isn't shown worse. Then
 the stopping rules (too few items for power, a judge sharing a family with an arm, a
@@ -54,6 +54,7 @@ from aios.services import workflows as wf_service
 from aios.services.requests import Rebuilt
 from aios.workflows import run_llm, run_tools, service
 from aios.workflows.step import run_workflow_step
+from tests.helpers.script_host import drive_script_host
 
 pytestmark = pytest.mark.integration
 
@@ -120,6 +121,7 @@ async def pool(migrated_db_url: str, _reset_db_state: None) -> AsyncIterator[asy
             mock.patch("aios.workflows.run_tools.defer_run_wake", new=AsyncMock()),
             mock.patch("aios.workflows.run_llm.defer_run_wake", new=AsyncMock()),
             mock.patch("aios.services.workflows.defer_run_wake", new=AsyncMock()),
+            mock.patch("aios.workflows.step.drive_script_host", new=drive_script_host),
         ):
             yield pool
     finally:
@@ -644,8 +646,9 @@ async def test_unavailable_items_are_replaced_from_the_sample(pool: asyncpg.Pool
     so it still has the n its power needs (12 of the 12 that can be)."""
     out, _ = await _gate(pool, _bar(), unavailable=4)
     assert out["stats"]["n"] == 12
-    excluded = out["exclusions"]["unavailable"]
-    assert 1 <= excluded <= 4
+    # Once in 1,820 runs the sample meets none of the four.
+    excluded = out["exclusions"].get("unavailable", 0)
+    assert excluded <= 4
     assert out["diagnostics"]["considered"] == 12 + excluded
 
 
