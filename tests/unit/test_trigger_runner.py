@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -35,6 +36,44 @@ async def test_sandbox_observation_is_finished_on_cancellation(
         await trigger_runner._run_sandbox_command(trigger, action)  # type: ignore[arg-type]
 
     assert broker._trigger_observations == {}
+
+
+@pytest.mark.asyncio
+async def test_what_a_scheduled_command_writes_to_memory_is_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It stayed on the host's disk only: not searchable, without history, and lost if
+    the mount was ever rebuilt from the database."""
+    steps: list[object] = []
+
+    @asynccontextmanager
+    async def recorded(session_id: str, *, seen_by_model: bool) -> AsyncIterator[list[str]]:
+        steps.append(("before", session_id, seen_by_model))
+        yield []
+        steps.append("recorded")
+
+    async def execute(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        steps.append("ran")
+        return SimpleNamespace(timed_out=False, exit_code=0, stdout="", stderr="")
+
+    registry = Mock(get_or_provision=AsyncMock(), exec=execute)
+    monkeypatch.setattr(runtime, "require_pool", Mock(return_value=Mock()))
+    monkeypatch.setattr(runtime, "require_sandbox_registry", Mock(return_value=registry))
+    monkeypatch.setattr(runtime, "require_tool_broker", Mock(return_value=ToolBroker()))
+    monkeypatch.setattr(trigger_runner, "recorded_memory_writes", recorded)
+    trigger = SimpleNamespace(
+        id="trigger-1",
+        name="tidy-notes",
+        owner=queries.SessionOwner(session_id="session-1", archived_at=None, parent_run_id=None),
+    )
+
+    status, *_ = await trigger_runner._run_sandbox_command(
+        trigger,  # type: ignore[arg-type]
+        SandboxCommandAction(command="true"),
+    )
+
+    assert status == "ok"
+    assert steps == [("before", "session-1", False), "ran", "recorded"]
 
 
 @pytest.mark.asyncio

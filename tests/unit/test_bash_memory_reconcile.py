@@ -881,6 +881,74 @@ class TestReconcile:
         assert runtime.get_read_sha(SESSION_ID, STORE_A, "/touched.md") == db_sha
 
 
+class TestRecordedMemoryWrites:
+    """The wrapper every sandbox command runs in, whoever ran it."""
+
+    @pytest.fixture
+    def store(self, tmp_path: Path) -> Iterator[Path]:
+        (tmp_path / ".materialized").touch()
+        runtime.set_session_memory_mounts(SESSION_ID, [_echo()])
+        with patch("aios.tools.bash_memory_reconcile.memory_store_host_dir", return_value=tmp_path):
+            yield tmp_path
+
+    @staticmethod
+    def _service(existing: str | None = None) -> dict[str, Any]:
+        """The database, which already has ``/new.md`` with this content (or not at all)."""
+        row = MagicMock(id="mem_1", content_sha256=_sha256(existing)) if existing else None
+        saved = MagicMock(content_sha256=_sha256("fresh"))
+        prefix = "aios.tools.bash_memory_reconcile."
+        return {
+            prefix + "runtime.require_pool": MagicMock(),
+            prefix + "sessions_service.load_session_account_id": AsyncMock(return_value="acc_1"),
+            prefix + "memory_service.get_memory_by_path": AsyncMock(return_value=row),
+            prefix + "memory_service.create_memory": AsyncMock(return_value=saved),
+            prefix + "memory_service.update_memory": AsyncMock(return_value=saved),
+        }
+
+    @pytest.mark.parametrize("seen", [True, False])
+    async def test_only_a_command_the_model_ran_counts_as_read(
+        self, store: Path, seen: bool
+    ) -> None:
+        """Otherwise the model could overwrite a scheduled job's output unseen."""
+        from aios.tools.bash_memory_reconcile import recorded_memory_writes
+
+        with _patch_all(mocks := self._service()):
+            async with recorded_memory_writes(SESSION_ID, seen_by_model=seen):
+                (store / "new.md").write_text("fresh")
+
+        create = mocks["aios.tools.bash_memory_reconcile.memory_service.create_memory"]
+        assert create.await_args.kwargs["path"] == "/new.md"
+        assert create.await_args.kwargs["content"] == "fresh"
+        read = runtime.get_read_sha(SESSION_ID, STORE_A, "/new.md")
+        assert read == (_sha256("fresh") if seen else None)
+
+    @pytest.mark.parametrize(("theirs", "updates"), [("fresh", 0), ("older", 1)])
+    async def test_a_new_file_someone_else_recorded_first(
+        self, store: Path, theirs: str, updates: int
+    ) -> None:
+        """Two commands ran at once and both saw the file appear. Creating it a second
+        time is refused, and that cost the later command its whole result."""
+        from aios.tools.bash_memory_reconcile import recorded_memory_writes
+
+        with _patch_all(mocks := self._service(existing=theirs)):
+            async with recorded_memory_writes(SESSION_ID, seen_by_model=True):
+                (store / "new.md").write_text("fresh")
+
+        prefix = "aios.tools.bash_memory_reconcile.memory_service."
+        mocks[prefix + "create_memory"].assert_not_awaited()
+        assert mocks[prefix + "update_memory"].await_count == updates
+
+    async def test_what_was_written_before_a_failure_is_recorded(self, store: Path) -> None:
+        from aios.tools.bash_memory_reconcile import recorded_memory_writes
+
+        with _patch_all(mocks := self._service()), pytest.raises(RuntimeError, match="died"):
+            async with recorded_memory_writes(SESSION_ID, seen_by_model=True):
+                (store / "new.md").write_text("fresh")
+                raise RuntimeError("container died")
+
+        mocks["aios.tools.bash_memory_reconcile.memory_service.create_memory"].assert_awaited_once()
+
+
 class TestSoundPrefilter:
     """Direct unit tests of the change-detection predicate + hot window,
     independent of the full async reconcile plumbing."""

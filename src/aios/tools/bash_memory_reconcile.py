@@ -1,8 +1,8 @@
-"""Post-exec memory-mount reconciliation for the bash tool.
+"""Post-exec memory-mount reconciliation for commands run in a session's sandbox.
 
-After each bash command completes, we diff the memory-mount host directories
-against a snapshot taken before the command ran. Any files that were created,
-modified, or deleted by the bash command are propagated to the database as
+After each command completes, whether the model ran it or a trigger did, we diff
+the memory-mount host directories against a snapshot taken before it ran. Any
+files that were created, modified, or deleted are propagated to the database as
 ``memory_versions`` rows, closing the v2 limitation where bash writes were
 visible cross-session via the shared FS but did not produce durable version
 history.
@@ -74,10 +74,12 @@ documented, non-regressing residual, not a new hole.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import time
 from collections import Counter
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -534,16 +536,55 @@ def _warn_store_unscannable(
     )
 
 
+@contextlib.asynccontextmanager
+async def recorded_memory_writes(
+    session_id: str, *, seen_by_model: bool
+) -> AsyncIterator[list[str]]:
+    """Record in the database what the body writes to the session's memory mounts.
+
+    Yields a list that holds the warnings worth showing once the body is done. What was
+    written before a body that raises is recorded too, and a failure to record it does
+    not replace the body's own exception.
+
+    ``seen_by_model`` is False for a command the model did not run. It then has to read
+    what the command wrote before it can write over it.
+    """
+    # Nothing to compare for a session without a writable store, so no walk and no
+    # thread (#1748 step 5). ``snapshot_ns`` is then a placeholder.
+    before: dict[tuple[str, str], _Sig] = {}
+    snapshot_ns = 0
+    if has_writable_memory_mount(session_id):
+        before, snapshot_ns = await asyncio.to_thread(snapshot_memory_mounts, session_id)
+    warnings: list[str] = []
+    try:
+        yield warnings
+    except BaseException:  # cancellation included
+        try:
+            await reconcile_memory_mounts(
+                session_id, before, snapshot_ns, seen_by_model=seen_by_model
+            )
+        except Exception:
+            log.exception("memory_reconcile.failed", session_id=session_id)
+        raise
+    warnings += await reconcile_memory_mounts(
+        session_id, before, snapshot_ns, seen_by_model=seen_by_model
+    )
+
+
 async def reconcile_memory_mounts(
-    session_id: str, before: dict[tuple[str, str], _Sig], snapshot_ns: int
+    session_id: str,
+    before: dict[tuple[str, str], _Sig],
+    snapshot_ns: int,
+    *,
+    seen_by_model: bool = True,
 ) -> list[str]:
     """Diff memory mount state against ``before``; write DB changes.
 
     Called after ``sandbox.exec`` returns. For each writable mount:
 
-    - New files (in after, not in before): ``create_memory``
-    - Modified candidates (sig differs from a valid DB sha comparison):
-      ``update_memory`` with precondition
+    - New and modified files (candidates): ``create_memory``, or
+      ``update_memory`` with precondition if the database has the path and its
+      sha differs
     - Deleted files (in before, not in after_sigs): ``delete_memory``
     - Unchanged files (not a candidate): no read, no DB call
 
@@ -639,17 +680,18 @@ async def reconcile_memory_mounts(
 
         with telemetry.timed_phase("db_phase"):
             warnings = await _reconcile_db_phase(
-                session_id, before, candidate_bytes, real_deletes, warnings
+                session_id, candidate_bytes, real_deletes, warnings, seen_by_model=seen_by_model
             )
         return warnings
 
 
 async def _reconcile_db_phase(
     session_id: str,
-    before: dict[tuple[str, str], _Sig],
     candidate_bytes: _BytesMap,
     real_deletes: list[tuple[str, str]],
     warnings: list[str],
+    *,
+    seen_by_model: bool,
 ) -> list[str]:
     """The on-loop DB phase: create/update/delete calls for real work only.
 
@@ -661,62 +703,37 @@ async def _reconcile_db_phase(
     pool = runtime.require_pool()
     actor = SessionActor(session_id=session_id)
 
-    # ── New files (created by bash) ─────────────────────────────────────
-    for (store_id, store_path), raw in candidate_bytes.items():
-        if (store_id, store_path) in before:
-            continue  # handled as modify below
-        if isinstance(raw, _Unreadable):
-            _warn_unreadable(store_id, store_path, warnings, session_id)
-            continue
-        maybe_content = _read_utf8_content(store_id, store_path, warnings, session_id, raw)
-        if maybe_content is None:
-            continue
-        content = maybe_content
-        # create_memory calls _mirror_to_host internally, which rewrites
-        # the same bytes bash just wrote. This is redundant I/O but
-        # harmless and unavoidable without adding a skip_mirror
-        # parameter to the service layer.
-        memory = await memory_service.create_memory(
-            pool,
-            store_id=store_id,
-            path=store_path,
-            content=content,
-            actor=actor,
-            account_id=account_id,
-        )
-        runtime.set_read_sha(session_id, store_id, store_path, memory.content_sha256)
-        log.info(
-            "memory_reconcile.created",
-            session_id=session_id,
-            store_id=store_id,
-            store_path=store_path,
-        )
+    def record_read(store_id: str, store_path: str, sha: str) -> None:
+        """Let the model write over this content without reading it first."""
+        if seen_by_model:
+            runtime.set_read_sha(session_id, store_id, store_path, sha)
 
-    # ── Modified candidates (DB-sha anchor) ─────────────────────────────
-    # Once the before-pass stops reading bytes, the DB row's
-    # content_sha256 is the only available baseline for a modify
-    # candidate. Baseline semantics shift honestly here: this diffs
-    # DB-state -> disk-after, not disk-before -> disk-after (see module
-    # docstring / issue #1748 Behavioral deltas). They coincide for
-    # single-session stores and diverge only under shared-store peer-write
-    # races, where the DB baseline is the more accurate "state we are
-    # updating".
+    # ── New and modified files (DB-sha anchor) ──────────────────────────
+    # The before-pass reads no bytes, so the DB row's content_sha256 is the
+    # only available baseline: this diffs DB-state -> disk-after, not
+    # disk-before -> disk-after (see module docstring / issue #1748
+    # Behavioral deltas). They coincide for single-session stores and diverge
+    # only under shared-store peer-write races, where the DB baseline is the
+    # more accurate "state we are updating".
+    #
+    # A path that is new on disk gets the same treatment. A peer session, or a
+    # trigger's command in this one, may have written it while this command ran
+    # and recorded it first.
     for (store_id, store_path), raw in candidate_bytes.items():
-        if (store_id, store_path) not in before:
-            continue  # handled as create above
         if isinstance(raw, _Unreadable):
             _warn_unreadable(store_id, store_path, warnings, session_id)
             continue
-        maybe_content = _read_utf8_content(store_id, store_path, warnings, session_id, raw)
-        if maybe_content is None:
+        content = _read_utf8_content(store_id, store_path, warnings, session_id, raw)
+        if content is None:
             continue
-        content = maybe_content
         existing = await memory_service.get_memory_by_path(
             pool, store_id, store_path, include_content=False, account_id=account_id
         )
         if existing is None:
-            # Race: was in before snapshot but no DB record (e.g.
-            # previously skipped binary). Treat as a new create.
+            # create_memory calls _mirror_to_host internally, which rewrites
+            # the same bytes the command just wrote. This is redundant I/O but
+            # harmless and unavoidable without adding a skip_mirror
+            # parameter to the service layer.
             memory = await memory_service.create_memory(
                 pool,
                 store_id=store_id,
@@ -725,21 +742,17 @@ async def _reconcile_db_phase(
                 actor=actor,
                 account_id=account_id,
             )
-            runtime.set_read_sha(session_id, store_id, store_path, memory.content_sha256)
+            event = "memory_reconcile.created"
+        elif existing.content_sha256 == _content_sha256(raw):
+            # Content is unchanged vs DB (a peer session's write beat us to
+            # the same content, or a hot/sig-changed candidate turned out
+            # byte-identical). No DB write; stamp the read cache so a
+            # subsequent tool write in this session isn't spuriously treated
+            # as unread.
+            record_read(store_id, store_path, existing.content_sha256)
+            continue
         else:
-            candidate_sha = _content_sha256(raw)
-            if candidate_sha == existing.content_sha256:
-                # Content is unchanged vs DB (a peer session's write beat
-                # us to the same content, or a hot/sig-changed candidate
-                # turned out byte-identical). No DB write; stamp the read
-                # cache so a subsequent tool write in this session isn't
-                # spuriously treated as unread.
-                runtime.set_read_sha(session_id, store_id, store_path, candidate_sha)
-                continue
-            # update_memory calls _mirror_to_host internally, which
-            # rewrites the same bytes bash just wrote. This is redundant
-            # I/O but harmless and unavoidable without adding a
-            # skip_mirror parameter to the service layer.
+            # update_memory mirrors to the host as create_memory does.
             # Passing existing.content_sha256 as precondition guards
             # against concurrent writes from another session: if a peer
             # session wrote between our get_memory_by_path and this
@@ -755,13 +768,9 @@ async def _reconcile_db_phase(
                 actor=actor,
                 account_id=account_id,
             )
-            runtime.set_read_sha(session_id, store_id, store_path, memory.content_sha256)
-        log.info(
-            "memory_reconcile.modified",
-            session_id=session_id,
-            store_id=store_id,
-            store_path=store_path,
-        )
+            event = "memory_reconcile.modified"
+        record_read(store_id, store_path, memory.content_sha256)
+        log.info(event, session_id=session_id, store_id=store_id, store_path=store_path)
 
     # ── Deleted files ────────────────────────────────────────────────────
     for store_id, store_path in real_deletes:
