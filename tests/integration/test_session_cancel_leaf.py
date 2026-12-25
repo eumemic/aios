@@ -28,6 +28,7 @@ from aios.models.sessions import Err, Ok
 from aios.models.workflows import OperatorAuthority
 from aios.services import sessions as service
 from aios.services import tasks as tasks_service
+from tests.helpers.runs import run_signals
 from tests.integration.conftest import seed_agent_env_session
 
 pytestmark = pytest.mark.integration
@@ -216,7 +217,6 @@ async def test_cancel_task_run_seeds_signal_and_tombstone(
 ) -> None:
     """``cancel_task`` on a RUN servicer reuses ``cancel_run`` (seeds the cancel signal +
     wakes) and writes the tombstone; the run's own harvest finalizes ``cancelled``."""
-    from aios.db.queries import workflows as wf_queries
     from aios.services import workflows as wf_service
 
     pool, _session_id, env_id = pool_and_session
@@ -250,8 +250,8 @@ async def test_cancel_task_run_seeds_signal_and_tombstone(
             account_id=_ACCOUNT,
         )
     async with pool.acquire() as conn:
-        signals = await wf_queries.list_run_signals(conn, run.id)
-        assert any(s.kind == "cancel" for s in signals)  # cancel_run seeded the signal
+        signals = await run_signals(conn, run.id)
+        assert any(s["kind"] == "cancel" for s in signals)  # cancel_run seeded the signal
 
 
 async def _open_child_session_edge(

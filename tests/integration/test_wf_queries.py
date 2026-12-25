@@ -181,8 +181,10 @@ async def test_run_signal_idempotent(wf_conn: asyncpg.Connection[Any]) -> None:
         wf_conn, run_id=run_id, call_key="sha:g#0", kind="gate_resume", result={"answer": "OTHER"}
     )
     assert s2.result == {"answer": "yes"}
-    signals = await wf_queries.list_run_signals(wf_conn, run_id)
-    assert len(signals) == 1
+    keys = ["sha:g#0", "sha:other#0"]
+    signals = await wf_queries.list_run_signals(wf_conn, run_id, call_keys=keys)
+    assert [s.call_key for s in signals] == ["sha:g#0"]
+    assert await wf_queries.list_run_signals(wf_conn, run_id, call_keys=keys[1:]) == []
 
 
 # ─── Block 3 surface: account-scoped reads + the stream NOTIFY ────────────────

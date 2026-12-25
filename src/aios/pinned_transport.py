@@ -25,7 +25,9 @@ call time keeps the import graph acyclic (same precedent as the egress proxy).
 from __future__ import annotations
 
 import asyncio
+import functools
 import socket
+import ssl
 from typing import Any
 
 import httpx
@@ -92,6 +94,14 @@ async def resolve_internal_ip(host: str, port: int) -> str | None:
     return _prefer_ipv4(ips)
 
 
+@functools.cache
+def _ssl_context() -> ssl.SSLContext:
+    """httpx's default verifying context, built once. Loading the CA bundle holds up the
+    event loop, and callers make a transport per request. Sharing it is safe: the name a
+    certificate must match is given per connection, never kept on the context."""
+    return httpx.create_ssl_context()
+
+
 class PinnedTransport(httpx.AsyncBaseTransport):
     """An httpx transport that pins each request's connection to a safe resolved IP.
 
@@ -124,7 +134,9 @@ class PinnedTransport(httpx.AsyncBaseTransport):
         self._inner = (
             inner
             if inner is not None
-            else httpx.AsyncHTTPTransport(limits=httpx.Limits(max_keepalive_connections=0))
+            else httpx.AsyncHTTPTransport(
+                verify=_ssl_context(), limits=httpx.Limits(max_keepalive_connections=0)
+            )
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:

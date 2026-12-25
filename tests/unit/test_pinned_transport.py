@@ -11,7 +11,9 @@ these tests cover the transport behavior built on it.
 from __future__ import annotations
 
 import socket
+import ssl
 from collections.abc import Awaitable, Callable
+from unittest import mock
 
 import httpx
 import pytest
@@ -135,6 +137,15 @@ class TestPinnedTransport:
         (inner_req,) = seen
         assert inner_req.url.host == "93.184.216.34"
         assert "sni_hostname" not in inner_req.extensions  # no cert to pin on http
+
+    def test_the_ca_bundle_is_loaded_once(self) -> None:
+        pinned_transport._ssl_context.cache_clear()
+        with mock.patch("ssl.create_default_context", wraps=ssl.create_default_context) as load:
+            for _ in range(3):
+                PinnedTransport()
+        assert load.call_count == 1
+        context = pinned_transport._ssl_context()
+        assert context.check_hostname and context.verify_mode is ssl.CERT_REQUIRED
 
 
 class TestResolveInternalIp:

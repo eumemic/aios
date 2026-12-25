@@ -34,6 +34,7 @@ from aios.services import sessions as sessions_service
 from aios.workflows import run_tools, service
 from aios.workflows.child_run_id import child_run_id
 from aios.workflows.step import run_workflow_step
+from tests.helpers.runs import run_signals
 
 pytestmark = pytest.mark.integration
 
@@ -185,8 +186,8 @@ async def test_cancelled_sub_run_wakes_its_parent_via_child_done(
     assert sub.status == "cancelled"
 
     async with pool.acquire() as conn:
-        signals = await wf_queries.list_run_signals(conn, run_id)
-        assert any(s.kind == "child_done" and s.call_key == sub.request_id for s in signals)
+        signals = await run_signals(conn, run_id)
+        assert any(s["kind"] == "child_done" and s["call_key"] == sub.request_id for s in signals)
         # The unharvested child_done makes the parent sweep-visible (the durable backstop).
         needing = await wf_queries.list_run_ids_needing_step(
             conn,

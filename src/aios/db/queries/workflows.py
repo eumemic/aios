@@ -1781,10 +1781,14 @@ async def append_run_event(
     return _row_to_wf_run_event(row)
 
 
-async def list_run_events(conn: asyncpg.Connection[Any], run_id: str) -> list[WfRunEvent]:
+async def list_run_events(
+    conn: asyncpg.Connection[Any], run_id: str, *, after_seq: int = 0
+) -> list[WfRunEvent]:
     """Unscoped, unpaginated journal read — the internal harvest path
     (``run_workflow_step``). For the public surface use :func:`list_run_events_scoped`."""
-    rows = await conn.fetch("SELECT * FROM wf_run_events WHERE run_id = $1 ORDER BY seq", run_id)
+    rows = await conn.fetch(
+        "SELECT * FROM wf_run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq", run_id, after_seq
+    )
     return [_row_to_wf_run_event(r) for r in rows]
 
 
@@ -1976,8 +1980,14 @@ async def insert_run_signal(
     return _row_to_wf_run_signal(row)
 
 
-async def list_run_signals(conn: asyncpg.Connection[Any], run_id: str) -> list[WfRunSignal]:
-    rows = await conn.fetch("SELECT * FROM wf_run_signals WHERE run_id = $1", run_id)
+async def list_run_signals(
+    conn: asyncpg.Connection[Any], run_id: str, *, call_keys: list[str]
+) -> list[WfRunSignal]:
+    """The run's signals for ``call_keys``. A signal outlives its call, and a tool's
+    carries the tool's whole result, so a wake asks only for the calls still open."""
+    rows = await conn.fetch(
+        "SELECT * FROM wf_run_signals WHERE run_id = $1 AND call_key = ANY($2)", run_id, call_keys
+    )
     return [_row_to_wf_run_signal(r) for r in rows]
 
 
