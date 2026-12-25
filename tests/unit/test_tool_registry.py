@@ -7,7 +7,7 @@ via ``registry.clear()`` so tests don't poison each other.
 from __future__ import annotations
 
 from collections.abc import Generator
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -211,6 +211,23 @@ class TestParallelSafe:
         assert tool_parallel_safe("unsafe") is False
         assert tool_parallel_safe("never_registered") is True
 
+    _BROWSER: ClassVar[set[str]] = {
+        f"browser_{action}"
+        for action in (
+            "snapshot",
+            "navigate",
+            "click",
+            "click_xy",
+            "type",
+            "press_key",
+            "scroll",
+            "drag",
+            "hover",
+            "select_option",
+            "screenshot",
+        )
+    }
+
     def test_known_unsafe_set(self) -> None:
         import aios.tools  # noqa: F401
 
@@ -233,7 +250,17 @@ class TestParallelSafe:
             "resume_gate",
         }
         actual = {n for n in registry.names() if not registry.get(n).parallel_safe}
-        assert actual == unsafe
+        assert actual == unsafe | self._BROWSER
+
+    def test_known_lanes(self) -> None:
+        import aios.tools  # noqa: F401
+        from aios.tools.registry import tool_lane
+
+        assert {n for n in registry.names() if tool_lane(n) == "browser"} == self._BROWSER
+        sandbox = {n for n in registry.names() if tool_lane(n) == "sandbox"}
+        assert sandbox == {"bash", "edit", "glob", "grep", "read", "write"}
+        assert tool_lane("switch_channel") is None
+        assert tool_lane("never_registered") is None
 
     def test_not_in_model_facing_payload(self) -> None:
         import aios.tools  # noqa: F401

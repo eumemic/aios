@@ -1116,14 +1116,17 @@ class TestAppendToolResultUniqueFloor:
             )
 
 
-class TestSameToolOrdering:
-    """#149: same-tool ordering for self-parallel-unsafe calls.
+class TestToolOrdering:
+    """#149: ordering of calls that must not run side by side.
 
     ``_launch_tasks`` chains calls sharing a serialize key (a ``parallel_safe=False``
     built-in, or any same-name MCP tool) so each runs only after its predecessor
     finished — while every call keeps its own task + ``tool_call_id`` registration
     (truthful in-flight status, per-call cancellation). The chain lives on the
     per-worker ``InflightToolRegistry`` so it spans separate launcher invocations.
+
+    Calls of one turn that work on the same thing (the sandbox's files, the browser)
+    also keep the order the model wrote them in, whichever tools they are.
     """
 
     @pytest.fixture
@@ -1199,16 +1202,88 @@ class TestSameToolOrdering:
             ("tc_2", "finish"),
         ]
 
-    async def test_parallel_safe_calls_interleave(self, reg: Any) -> None:
+    async def _started_after(self, rec: _Recorder, *finish: str) -> set[str]:
+        """The calls that have started once those in ``finish`` are done."""
+        for call_id in finish:
+            rec.gate(call_id).set()
+        await self._settle()
+        return {call_id for call_id, event in rec.log if event == "start"}
+
+    async def test_files_are_made_before_they_are_read(self, reg: Any) -> None:
+        """Without an order the read finds no file, or the one from before."""
         rec = self._Recorder()
-        calls = [self._call("r_0", "read"), self._call("r_1", "read"), self._call("b_0", "bash")]
+        calls = [
+            self._call("make", "bash"),
+            self._call("look_1", "read"),
+            self._call("look_2", "grep"),
+            self._call("change", "edit"),
+            self._call("look_again", "read"),
+            self._call("elsewhere", "web_fetch"),
+        ]
+        tool_dispatch._launch_tasks("ses_1", calls, rec, prefix="tool")
+        tasks = self._tasks(reg)
+        assert await self._started_after(rec) == {"make", "elsewhere"}
+        looks = {"make", "elsewhere", "look_1", "look_2"}  # side by side
+        assert await self._started_after(rec, "make") == looks
+        assert await self._started_after(rec, "look_1") == looks  # look_2 is still at it
+        assert await self._started_after(rec, "look_2") == {*looks, "change"}
+        assert await self._started_after(rec, "change") == {*looks, "change", "look_again"}
+        await self._started_after(rec, "look_again", "elsewhere")
+        await asyncio.gather(*tasks)
+
+    async def test_a_script_is_written_before_it_is_run(self, reg: Any) -> None:
+        rec = self._Recorder()
+        calls = [self._call("write", "write"), self._call("run", "bash")]
+        tool_dispatch._launch_tasks("ses_1", calls, rec, prefix="tool")
+        tasks = self._tasks(reg)
+        assert await self._started_after(rec) == {"write"}
+        assert await self._started_after(rec, "write") == {"write", "run"}
+        await self._started_after(rec, "run")
+        await asyncio.gather(*tasks)
+
+    async def test_browser_actions_are_one_sequence(self, reg: Any) -> None:
+        rec = self._Recorder()
+        calls = [
+            self._call("click", "browser_click"),
+            self._call("type", "browser_type"),
+            self._call("see", "browser_screenshot"),
+            self._call("run", "bash"),
+        ]
+        tool_dispatch._launch_tasks("ses_1", calls, rec, prefix="tool")
+        tasks = self._tasks(reg)
+        assert await self._started_after(rec) == {"click", "run"}
+        assert await self._started_after(rec, "click") == {"click", "run", "type"}
+        assert await self._started_after(rec, "type") == {"click", "run", "type", "see"}
+        await self._started_after(rec, "see", "run")
+        await asyncio.gather(*tasks)
+
+    async def test_a_cancelled_call_lets_nobody_overtake_the_one_before_it(self, reg: Any) -> None:
+        rec = self._Recorder()
+        calls = [
+            self._call("make", "bash"),
+            self._call("change", "edit"),
+            self._call("look", "read"),
+        ]
         tool_dispatch._launch_tasks("ses_1", calls, rec, prefix="tool")
         tasks = self._tasks(reg)
         await self._settle()
-        # Parallel-safe reads and a single bash all start at once (cross-tool parallel).
-        assert {c for c, ev in rec.log if ev == "start"} == {"r_0", "r_1", "b_0"}
-        for g in ("r_0", "r_1", "b_0"):
-            rec.gate(g).set()
+        tasks[1].cancel()
+        assert await self._started_after(rec) == {"make"}
+        assert await self._started_after(rec, "make") == {"make", "look"}
+        await self._started_after(rec, "look")
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_a_command_of_an_earlier_turn_holds_up_no_read(self, reg: Any) -> None:
+        """It may run for an hour, and the agent answers a message meanwhile."""
+        rec = self._Recorder()
+        tool_dispatch._launch_tasks("ses_1", [self._call("long", "bash")], rec, prefix="tool")
+        await self._settle()
+        calls = [self._call("look", "read"), self._call("note", "write")]
+        tool_dispatch._launch_tasks("ses_1", calls, rec, prefix="tool")
+        tasks = self._tasks(reg)
+        assert await self._started_after(rec) == {"long", "look"}
+        assert await self._started_after(rec, "look") == {"long", "look", "note"}
+        await self._started_after(rec, "note", "long")
         await asyncio.gather(*tasks)
 
     async def test_mcp_same_name_serializes_different_names_parallelize(self, reg: Any) -> None:

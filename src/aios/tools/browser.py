@@ -515,6 +515,9 @@ def _register() -> None:
                 else _make_action_handler(name)
             ),
             transport="agent_tool",
+            # One page: a click and the typing after it are one sequence.
+            parallel_safe=False,
+            lane="browser",
         )
 
 

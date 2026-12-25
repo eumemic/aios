@@ -36,7 +36,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import EllipsisType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import asyncpg
 
@@ -49,7 +49,7 @@ from aios.models.agents import McpServerSpec
 from aios.models.events import is_non_stimulus_event
 from aios.services import sessions as sessions_service
 from aios.tools.invoke import ToolBail, invoke_builtin, parse_arguments, prepare_builtin
-from aios.tools.registry import ToolResult, tool_parallel_safe
+from aios.tools.registry import ToolResult, tool_lane, tool_parallel_safe
 from aios.tools.workflow_completion import (
     ERROR_TOOL_NAME,
     RETURN_TOOL_NAME,
@@ -62,21 +62,19 @@ if TYPE_CHECKING:
 log = get_logger("aios.harness.tool_dispatch")
 
 
-# #149: the predecessor task a serialized tool call must wait for before it starts.
-# Set by :func:`_launch_tasks` inside the call's own task (so it is task-local — each
-# task runs in its own copied context) and consumed by :func:`_tool_lifecycle`, which
-# waits on it BEFORE writing the start span so a cancel during the wait resolves the
-# call through the existing "cancelled before start" arm (never ran, one result, sweep).
-_serial_predecessor: contextvars.ContextVar[asyncio.Task[None] | None] = contextvars.ContextVar(
-    "aios_tool_serial_predecessor", default=None
+# #149: the calls a tool call must wait for before it starts. Set by
+# :func:`_launch_tasks` inside the call's own task (so it is task-local — each task runs
+# in its own copied context) and consumed by :func:`_tool_lifecycle`, which waits on them
+# BEFORE writing the start span so a cancel during the wait resolves the call through the
+# existing "cancelled before start" arm (never ran, one result, sweep).
+_waits_for: contextvars.ContextVar[frozenset[asyncio.Task[None]]] = contextvars.ContextVar(
+    "aios_tool_waits_for", default=frozenset()
 )
 
 
 def _serialize_key(call: dict[str, Any], prefix: str) -> str | None:
-    """The ordering key for *call*, or ``None`` when it may run fully in parallel (#149).
-
-    Calls sharing a key within a session run strictly in launch (emit) order; distinct
-    keys — and ``None`` — keep today's unordered parallel dispatch.
+    """The key under which *call* waits for the previous call with the same key, also one of
+    an earlier turn, or ``None`` when it need not (#149).
 
     * Built-in model path (``prefix="tool"``): the tool name, iff the tool registered
       ``parallel_safe=False`` (``bash``/``write``/``edit``, ``switch_channel``, …).
@@ -85,6 +83,8 @@ def _serialize_key(call: dict[str, Any], prefix: str) -> str | None:
       ``telegram_send``) are order-sensitive. Same-name calls serialize; different
       names still parallelize. (Per-target / verb-aware serialization is a follow-up.)
     * Every other launcher (rejections, crash-resume re-parks): ``None``.
+
+    Calls of different tools that work on the same thing are ordered by :class:`_Lane`.
     """
     name = (call.get("function") or {}).get("name") or ""
     if not name:
@@ -96,12 +96,29 @@ def _serialize_key(call: dict[str, Any], prefix: str) -> str | None:
     return None
 
 
-async def _run_after_predecessor(
-    coro_factory: Any, call: dict[str, Any], predecessor: asyncio.Task[None] | None
-) -> None:
-    """Task body for a keyed call: publish the predecessor for :func:`_tool_lifecycle`."""
-    _serial_predecessor.set(predecessor)
-    await coro_factory(call)
+class _Lane(NamedTuple):
+    """The calls of one turn that work on the same thing, such as the sandbox's files.
+
+    The model writes them as a sequence: make a file, then read it; write a script, then
+    run it. Started together, the read finds no file or, worse and without any error, the
+    one from before. So a call that may change something waits for all before it, and one
+    that only looks waits for those that may change something. Looks run side by side.
+
+    Only within a turn: a command still running from an earlier one holds up nothing but
+    the next call of the same tool (:func:`_serialize_key`).
+    """
+
+    changes: list[asyncio.Task[None]]
+    looks: list[asyncio.Task[None]]
+
+    def enter(self, task: asyncio.Task[None], *, only_looks: bool) -> list[asyncio.Task[None]]:
+        """Add *task* and return the calls it waits for."""
+        if only_looks:
+            self.looks.append(task)
+            return list(self.changes)
+        before = [*self.changes, *self.looks]
+        self.changes.append(task)
+        return before
 
 
 def _launch_tasks(
@@ -113,36 +130,42 @@ def _launch_tasks(
 ) -> None:
     """Shared launcher: spawn one asyncio task per tool call, register in the InflightToolRegistry.
 
-    Same-tool ordering (#149): a call with a non-``None`` :func:`_serialize_key` is chained
-    behind the previous unfinished call with the same key in this session — the chain lives
-    on the :class:`InflightToolRegistry`, so it spans separate launcher invocations (e.g. an
-    immediate and a later confirmed ``bash`` from one assistant message). Every call still
-    gets its OWN task registered under its OWN ``tool_call_id``: in-flight status and
-    cancellation stay per-call, and a cancelled member releases its successor.
+    Ordering (#149): a call with a non-``None`` :func:`_serialize_key` is chained behind
+    the previous unfinished call with the same key in this session — the chain lives on
+    the :class:`InflightToolRegistry`, so it spans separate launcher invocations (e.g. an
+    immediate and a later confirmed ``bash`` from one assistant message) — and the calls
+    launched together keep the order of their :class:`_Lane`. Every call still gets its
+    OWN task registered under its OWN ``tool_call_id``: in-flight status and cancellation
+    stay per-call, and a cancelled member releases its successor.
     """
     inflight_reg = runtime.require_inflight_tool_registry()
+    lanes: dict[str, _Lane] = {}
     for call in tool_calls:
         call_id = call.get("id") or "unknown"
         key = _serialize_key(call, prefix)
-        task_name = f"{prefix}:{session_id}:{call_id}"
-        if key is None:
-            task = asyncio.create_task(coro_factory(call), name=task_name)
-        else:
-            # The predecessor is only known once this task exists (it becomes the new
-            # chain tail), so hand it over through a future resolved synchronously below,
-            # before the task gets its first turn on the loop.
-            slot: asyncio.Future[asyncio.Task[None] | None] = (
-                asyncio.get_running_loop().create_future()
+        # What the call waits for is only known once its task exists (it takes its own
+        # place in the order), so hand it over through a set filled below, before the
+        # task gets its first turn on the loop.
+        waits_for: set[asyncio.Task[None]] = set()
+
+        async def _run(
+            c: dict[str, Any] = call, before: set[asyncio.Task[None]] = waits_for
+        ) -> None:
+            _waits_for.set(frozenset(before))
+            await coro_factory(c)
+
+        task = asyncio.create_task(_run(), name=f"{prefix}:{session_id}:{call_id}")
+        if key is not None:
+            previous = inflight_reg.claim_serial_slot(session_id, key, task)
+            if previous is not None:
+                waits_for.add(previous)
+        name = (call.get("function") or {}).get("name") or ""
+        if prefix == "tool" and (lane := tool_lane(name)) is not None:
+            waits_for.update(
+                lanes.setdefault(lane, _Lane([], [])).enter(
+                    task, only_looks=tool_parallel_safe(name)
+                )
             )
-
-            async def _keyed(
-                c: dict[str, Any] = call,
-                f: asyncio.Future[asyncio.Task[None] | None] = slot,
-            ) -> None:
-                await _run_after_predecessor(coro_factory, c, f.result())
-
-            task = asyncio.create_task(_keyed(), name=task_name)
-            slot.set_result(inflight_reg.claim_serial_slot(session_id, key, task))
         inflight_reg.add(session_id, call_id, task)
 
         def _on_done(
@@ -327,17 +350,17 @@ async def _tool_lifecycle(
     # in-body cancel handler; the ghost sweep is the backstop for that, for worker death, and
     # for a DB failure writing this span.)
     bound_log = log.bind(session_id=session_id, tool_call_id=call_id, tool_name=name)
-    predecessor = _serial_predecessor.get()
+    waits_for = _waits_for.get()
     try:
-        if predecessor is not None:
-            # Same-tool ordering (#149): wait — without side effects and BEFORE the start
-            # span, so the call is still provably "never dispatched" — for the previous
-            # call of the same serialize key to finish (success, error, or cancel alike;
-            # ``asyncio.wait`` never raises the predecessor's outcome). A cancel landing
-            # here takes the "cancelled before start" arm below: the tool never runs.
-            await asyncio.wait([predecessor])
+        if waits_for:
+            # Ordering (#149): wait — without side effects and BEFORE the start span, so
+            # the call is still provably "never dispatched" — for the calls it comes after
+            # to finish (success, error, or cancel alike; ``asyncio.wait`` never raises
+            # their outcome). A cancel landing here takes the "cancelled before start" arm
+            # below: the tool never runs.
+            await asyncio.wait(waits_for)
             # Consumed: never leak into a nested lifecycle or a child task's copied context.
-            _serial_predecessor.set(None)
+            _waits_for.set(frozenset())
         span_start = (
             await sessions_service.append_event(
                 pool,
