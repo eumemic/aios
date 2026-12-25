@@ -21,8 +21,9 @@ mutation (:func:`update_vault_credential`, :func:`archive_vault_credential`,
 retires its credentials — fires a NOTIFY on ``MCP_EVICT_VAULT_CHANNEL`` with
 the ``vault_id``. The worker (which owns the pool, in a separate process)
 LISTENs and calls :meth:`McpSessionPool.evict_by_vault`. The automated
-:func:`refresh_credential` path is deliberately NOT evicted: it is the OAuth
-case the idle reaper already covers (#459). ``create_vault_credential`` adds
+:func:`refresh_credential` path is deliberately NOT evicted: a pooled session
+works until its old token expires, and the call that is then refused with a 401
+replaces it (#459). ``create_vault_credential`` adds
 a brand-new credential (a new ``target_url`` with no pooled session yet), so
 it needs no eviction either.
 

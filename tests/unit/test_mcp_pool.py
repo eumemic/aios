@@ -210,9 +210,9 @@ class TestMcpSessionPool:
 
         assert e1.session is not e2.session
 
-    async def test_http_error_releases_not_discards(self) -> None:
-        """Finding #9 at the pool layer: a healthy session returned via release
-        is reused (not torn down) — the owner task stays alive."""
+    async def test_a_released_session_is_reused(self) -> None:
+        """A healthy session returned via release is reused (not torn down) — the
+        owner task stays alive."""
         session = _make_mock_session()
         with (
             patch("aios.mcp.pool.streamable_http_client", return_value=_transport_mock()),
@@ -220,7 +220,7 @@ class TestMcpSessionPool:
         ):
             pool = McpSessionPool()
             e1 = await pool.acquire(URL, "v", EMPTY_KEY, {})
-            await pool.release(URL, "v", EMPTY_KEY, e1)  # the call_mcp_tool _McpHttpError path
+            await pool.release(URL, "v", EMPTY_KEY, e1)
             assert not e1._owner_task.done(), "release must NOT close the session"
             e2 = await pool.acquire(URL, "v", EMPTY_KEY, {})
 
