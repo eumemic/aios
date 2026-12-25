@@ -1161,6 +1161,16 @@ class Settings(BaseSettings):
         "tail subtrees or running unbounded. Tunable upward for deliberately "
         "deep-audit traces.",
     )
+    trace_max_events: int = Field(
+        default=100_000,
+        ge=1,
+        description="The most journal events a single ``/trace`` may cover. "
+        "``trace_max_nodes`` bounds the tree, not the length of its journals, and "
+        "those are all read into the API's memory: a long-lived session has "
+        "millions of events, enough for one request to exhaust the host. A trace "
+        "over this is refused (422) before any journal is read. Workflow runs stay "
+        "far below it: the largest in 60 days of production covered 13,000 events.",
+    )
     workflow_runs_per_launcher_max: int = Field(
         default=20,
         ge=1,
