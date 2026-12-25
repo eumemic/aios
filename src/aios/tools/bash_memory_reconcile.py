@@ -87,7 +87,7 @@ from aios.harness import runtime
 from aios.logging import get_logger
 from aios.models.memory_stores import MAX_CONTENT_BYTES
 from aios.sandbox.memory_mounts import MATERIALIZED_MARKER
-from aios.sandbox.volumes import memory_store_host_dir
+from aios.sandbox.volumes import memory_store_host_dir, read_regular_file
 from aios.services import memory_stores as memory_service
 from aios.services import sessions as sessions_service
 from aios.services.memory_stores import SessionActor
@@ -347,18 +347,22 @@ def _is_candidate(
     return _is_hot(before_sig, snapshot_ns)
 
 
-def _read_candidate(fpath: Path) -> bytes | _Unreadable:
+def _read_candidate(host_dir: Path, fpath: Path) -> bytes | _Unreadable:
     """Read a candidate file's bytes, immediately after the symlink check.
 
     Mirrors the pre-#1748 ``_snapshot_with_bytes`` read: happens in the SAME
     walk iteration as the symlink rejection, never via a later re-open by
     reconstructed path (which could race a symlink planted by a peer
-    session between the walk and a deferred read).
+    session between the walk and a deferred read). No link on the way to
+    the file is followed either.
+
+    A file over the limit for a memory is read just far enough to show it.
     """
     try:
-        return fpath.read_bytes()
+        content, _ = read_regular_file(host_dir, fpath, max_bytes=MAX_CONTENT_BYTES + 1)
     except OSError:
         return UNREADABLE
+    return content
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,7 +416,7 @@ def _scan_after(
             before_sig = before.get((store_id, store_path))
             if _is_candidate(before_sig, after_sig, snapshot_ns, force_hash=force_hash):
                 candidate_read_count += 1
-                candidate_bytes[(store_id, store_path)] = _read_candidate(fpath)
+                candidate_bytes[(store_id, store_path)] = _read_candidate(host_dir, fpath)
 
     return _ScanResult(
         after_sigs=after_sigs,
@@ -450,8 +454,22 @@ def _read_utf8_content(
     readable entry is appended to ``warnings`` and a structured warning is
     emitted via the logger.
     """
+    # The size first: only the beginning of a larger file was read (``_read_candidate``),
+    # which can end in the middle of a character.
+    if len(raw) > MAX_CONTENT_BYTES:
+        warnings.append(
+            f"skipped {store_path!r} in store {store_id}: "
+            f"file exceeds the {MAX_CONTENT_BYTES}-byte limit"
+        )
+        log.warning(
+            "memory_reconcile.oversized_file_skipped",
+            session_id=session_id,
+            store_id=store_id,
+            store_path=store_path,
+        )
+        return None
     try:
-        content = raw.decode("utf-8")
+        return raw.decode("utf-8")
     except UnicodeDecodeError:
         warnings.append(
             f"skipped {store_path!r} in store {store_id}: binary file cannot be stored as memory"
@@ -463,20 +481,6 @@ def _read_utf8_content(
             store_path=store_path,
         )
         return None
-    if len(raw) > MAX_CONTENT_BYTES:
-        warnings.append(
-            f"skipped {store_path!r} in store {store_id}: "
-            f"file size {len(raw)} exceeds {MAX_CONTENT_BYTES}-byte limit"
-        )
-        log.warning(
-            "memory_reconcile.oversized_file_skipped",
-            session_id=session_id,
-            store_id=store_id,
-            store_path=store_path,
-            size=len(raw),
-        )
-        return None
-    return content
 
 
 def _warn_unreadable(

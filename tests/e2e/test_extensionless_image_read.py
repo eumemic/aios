@@ -86,3 +86,15 @@ class TestExtensionlessImageRead:
                     parent,
                     name,
                 )
+
+        # A relative path starts at /workspace. And an ordinary scan is larger than the
+        # 100 KB a model may be shown of a command's output (a PNG may have bytes after
+        # its end).
+        pad = "cp /tmp/unnamed_png /tmp/scan.png && head -c 300000 /dev/zero >> /tmp/scan.png"
+        padded = await bash_handler(session.id, {"command": pad})
+        assert padded["exit_code"] == 0, padded
+        for path in ("unnamed_png", "/tmp/scan.png"):
+            read_result = await read_handler(session.id, {"path": path})
+            assert isinstance(read_result, ToolResult), (path, read_result)
+            assert isinstance(read_result.content, list), (path, read_result.content)
+            assert read_result.content[1]["type"] == "image_url", (path, read_result)
