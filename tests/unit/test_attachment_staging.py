@@ -744,3 +744,29 @@ class TestInlineDownsampleHardening:
         assert part_files == [], (
             f"successful staging must leave no .part orphans; got {part_files!r}"
         )
+
+
+async def test_a_file_the_sweep_took_during_a_replay_is_written_again(
+    temp_workspace_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Renewing the age of a file does not keep it if the orphan sweep has already
+    judged it by the old one."""
+
+    async def deliver() -> Path:
+        records, _ = await stage_inbound_attachments(
+            session_id="sess_1",
+            connector_name="echo",
+            event_id="evt_1",
+            attachments=[_attachment(b"the bytes", "notes.txt", "text/plain")],
+        )
+        name = Path(records[0]["in_sandbox_path"]).name
+        return temp_workspace_root / "_attachments" / "sess_1" / "echo" / name
+
+    target = await deliver()
+
+    def renew_age_of_a_file_being_deleted(path: Path) -> None:
+        path.unlink()
+
+    monkeypatch.setattr("os.utime", renew_age_of_a_file_being_deleted)
+    assert await deliver() == target
+    assert target.read_bytes() == b"the bytes"

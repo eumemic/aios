@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,33 @@ def _staged_files(root: Path, staged_before: float) -> dict[str, dict[str, Path]
         if session_files:
             by_session[session_dir.name] = session_files
     return by_session
+
+
+def _delete_unless_in_use(path: Path, staged_before: float) -> bool:
+    """Delete ``path`` if it still is as old as when it was listed.
+
+    File names come back. A call run again after a crash saves its result under the
+    name its first attempt used, and a message delivered again takes the files its
+    first delivery left. Both make the file young before their event refers to it,
+    and both can do so at any moment, so a look at the age before the delete is not
+    enough: the file could be replaced right after it. It is therefore moved aside
+    first, out of everybody's reach, and put back if it is young, unless its name has
+    been taken by an even younger one.
+    """
+    try:
+        if path.stat().st_mtime > staged_before:
+            return False
+        aside = path.with_name(f"{uuid.uuid4().hex}.orphan")
+        path.rename(aside)
+    except FileNotFoundError:
+        return False
+    in_use = aside.stat().st_mtime > staged_before
+    if in_use:
+        # A link, because a rename would replace whatever is there by now.
+        with contextlib.suppress(FileExistsError):
+            path.hardlink_to(aside)
+    aside.unlink()
+    return not in_use
 
 
 async def sweep_orphan_attachments(pool: asyncpg.Pool[Any]) -> int:
@@ -119,8 +147,7 @@ async def sweep_orphan_attachments(pool: asyncpg.Pool[Any]) -> int:
             if sandbox_path in referenced:
                 continue
             try:
-                file_path.unlink()
-                deleted += 1
+                deleted += _delete_unless_in_use(file_path, in_flight_cutoff)
             except OSError as err:
                 failures.append((file_path, err))
 
