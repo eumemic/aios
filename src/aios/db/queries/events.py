@@ -2634,13 +2634,22 @@ async def replace_event_data(
 async def get_session_event_stats(
     conn: asyncpg.Connection[Any], session_id: str, *, account_id: str
 ) -> tuple[int, datetime | None]:
+    """How many events a session has, and when the newest one was written.
+
+    Sequence numbers are gapless from 1 and events are never deleted, so the
+    newest one *is* the count. Counting the rows instead read a session's whole
+    history on every ``GET /v1/sessions/{id}``, and timed out on the longest.
+    """
     row = await conn.fetchrow(
-        "SELECT COUNT(*) AS total, MAX(created_at) AS last_at FROM events "
-        "WHERE session_id = $1 AND account_id = $2",
+        "SELECT s.last_event_seq AS total, "
+        "       (SELECT e.created_at FROM events e "
+        "         WHERE e.session_id = s.id AND e.seq = s.last_event_seq) AS last_at "
+        "  FROM sessions s WHERE s.id = $1 AND s.account_id = $2",
         session_id,
         account_id,
     )
-    assert row is not None  # COUNT(*) always returns a row
+    if row is None:
+        return 0, None
     return int(row["total"]), row["last_at"]
 
 

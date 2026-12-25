@@ -1130,6 +1130,13 @@ class TestAlreadyFlattenedParent:
         assert await self._snapshot() == "flattened"
 
     @pytest.mark.asyncio
+    async def test_budget_charges_what_accounting_charges(self, fake_docker: _FakeDocker) -> None:
+        """13.2 GB is over a 12 GiB budget, and the session is told so. Less the
+        547 MB base it no longer shares, it would read as under."""
+        self._parent(fake_docker, layers=["13.2GB"], compressed=6_000 * 1000**2)
+        assert await self._snapshot() == "flattened"
+
+    @pytest.mark.asyncio
     async def test_unreadable_history_never_buys_a_rewrite(self, fake_docker: _FakeDocker) -> None:
         self._parent(fake_docker, layers=["11.5GB"], compressed=5_405 * 1000**2)
         fake_docker.history_fails.add("img_S1")

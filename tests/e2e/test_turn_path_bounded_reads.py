@@ -54,7 +54,7 @@ from aios.harness.sweep import (
 )
 from aios.harness.tokens import TOKEN_BASELINE_CURRENT
 from aios.models.agents import ToolSpec
-from aios.services.sessions import list_confirmed_unresolved_tool_calls
+from aios.services.sessions import get_session_event_stats, list_confirmed_unresolved_tool_calls
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.support import events_rows_examined
@@ -392,6 +392,28 @@ class TestTurnPathReadsAreBounded:
         assert [c["id"] for c in calls] == ["ask"]
         assert _ASST_TURNS_BY_CALL_ID_SQL in events_work.worst
         assert not events_work.over_budget(), _report(events_work)
+
+
+@needs_docker
+class TestSessionViewIsBounded:
+    """``GET /v1/sessions/{id}`` is how anyone looks at a session that seems
+    stuck. It must not cost a read of everything the session ever did."""
+
+    async def test_event_stats(self, long_session: str, events_work: EventsWork) -> None:
+        pool = runtime.require_pool()
+        with events_work.record():
+            stats = await get_session_event_stats(pool, long_session, account_id=_ACCOUNT)
+        async with pool.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT count(*) FROM events WHERE session_id = $1", long_session
+            )
+            newest = await conn.fetchval(
+                "SELECT created_at FROM events WHERE session_id = $1 ORDER BY seq DESC LIMIT 1",
+                long_session,
+            )
+        assert count > _HISTORY
+        assert stats == (count, newest)
+        assert events_work.worst and not events_work.over_budget(), _report(events_work)
 
 
 @needs_docker

@@ -1113,9 +1113,20 @@ class DockerBackend:
         #    commit-per-idle-exit chain can hold 20 GB of overlay layers while
         #    reporting 6.6 GB — under any budget an operator would set, forever,
         #    which is exactly why nothing on server-b ever flattened.
-        base_cost, base_absent = await self._base_disk_cost(base_ref)
-        base_size = base_cost.view if base_cost is not None else 0
         parent_fields = await self._inspect_image_fields(parent_image)
+        parent_flattened = (
+            parent_fields is not None
+            and parent_fields[3].get(FLATTENED_LABEL_KEY) == FLATTENED_LABEL_VALUE
+        )
+        # A flattened image is standalone: it shares no layer with the base it
+        # was once built from, so the base has no part in this decision. The
+        # budget then charges it in full, the figure accounting reports
+        # (:func:`base_relative_disk_bytes`). Subtracting the base here left a
+        # band where the session was told it was over its limit and nothing it
+        # deleted could ever be reclaimed.
+        shared_base_ref = None if parent_flattened else base_ref
+        base_cost, base_absent = await self._base_disk_cost(shared_base_ref)
+        base_size = base_cost.view if base_cost is not None else 0
         parent_size = parent_fields[1] if parent_fields else 0
         parent_depth = parent_fields[2] if parent_fields else 1
         parent_cost = await self._image_disk_cost_or_none(parent_image) if parent_fields else None
@@ -1158,9 +1169,9 @@ class DockerBackend:
         #   exceeds ``_UNKNOWN_BASE_BUDGET_MULTIPLE`` x the budget — no
         #   plausible shared base explains that much, so a persistently
         #   failing probe cannot let a chain grow without a byte bound.
-        base_known = not base_ref or base_cost is not None
-        if base_ref and base_known:
-            snapshot_telemetry.record_measured(base_ref, "base_unmeasurable")
+        base_known = not shared_base_ref or base_cost is not None
+        if shared_base_ref and base_known:
+            snapshot_telemetry.record_measured(shared_base_ref, "base_unmeasurable")
         if not base_known:
             log.warning(
                 "sandbox.snapshot_base_unmeasurable",
@@ -1262,12 +1273,8 @@ class DockerBackend:
             and added_chain > _CHAIN_DEAD_HISTORY_RATIO * added_view
             and reclaimable > base_size
         )
-        if (
-            parent_fields is not None
-            and parent_fields[3].get(FLATTENED_LABEL_KEY) == FLATTENED_LABEL_VALUE
-        ):
-            # Already standalone, so the base drops out of the comparison: only
-            # what was committed on top since the flatten can be dead, and
+        if parent_flattened:
+            # Only what was committed on top since the flatten can be dead, and
             # flattening again duplicates nothing.
             chain = parent_cost.chain if parent_cost is not None else None
             live = parent_cost.first_layer if parent_cost is not None else None

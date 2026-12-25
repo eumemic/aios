@@ -21,7 +21,7 @@ import asyncpg
 import pytest
 
 from aios.db import queries
-from aios.db.queries.events import _MODEL_TOKEN_RATIO_SAMPLE_LIMIT
+from aios.db.queries.events import _MODEL_TOKEN_RATIO_SAMPLE_LIMIT, model_token_class_ratio_fit
 from aios.harness.tokens import CONTENT_CLASSES, TOKEN_BASELINE_CURRENT
 from aios.services import sessions as sessions_service
 from tests.e2e.harness import Harness
@@ -377,6 +377,18 @@ class TestModelTokenRatioSQL:
         # Only the recent (1.5) spans are in-window; the 4.0 tail is excluded
         # by the LIMIT, so the fit lands at the recent regime, not a blend.
         assert _mean_ratio(ratio) == pytest.approx(1.5, abs=0.02)
+
+    async def test_fit_inside_a_transaction_leaves_it_as_it_was(self, harness: Harness) -> None:
+        """The fit turns sorting off for its own read. A caller that already has
+        a transaction open keeps its planner settings and its uncommitted work."""
+        async with harness._pool.acquire() as conn, conn.transaction():
+            await conn.execute("CREATE TEMP TABLE pending (n int) ON COMMIT DROP")
+            await conn.execute("INSERT INTO pending VALUES (1)")
+            await model_token_class_ratio_fit(
+                conn, f"model-{uuid.uuid4()}", account_id="acc_test_stub"
+            )
+            assert await conn.fetchval("SHOW enable_sort") == "on"
+            assert await conn.fetchval("SELECT n FROM pending") == 1
 
     async def test_recency_fetch_is_a_bounded_index_scan(self, harness: Harness) -> None:
         """Perf guard (issue #1711 / #1798): the ``ORDER BY created_at DESC,
