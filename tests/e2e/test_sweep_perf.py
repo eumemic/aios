@@ -44,7 +44,7 @@ from aios.harness.sweep import (
 from tests.conftest import SeededDatabases, needs_docker
 from tests.support import find_seq_scans_over_events, find_subplans_over_events
 
-pytestmark = pytest.mark.docker
+pytestmark = pytest.mark.planner
 
 # ─── fixture: pathological session ───────────────────────────────────────────
 

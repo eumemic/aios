@@ -38,8 +38,6 @@ from tests.e2e.harness import (
     tool_call,
 )
 
-pytestmark = pytest.mark.docker
-
 
 def _msg_event(seq: int, data: dict[str, Any]) -> Event:
     """Build a synthetic message Event for pure-function helper tests."""

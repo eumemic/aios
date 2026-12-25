@@ -26,13 +26,10 @@ from __future__ import annotations
 from typing import Any
 
 import asyncpg
-import pytest
 
 from aios.config import get_settings
 from aios.db import queries
 from aios.db.queries.sessions import _default_workspace_path
-
-pytestmark = pytest.mark.docker
 
 
 async def _seed_fk_targets(pool: asyncpg.Pool[Any]) -> tuple[str, str]:

@@ -46,8 +46,6 @@ from tests.helpers.connections import (
 )
 from tests.integration.conftest import seed_agent_env_session
 
-pytestmark = pytest.mark.docker
-
 
 @pytest.fixture
 async def live_server(aios_env: dict[str, str]) -> AsyncIterator[str]:

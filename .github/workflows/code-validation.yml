@@ -420,9 +420,9 @@ jobs:
           if-no-files-found: ignore
 
   # E2E runs as a two-shard matrix.  Tests carrying ``pytest.mark.docker``
-  # (added at module scope on the 31 files that use the sandbox image)
-  # run in the ``docker`` shard; everything else in ``non-docker``.  The
-  # non-docker shard skips the sandbox-image step entirely (~30 s saved).
+  # (they use the sandbox or browser image) run in the ``docker`` shard;
+  # everything else in ``non-docker``.  The non-docker shard skips the
+  # sandbox-image step entirely (~30 s saved).
   # ``fail-fast: false`` so one shard's failure doesn't abort the other.
   e2e:
     needs: detect
@@ -636,10 +636,9 @@ jobs:
           docker image inspect aios-browser:ci --format 'image registered: {{.Id}}'
 
       - name: E2E tests (non-docker shard)
-        # These tests are "non-docker" only in the sandbox-image sense: most
-        # still provision a Postgres testcontainer. Run serially so each stack
-        # is torn down before the next starts. If runner/container startup is
-        # transiently unhealthy, retry the complete serial shard: ``--lf``
+        # These tests are "non-docker" only in the sandbox-image sense: each of
+        # the two workers has its Postgres testcontainer. If runner/container
+        # startup is transiently unhealthy, retry the complete shard: ``--lf``
         # cannot reconstruct a failure during session fixture setup. A stable
         # regression remains blocking because it fails both attempts.
         if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'non-docker'
@@ -648,11 +647,22 @@ jobs:
           # tests/conftest.py, the one production runs.
           AIOS_TEST_POSTGRES_IMAGE: postgres:16-alpine
         run: |
-          if ! uv run pytest tests/e2e -q -m "not docker" -n 0 --durations=25; then
+          if ! uv run pytest tests/e2e -q -m "not docker and not planner" -n 2 --dist=loadfile --durations=25; then
             echo "::warning::FLAKE_RETRY e2e-non-docker"
             echo "FLAKE_RETRY e2e-non-docker" >> "$GITHUB_STEP_SUMMARY"
-            uv run pytest tests/e2e -q -m "not docker" -n 0 --durations=25
+            uv run pytest tests/e2e -q -m "not docker and not planner" -n 2 --dist=loadfile --durations=25
           fi
+
+      - name: E2E tests of query plans (non-docker shard)
+        # On the Postgres version production runs, whose planner will choose them.
+        # ``-m "planner and not perf"``: the ``perf`` mark is the ADVISORY
+        # wall-clock scaling backstop (#1661) — it is deliberately EXCLUDED
+        # from this gating run because shared-runner jitter can exceed its
+        # ratio threshold even for O(1) reads. The deterministic complexity
+        # gates (plan-shape, rows-returned, registry-completeness) run here as
+        # required checks, red like a correctness bug.
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'non-docker'
+        run: uv run pytest tests/e2e -q -m "planner and not perf" -n 2 --dist=loadfile --durations=25
 
       - name: Load legacy netfilter modules
         # The runc lockdown sidecar uses iptables-legacy against the HOST kernel;
@@ -679,29 +689,17 @@ jobs:
           # CI-local image pulled/built above; those suites self-skip when
           # this is unset.
           AIOS_SANDBOX_BROWSER_IMAGE: aios-browser:ci
-        # ``-m "docker and not perf"``: the ``perf`` mark is the ADVISORY
-        # wall-clock scaling backstop (#1661) — it is deliberately EXCLUDED
-        # from this gating run because shared-runner jitter can exceed its
-        # ratio threshold even for O(1) reads. The deterministic complexity
-        # gates (plan-shape, rows-returned, registry-completeness) carry only
-        # ``docker`` and run here as required checks, red like a correctness
-        # bug. The advisory ``perf`` tests run in the separate non-blocking
-        # step below (same job, never a required check).
         # Fail directly: retrying all recorded failures made a genuinely red
         # required check indistinguishable from runner contention.
         run: |
-          uv run pytest tests/e2e -q -m "docker and not perf" -n 2 --dist=loadfile --durations=25
+          uv run pytest tests/e2e -q -m docker -n 2 --dist=loadfile --durations=25
 
-      - name: E2E perf backstop (docker shard, ADVISORY — non-blocking)
+      - name: E2E perf backstop (non-docker shard, ADVISORY — non-blocking)
         # The ``perf``-marked scaling backstops (#1661): loud advisory signal,
         # NEVER a required check. ``continue-on-error: true`` keeps a jitter-
-        # induced ratio breach from failing the required docker shard while
+        # induced ratio breach from failing the required shard while
         # still surfacing the result in the job log. Do NOT promote this step
         # to a required status context.
-        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'docker'
+        if: needs.detect.outputs.run_checks == 'true' && matrix.shard == 'non-docker'
         continue-on-error: true
-        env:
-          AIOS_DOCKER_IMAGE: aios-sandbox:ci
-          AIOS_SANDBOX_BROWSER_IMAGE: aios-browser:ci
-        run: |
-          uv run pytest tests/e2e -q -m "docker and perf" -n 4 --dist=loadfile
+        run: uv run pytest tests/e2e -q -m perf -n 0

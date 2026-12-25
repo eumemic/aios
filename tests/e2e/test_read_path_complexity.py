@@ -115,7 +115,7 @@ from tests.support import (
     plan_nodes,
 )
 
-pytestmark = pytest.mark.docker
+pytestmark = pytest.mark.planner
 
 # ─── fixture: a large single-session slate ───────────────────────────────────
 #

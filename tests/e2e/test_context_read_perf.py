@@ -50,7 +50,7 @@ from aios.db.queries.events import _LATEST_CUMULATIVE_TOKENS_SQL, _RETAINED_CLAS
 from tests.conftest import SeededDatabases, needs_docker
 from tests.support import find_unbounded_events_aggregates
 
-pytestmark = pytest.mark.docker
+pytestmark = pytest.mark.planner
 
 # ─── fixture: a large single-session slate ───────────────────────────────────
 

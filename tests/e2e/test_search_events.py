@@ -19,8 +19,6 @@ from aios.tools.search_events import search_events_handler
 from tests.conftest import needs_docker
 from tests.e2e.harness import Harness, assistant
 
-pytestmark = pytest.mark.docker
-
 
 def _text(result: ToolResult) -> str:
     """The handler's table text — plain-string ``ToolResult`` content (#2291)."""

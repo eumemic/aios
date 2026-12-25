@@ -22,8 +22,6 @@ from aios.services import environments as environments_service
 from aios.services import sessions as sessions_service
 from tests.conftest import needs_docker
 
-pytestmark = pytest.mark.docker
-
 _ACCOUNT = "acc_test_stub"
 
 

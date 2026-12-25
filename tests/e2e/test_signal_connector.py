@@ -30,8 +30,6 @@ from tests.e2e.conftest import live_aios_server
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.helpers.connections import admit_inbound_all, authed_client, issue_runtime_token
 
-pytestmark = pytest.mark.docker
-
 # Two phones, two connections — the demux subjects.
 PHONE_A = "+15550000111"
 PHONE_B = "+15550000222"

@@ -79,7 +79,7 @@ from tests.e2e.conftest import scripted_harness
 from tests.e2e.harness import Harness, assistant, tool_call
 from tests.support import events_rows_examined
 
-pytestmark = pytest.mark.docker
+pytestmark = pytest.mark.planner
 
 _ACCOUNT = "acc_test_stub"
 
