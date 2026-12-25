@@ -21,4 +21,6 @@ else:
         # Not imported with the package: every connector image's health check runs
         # ``python -m aios_connector_http.healthcheck`` every ten seconds, and loading
         # the runner and the SDK first cost it over a second of CPU each time.
-        return getattr(import_module("._exports", __name__), name)
+        exports = import_module("._exports", __name__)
+        # Importing those bound the submodules here, so ``name`` may be one of them.
+        return globals()[name] if name in globals() else getattr(exports, name)

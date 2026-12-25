@@ -125,6 +125,20 @@ def _children(account_param: str, *, session: str = "", run: str = "") -> str:
     )
 
 
+def _window_rows(window_param: str) -> str:
+    """Tree node ``t``'s ledger rows in the window, gated like :func:`_children`. Found by
+    node alone: its rows are its account's, and naming the account too would offer the
+    planner the index that reads the account's whole window."""
+    return " UNION ALL ".join(
+        f"""
+                   SELECT {", ".join(_COUNTER_NAMES)}
+                     FROM inference_usage_ledger
+                    WHERE t.kind = '{kind}' AND {kind}_id = t.id
+                      AND occurred_at >= now() - ({window_param} * interval '1 second')"""
+        for kind in ("session", "run")
+    )
+
+
 def _totals(prefix: str, source: str, *, only: str = "TRUE") -> str:
     return ", ".join(
         f"COALESCE(SUM({source}.{name}) FILTER (WHERE {only}), 0)::bigint AS {prefix}_{name}"
@@ -135,11 +149,11 @@ def _totals(prefix: str, source: str, *, only: str = "TRUE") -> str:
 _IS_ROOT = "t.kind = t.root_kind AND t.id = t.root_id"
 
 # One walk of the creation tree under each root, carrying every node's own counters (the
-# child lookup already reads the row).  The rolling window comes from the account's ledger
-# rows in it, which are few beside the nodes of a long-lived root: joined once, not looked
-# up per node, and never the other way round (reading every node of the account to total
-# one root's, #2246).  Recursive ``UNION`` drops a repeated row, so a node reached again
-# through a malformed cycle counts once.
+# child lookup already reads the row), then each node's ledger rows in the window. So the
+# cost follows the size of the trees asked for: reading the account's nodes instead makes a
+# busy root cost the whole account (#2246), and reading the account's ledger instead makes
+# a single idle session cost the account's day.  Recursive ``UNION`` drops a repeated row,
+# so a node reached again through a malformed cycle counts once.
 _USAGE_SQL = f"""
 WITH RECURSIVE
 roots(kind, id) AS (
@@ -163,15 +177,6 @@ tree(root_kind, root_id, kind, id, {", ".join(_COUNTER_NAMES)}, tokens_complete)
      CROSS JOIN LATERAL ({_children("$3", session=f", {_SESSION_COUNTERS}", run=f", {_RUN_COUNTERS}")}
       ) child
 ),
-window_node AS MATERIALIZED (
-    SELECT CASE WHEN l.session_id IS NOT NULL THEN 'session' ELSE 'run' END AS kind,
-           COALESCE(l.session_id, l.run_id) AS id,
-           {", ".join(f"SUM(l.{name}) AS {name}" for name in _COUNTER_NAMES)}
-      FROM inference_usage_ledger l
-     WHERE l.account_id = $3
-       AND l.occurred_at >= now() - ($4 * interval '1 second')
-     GROUP BY 1, 2
-),
 totals AS (
     SELECT t.root_kind, t.root_id,
            {_totals("own", "t", only=_IS_ROOT)},
@@ -181,7 +186,11 @@ totals AS (
            {_totals("own_window", "wn", only=_IS_ROOT)},
            {_totals("subtree_window", "wn")}
       FROM tree t
-      LEFT JOIN window_node wn ON wn.kind = t.kind AND wn.id = t.id
+     CROSS JOIN LATERAL (
+           SELECT {", ".join(f"SUM(l.{name}) AS {name}" for name in _COUNTER_NAMES)}
+             FROM ({_window_rows("$4")}
+             ) l
+      ) wn
      GROUP BY t.root_kind, t.root_id
 ),
 coverage AS ({_coverage_cte("$3", "$4")})

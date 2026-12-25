@@ -471,6 +471,13 @@ def test_healthcheck_loads_nothing_but_the_standard_library() -> None:
     assert set(result.stdout.split()) - sys.stdlib_module_names == {"aios_connector_http"}
 
 
+def test_a_submodule_is_an_attribute_of_the_package_from_the_start() -> None:
+    script = (
+        "import aios_connector_http as sdk; assert sdk.runner.HttpConnector is sdk.HttpConnector"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
 def test_the_package_still_offers_what_it_loads_on_first_use() -> None:
     for name in _exports.__all__:
         assert getattr(aios_connector_http, name) is getattr(_exports, name)

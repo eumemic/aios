@@ -265,13 +265,14 @@ async def test_descendant_mutation_moves_root_by_exact_amount_and_peer_invocatio
         )
 
 
-async def _node_rows_read(conn: asyncpg.Connection[Any]) -> int:
-    """Session and run rows this transaction has read so far, by any plan. A bitmap scan
-    counts each row it fetches twice."""
+async def _rows_read(conn: asyncpg.Connection[Any]) -> int:
+    """Session, run and ledger rows this connection has read, by any plan: compare two calls
+    in one transaction. A bitmap scan counts each row it fetches twice."""
     return int(
         await conn.fetchval(
             "SELECT SUM(COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0)) "
-            "FROM pg_stat_xact_user_tables WHERE relname IN ('sessions', 'wf_runs')"
+            "FROM pg_stat_xact_user_tables "
+            "WHERE relname IN ('sessions', 'wf_runs', 'inference_usage_ledger')"
         )
     )
 
@@ -377,9 +378,10 @@ async def test_every_nodes_totals_match_a_walk_in_python(
         assert got.subtree.tokens_complete is all(complete[n] for n in below)
 
 
-async def test_a_large_tree_is_totalled_without_reading_the_rest_of_the_account(
+async def test_a_tree_is_totalled_without_reading_the_rest_of_the_account(
     accounting_pool: asyncpg.Pool[Any],
 ) -> None:
+    """Whatever the size of the tree: the nodes and ledger rows of others are left alone."""
     agent, environment, root = await seed_agent_env_session(
         accounting_pool, account_id=ACCOUNT, prefix="creation-large"
     )
@@ -397,17 +399,27 @@ async def test_a_large_tree_is_totalled_without_reading_the_rest_of_the_account(
             children,
             others,
         )
-        await conn.execute("ANALYZE sessions")
-        async with conn.transaction():
-            usage = await accounting_queries.usage_for_node(
-                conn,
-                UsageNodeRef(kind="session", id=root.id),
-                account_id=ACCOUNT,
-                window_seconds=86_400,
-            )
-            read = await _node_rows_read(conn)
-    assert usage is not None and usage.subtree.cost_microusd == children
-    assert read <= 2 * (children + 1)
+        await conn.execute(
+            "INSERT INTO inference_usage_ledger (account_id, session_id, cost_microusd) "
+            "SELECT $1, 'ses_large_' || n, 1 FROM generate_series(1, $2::int) n",
+            ACCOUNT,
+            children + others,
+        )
+        await conn.execute("ANALYZE sessions, inference_usage_ledger")
+        for node_id, nodes in ((root.id, children + 1), ("ses_large_20000", 1)):
+            async with conn.transaction():
+                before = await _rows_read(conn)
+                usage = await accounting_queries.usage_for_node(
+                    conn,
+                    UsageNodeRef(kind="session", id=node_id),
+                    account_id=ACCOUNT,
+                    window_seconds=86_400,
+                )
+                read = await _rows_read(conn) - before
+            assert usage is not None
+            assert usage.subtree.cost_microusd == (children if nodes > 1 else 1)
+            # Each node's own row and its ledger row.
+            assert read <= 2 * 2 * nodes
 
 
 async def test_cycle_is_bounded_and_each_node_counts_once(
