@@ -711,6 +711,37 @@ def _recorded_by_running_step(
     return seq is None or start_seq is None or seq > start_seq
 
 
+async def _still_to_launch(
+    conn: asyncpg.Connection[Any],
+    inflight_tool_registry: InflightToolRegistry,
+    approved: set[tuple[str, str]],
+) -> set[tuple[str, str]]:
+    """Which of these approved, never-started ``(session, call)`` pairs a step will launch.
+
+    Approving a call wakes its session, and the woken step launches it. Until
+    then there is no task and no result, exactly as if the call were lost, and
+    repairing it would cancel what the user just approved.
+    """
+    if not approved:
+        return set()
+    rows = await conn.fetch(
+        AWAITING_DISPATCH_SQL,
+        list({sid for sid, _ in approved}),
+        get_settings().confirmed_dispatch_max_age_seconds,
+    )
+    waiting = {(r["session_id"], r["tool_call_id"]) for r in rows}
+    # No step acts on an approval past that age, but one may have picked the call
+    # up just before. Looked up after the query: from there on none can.
+    stepping = inflight_tool_registry.live_step_start_seqs()
+    return {
+        (sid, tcid)
+        for sid, tcid in approved
+        if (sid, tcid) in waiting
+        or sid in stepping
+        or tcid in inflight_tool_registry.in_flight_tool_call_ids(sid)
+    }
+
+
 # The sweep-maintained floor advance (#1746). ``open_tool_call_floor_seq`` is
 # written in EXACTLY this one statement — nowhere else in the codebase sets
 # it (structurally guarded by
@@ -1021,23 +1052,13 @@ async def find_and_repair_ghosts(
                 list({c.tool_call_id for c in ghosts}),
             )
             started = {(r["session_id"], r["tool_call_id"]) for r in span_rows}
-            # An approved call that has not started is not lost either: it is
-            # waiting for the next step, which launches it. An error here would
-            # cancel what the user just approved.
-            approved_sids = {
-                c.session_id
+            approved = {
+                (c.session_id, c.tool_call_id)
                 for c in ghosts
-                if (c.session_id, c.tool_call_id) not in started
-                and c.tool_call_id in confirmed_by_session.get(c.session_id, set())
+                if c.tool_call_id in confirmed_by_session.get(c.session_id, set())
             }
-            if approved_sids:
-                waiting_rows = await conn.fetch(
-                    AWAITING_DISPATCH_SQL,
-                    list(approved_sids),
-                    get_settings().confirmed_dispatch_max_age_seconds,
-                )
-                waiting = {(r["session_id"], r["tool_call_id"]) for r in waiting_rows} - started
-                ghosts = [c for c in ghosts if (c.session_id, c.tool_call_id) not in waiting]
+            to_launch = await _still_to_launch(conn, inflight_tool_registry, approved - started)
+        ghosts = [c for c in ghosts if (c.session_id, c.tool_call_id) not in to_launch]
 
     # #1431: a parked ``call_*`` ghost is a PURE-AWAIT, not a side-effectful tool — its
     # servicer is still running and will answer exactly once. Re-derive the servicer from

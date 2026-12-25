@@ -207,3 +207,16 @@ async def test_approval_too_old_to_dispatch_is_repaired(scan: _Scan) -> None:
     scan.approved = [_TCID]
     assert await scan.repair() == [(_SID, _TCID)]
     assert "did not run" in scan.error_text()
+
+
+@pytest.mark.parametrize("picked_up", ["by a step", "and launched"])
+async def test_approval_that_expires_while_a_step_launches_the_call(
+    scan: _Scan, picked_up: str
+) -> None:
+    """The step read the approval while it was still good and goes on to launch."""
+    scan.approved = [_TCID]
+    scan.after[GHOST_SPAN_START_SQL] = (
+        scan.launch if picked_up == "and launched" else lambda: scan.step(_SEQ + 1)
+    )
+    assert await scan.repair() == []
+    scan.append.assert_not_awaited()
