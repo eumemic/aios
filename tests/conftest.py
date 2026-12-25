@@ -23,6 +23,7 @@ runs only the unit tests, which is what most local dev iterations use.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import os
@@ -34,6 +35,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest import mock
+from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
@@ -166,37 +168,34 @@ def db_url(request: pytest.FixtureRequest) -> str:
 def migrated_db_url(db_url: str) -> str:
     """Run alembic upgrade head against the testcontainer, then apply the
     procrastinate schema and the aios lock-release trigger. Returns the URL."""
-    import asyncio
-
     from aios.db.migrations import apply_procrastinate_schema, upgrade_to_head
 
     upgrade_to_head(db_url)
     asyncio.run(apply_procrastinate_schema(db_url))
-    # Copied now, because only a database that nobody is connected to can be.
-    asyncio.run(_copy_database(db_url, _sibling(db_url, "empty")))
     return db_url
 
 
 def _sibling(url: str, suffix: str) -> str:
     """The URL of another database on the server of ``url``."""
-    return f"{url}_{suffix}"
+    parts = urlsplit(url)
+    return urlunsplit(parts._replace(path=f"{parts.path}_{suffix}"))
 
 
-async def _copy_database(url: str, copy_url: str) -> None:
-    """Replace the database at ``copy_url`` by a copy of the one at ``url``, planner
-    statistics included. Takes a tenth of a second for 100 MB."""
-    await _drop_database(copy_url)
-    name, copy = (one.rpartition("/")[2] for one in (url, copy_url))
-    await _on_server(url, f'CREATE DATABASE "{copy}" TEMPLATE "{name}" STRATEGY FILE_COPY')
+async def _create_database(url: str, *, like: str) -> None:
+    """Create the database at ``url``, or replace it, as a copy of the one at ``like``,
+    planner statistics included. Takes a tenth of a second for 100 MB. Nobody may be
+    connected to ``like``."""
+    await _drop_database(url)
+    name, original = (urlsplit(one).path[1:] for one in (url, like))
+    await _on_server(url, f'CREATE DATABASE "{name}" TEMPLATE "{original}" STRATEGY FILE_COPY')
 
 
 async def _drop_database(url: str) -> None:
-    name = url.rpartition("/")[2]
-    await _on_server(url, f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    await _on_server(url, f'DROP DATABASE IF EXISTS "{urlsplit(url).path[1:]}" WITH (FORCE)')
 
 
 async def _on_server(url: str, sql: str) -> None:
-    conn = await asyncpg.connect(url.rpartition("/")[0] + "/postgres")
+    conn = await asyncpg.connect(urlunsplit(urlsplit(url)._replace(path="/postgres")))
     try:
         await conn.execute(sql)
     finally:
@@ -227,17 +226,30 @@ class SeededDatabases:
     ) -> AsyncIterator[tuple[str, Any]]:
         if seed not in self._filled:
             url = _sibling(self._url, f"seeded_{len(self._filled)}")
-            await _copy_database(_sibling(self._url, "empty"), url)
+            await _create_database(url, like=await self._empty())
             async with self._pool(url) as pool:
                 await pool.execute(_INSERT_ROOT_ACCOUNT)
                 self._filled[seed] = url, await seed(pool)
         url, result = self._filled[seed]
         copy_url = _sibling(url, "copy")
-        await _copy_database(url, copy_url)
+        await _create_database(copy_url, like=url)
         try:
             yield copy_url, result
         finally:
             await _drop_database(copy_url)
+
+    async def _empty(self) -> str:
+        """A migrated database without any rows. Not a copy of the one the tests share,
+        which has connections."""
+        from aios.db.migrations import apply_procrastinate_schema, upgrade_to_head
+
+        url = _sibling(self._url, "empty")
+        if not self._filled:
+            await _drop_database(url)
+            await _on_server(url, f'CREATE DATABASE "{urlsplit(url).path[1:]}"')
+            await asyncio.to_thread(upgrade_to_head, url)
+            await apply_procrastinate_schema(url)
+        return url
 
     @staticmethod
     @asynccontextmanager
@@ -310,8 +322,6 @@ END $$;
 
 @pytest.fixture(scope="session")
 def _empty_tables_function(migrated_db_url: str) -> None:
-    import asyncio
-
     async def create() -> None:
         conn = await asyncpg.connect(migrated_db_url)
         try:
