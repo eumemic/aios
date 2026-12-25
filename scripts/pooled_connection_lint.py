@@ -389,7 +389,7 @@ _DB_HELPER_SYMBOLS = frozenset(
         "queries.update_vault_credential",
         "queries.write_response_if_absent",
         "trace_q.children_of",
-        "trace_q.list_caller_tasks",
+        "trace_q.list_open_caller_tasks",
         "trace_q.read_run_journal_batched",
         "trace_q.read_run_meta_batched",
         "trace_q.read_session_journal_batched",

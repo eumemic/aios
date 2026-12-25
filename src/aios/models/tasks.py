@@ -124,7 +124,7 @@ class OpenTask(BaseModel):
     keyed by the launching ``tool_call_id`` (the same handle ``cancel_call`` takes). ``kind`` is
     the servicer kind (``session`` for ``call_session``/``call_agent``, ``run`` for
     ``call_workflow``); ``target`` is the servicer id. Only **open** tasks are listed —
-    an answered/cancelled edge is resolved out by the service under one snapshot.
+    an answered/cancelled edge, or one whose servicer is gone, is not.
     """
 
     tool_call_id: str
