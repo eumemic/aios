@@ -757,18 +757,14 @@ async def _reconcile_db_phase(
             record_read(store_id, store_path, existing.content_sha256)
             continue
         if _changed_since(scanned, store_id, store_path):
-            # Someone has written it again since the scan. Saving would put
-            # ``content``, now out of date, over theirs, on disk too. They
-            # record their own.
+            # Someone has written it again since the scan, and records that
+            # themselves. ``content`` is out of date.
             warnings.append(
                 f"skipped {store_path!r} in store {store_id}: it changed again before it was saved"
             )
             continue
         if existing is None:
-            # create_memory calls _mirror_to_host internally, which rewrites
-            # the same bytes the command just wrote. This is redundant I/O but
-            # harmless and unavoidable without adding a skip_mirror
-            # parameter to the service layer.
+            # Not mirrored: the file is where this content came from.
             memory = await memory_service.create_memory(
                 pool,
                 store_id=store_id,
@@ -776,10 +772,10 @@ async def _reconcile_db_phase(
                 content=content,
                 actor=actor,
                 account_id=account_id,
+                mirror=False,
             )
             event = "memory_reconcile.created"
         else:
-            # update_memory mirrors to the host as create_memory does.
             # Passing existing.content_sha256 as precondition guards
             # against concurrent writes from another session: if a peer
             # session wrote between our get_memory_by_path and this
@@ -794,6 +790,7 @@ async def _reconcile_db_phase(
                 precondition_sha256=existing.content_sha256,
                 actor=actor,
                 account_id=account_id,
+                mirror=False,
             )
             event = "memory_reconcile.modified"
         record_read(store_id, store_path, memory.content_sha256)
@@ -806,15 +803,16 @@ async def _reconcile_db_phase(
         )
         if existing is None:
             continue  # already gone from DB; nothing to do
-        # delete_memory calls _mirror_delete_from_host internally, which
-        # tries to unlink a file bash already deleted. Since
-        # missing_ok=True it is harmless.
+        host_path = scanned.store_dirs[store_id] / store_path.removeprefix("/")
+        if host_path.is_file() and not host_path.is_symlink():
+            continue  # written again since the scan, by someone who records it
         await memory_service.delete_memory(
             pool,
             store_id=store_id,
             memory_id=existing.id,
             actor=actor,
             account_id=account_id,
+            mirror=False,
         )
         log.info(
             "memory_reconcile.deleted",

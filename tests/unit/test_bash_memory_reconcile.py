@@ -943,7 +943,7 @@ class TestRecordedMemoryWrites:
         self, store: Path, recorded: bool
     ) -> None:
         """Someone else writes the file between our scan and our save, and may or may
-        not have recorded it by then. Saving ours would also put it back on disk."""
+        not have recorded it by then."""
         from aios.tools.bash_memory_reconcile import recorded_memory_writes
 
         mocks = self._service(existing="a newer text" if recorded else None)
@@ -963,6 +963,63 @@ class TestRecordedMemoryWrites:
         mocks[prefix + "update_memory"].assert_not_awaited()
         assert "changed again" in warnings[0]
         assert runtime.get_read_sha(SESSION_ID, STORE_A, "/new.md") is None
+
+    @pytest.mark.parametrize("change", ["create", "update", "delete"])
+    async def test_recording_leaves_the_file_alone(self, store: Path, change: str) -> None:
+        """Someone writes the file while the database is being written. The record used to
+        be copied back to disk, over theirs."""
+        from aios.tools.bash_memory_reconcile import recorded_memory_writes
+
+        path = store / "new.md"
+        row = MagicMock(id="mem_1", path="/new.md", content_sha256=_sha256("old"))
+
+        async def write_row(*_args: Any, **_kwargs: Any) -> Any:
+            path.write_text("theirs")
+            return row
+
+        service = "aios.services.memory_stores."
+        mocks: dict[str, Any] = {
+            service + "memory_store_host_dir": MagicMock(return_value=store),
+            service + "queries.get_memory_by_path": AsyncMock(
+                return_value=None if change == "create" else row
+            ),
+            service + "queries.get_memory": AsyncMock(return_value=row),
+            service + "queries.insert_memory_with_version": write_row,
+            service + "queries.update_memory_with_version": write_row,
+            service + "queries.delete_memory_with_version": write_row,
+            "aios.tools.bash_memory_reconcile.runtime.require_pool": MagicMock(),
+            "aios.tools.bash_memory_reconcile.sessions_service.load_session_account_id": AsyncMock(
+                return_value="acc_1"
+            ),
+        }
+        if change != "create":
+            path.write_text("old")
+        with _patch_all(mocks):
+            async with recorded_memory_writes(SESSION_ID, seen_by_model=True) as warnings:
+                path.unlink() if change == "delete" else path.write_text("ours")
+
+        assert warnings == []
+        assert path.read_text() == "theirs"
+
+    async def test_a_deleted_file_that_is_back_is_not_deleted(self, store: Path) -> None:
+        from aios.tools.bash_memory_reconcile import recorded_memory_writes
+
+        (store / "new.md").write_text("old")
+        mocks = self._service(existing="old")
+        prefix = "aios.tools.bash_memory_reconcile.memory_service."
+        row = mocks[prefix + "get_memory_by_path"].return_value
+
+        def they_write(*_args: Any, **_kwargs: Any) -> Any:
+            (store / "new.md").write_text("theirs")
+            return row
+
+        mocks[prefix + "get_memory_by_path"].side_effect = they_write
+        mocks[prefix + "delete_memory"] = AsyncMock()
+        with _patch_all(mocks):
+            async with recorded_memory_writes(SESSION_ID, seen_by_model=True):
+                (store / "new.md").unlink()
+
+        mocks[prefix + "delete_memory"].assert_not_awaited()
 
     def test_a_scan_that_could_not_tell_does_not_block_the_save(self, store: Path) -> None:
         """On a filesystem without change times no two readings ever compare equal."""
