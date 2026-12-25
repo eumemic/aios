@@ -27,6 +27,7 @@ from aios_browser_driver.browser_protocol import BrowserRequest
 from aios_browser_driver.host import BrowserHost, PageEntry
 from playwright._impl._errors import TargetClosedError
 
+
 _MSG = "Target page, context or browser has been closed"
 
 
