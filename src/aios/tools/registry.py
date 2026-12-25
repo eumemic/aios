@@ -121,10 +121,14 @@ class ToolDefinition:
     concurrently. ``False`` marks a tool whose self-parallelism is unsafe (it
     mutates shared workspace/session state — ``bash``/``write``/``edit``,
     ``switch_channel``, the wake/trigger/workflow mutators): the model-path
-    dispatcher then runs same-name calls of it strictly in emit order, while
-    cross-tool parallelism is left intact. Harness-internal only — it is never
-    rendered into the model-facing ``tools`` payload. It is its own dimension:
-    neither ``executes`` nor ``transport`` partitions read-only from mutating.
+    dispatcher then runs same-name calls of it strictly in emit order. Harness-internal
+    only — it is never rendered into the model-facing ``tools`` payload. It is its own
+    dimension: neither ``executes`` nor ``transport`` partitions read-only from mutating.
+
+    ``lane`` names what the tool works on when other tools work on it too: calls of one
+    turn in the same lane take effect in the order the model wrote them, except that
+    ``parallel_safe`` ones run side by side. A tool that executes in the sandbox is in
+    the sandbox's lane without saying so.
     """
 
     name: str
@@ -136,6 +140,7 @@ class ToolDefinition:
     classify_permission: ClassifyPermission | None = None
     resumable: bool = False
     parallel_safe: bool = True
+    lane: str | None = None
 
 
 @dataclass(slots=True)
@@ -156,6 +161,7 @@ class ToolRegistry:
         classify_permission: ClassifyPermission | None = None,
         resumable: bool = False,
         parallel_safe: bool = True,
+        lane: str | None = None,
     ) -> None:
         """Register a tool. Raises :class:`DuplicateToolError` on name clash.
 
@@ -177,6 +183,7 @@ class ToolRegistry:
             classify_permission=classify_permission,
             resumable=resumable,
             parallel_safe=parallel_safe,
+            lane="sandbox" if executes == "sandbox" else lane,
         )
 
     def resumable_tool_names(self) -> frozenset[str]:
@@ -208,6 +215,11 @@ class ToolRegistry:
         on a call its own lookup will refuse as a value."""
         tool = self._tools.get(name)
         return tool.parallel_safe if tool is not None else True
+
+    def tool_lane(self, name: str) -> str | None:
+        """What ``name`` works on together with other tools, or ``None``."""
+        tool = self._tools.get(name)
+        return tool.lane if tool is not None else None
 
     def has(self, name: str) -> bool:
         return name in self._tools
@@ -328,6 +340,11 @@ def tool_parallel_safe(name: str) -> bool:
     Defaults unregistered names to ``True`` (today's unordered dispatch).
     """
     return registry.tool_parallel_safe(name)
+
+
+def tool_lane(name: str) -> str | None:
+    """Module-level accessor for a built-in's :attr:`ToolDefinition.lane`."""
+    return registry.tool_lane(name)
 
 
 def effective_transport(name: str, agent_tools: list[AgentToolSpec]) -> ToolTransport:
