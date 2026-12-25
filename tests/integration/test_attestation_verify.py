@@ -64,9 +64,12 @@ async def _run(
     age_days: int = 0,
 ) -> None:
     await conn.execute(
-        "INSERT INTO wf_runs (id, workflow_id, account_id, script, script_sha, environment_id, "
+        "INSERT INTO wf_scripts (sha, script) VALUES ($1, 's') ON CONFLICT DO NOTHING", script_sha
+    )
+    await conn.execute(
+        "INSERT INTO wf_runs (id, workflow_id, account_id, script_sha, environment_id, "
         "host_semantics_epoch, status, output, created_at) "
-        "VALUES ($1, $2, $3, 's', $4, 'env_a', 0, $5, $6::jsonb, "
+        "VALUES ($1, $2, $3, $4, 'env_a', 0, $5, $6::jsonb, "
         "now() - make_interval(days => $7))",
         make_id("wfr"),
         workflow_id,

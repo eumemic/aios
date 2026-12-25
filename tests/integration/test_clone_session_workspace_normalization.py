@@ -116,9 +116,10 @@ async def _insert_live_session(
 
 async def _insert_clonable_parent(conn: asyncpg.Connection[Any], parent_id: str) -> str:
     """A live idle parent proven clonable (mirrors test_clone_policy_arms)."""
+    await conn.execute("INSERT INTO wf_scripts (sha, script) VALUES ('sha', 's')")
     await conn.execute(
-        "INSERT INTO wf_runs (id, account_id, script, script_sha, environment_id, "
-        "host_semantics_epoch) VALUES ('run_parent', $1, 's', 'sha', $2, 0)",
+        "INSERT INTO wf_runs (id, account_id, script_sha, environment_id, "
+        "host_semantics_epoch) VALUES ('run_parent', $1, 'sha', $2, 0)",
         ACCOUNT,
         ENV,
     )
