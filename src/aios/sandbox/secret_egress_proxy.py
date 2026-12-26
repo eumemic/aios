@@ -1120,6 +1120,10 @@ class SecretEgressProxy:
             fwd.append((name, _swap_header_value(name, raw_value.decode("latin-1"), swaps)))
         # Forward to (and name) the SNI host we terminated for.
         fwd.append(("host", host))
+        if not any(name.lower() == "accept-encoding" for name, _ in fwd):
+            # httpx would ask for gzip by itself, and the answer goes back as it comes:
+            # plain ``curl`` would get packed bytes it never asked for.
+            fwd.append(("accept-encoding", "identity"))
         return fwd
 
     async def _stream_response(

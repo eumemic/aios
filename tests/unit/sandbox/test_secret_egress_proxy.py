@@ -1233,6 +1233,33 @@ class TestResponseFraming:
         assert b"content-length: 11" in head
         assert body == b"packed-body"
 
+    @pytest.mark.parametrize(
+        ("asks", "gets"), [(b"", b"plain"), (b"Accept-Encoding: gzip\r\n", b"packed-body")]
+    )
+    async def test_packed_only_if_the_caller_asks_for_it(
+        self, make_proxy: MakeProxy, asks: bytes, gets: bytes
+    ) -> None:
+        """Plain ``curl`` says nothing about encodings and can't unpack an answer."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "gzip" in request.headers.get("accept-encoding", ""):
+                return packed("gzip", b"packed-body")
+            return unread(httpx.Response(200, content=b"plain"))
+
+        proxy, _ = await make_proxy(
+            [_cred("GH_TOKEN", "ghp_REALSECRET", ("api.allowed.test",), PH_GH)],
+            transport=httpx.MockTransport(handler),
+        )
+        reader, writer = await _open_tls(proxy, "api.allowed.test")
+        try:
+            writer.write(b"GET /x HTTP/1.1\r\nHost: api.allowed.test\r\n" + asks + b"\r\n")
+            await writer.drain()
+            await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            body = await asyncio.wait_for(reader.read(), 5)
+        finally:
+            writer.close()
+        assert body == gets
+
 
 class TestRequestBodyCap:
     """The body is buffered whole to swap the placeholder across chunk

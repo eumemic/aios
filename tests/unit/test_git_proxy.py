@@ -204,6 +204,22 @@ class TestForwarding:
         finally:
             await p.stop()
 
+    @pytest.mark.parametrize(("asks", "is_asked"), [(None, "identity"), ("gzip", "gzip")])
+    async def test_asks_for_the_encoding_the_client_asks_for(
+        self,
+        proxy_with_mock_upstream: tuple[GitProxy, list[httpx.Request]],
+        asks: str | None,
+        is_asked: str,
+    ) -> None:
+        proxy, captured = proxy_with_mock_upstream
+        async with httpx.AsyncClient() as client:
+            del client.headers["accept-encoding"]
+            await client.get(
+                f"http://127.0.0.1:{proxy.port}/git/{proxy.secret}/acme/foo/info/refs",
+                headers={"accept-encoding": asks} if asks else None,
+            )
+        assert captured[0].headers["accept-encoding"] == is_asked
+
 
 class TestUpstreamFailure:
     async def test_upstream_error_returns_502(self) -> None:
