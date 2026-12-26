@@ -239,6 +239,8 @@ class GitProxy:
                 continue
             fwd_headers[name] = value
         fwd_headers["Authorization"] = auth_header
+        # httpx would ask for gzip by itself, and the answer goes back as it comes.
+        fwd_headers.setdefault("accept-encoding", "identity")
 
         try:
             upstream_req = self._client.build_request(
